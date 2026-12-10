@@ -90,7 +90,12 @@ export function pipelineMetrics(overrides: Partial<PipelineMetrics> = {}): Pipel
       last_error_at: null,
       write_latency: latency,
     },
-    persistence: { event_replay: 120, event_replay_failed: 0, event_processing_latency: latency },
+    persistence: {
+      event_replay: 120,
+      event_replay_failed: 0,
+      event_quarantined: 0,
+      event_processing_latency: latency,
+    },
     ...overrides,
   };
 }

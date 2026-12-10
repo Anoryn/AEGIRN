@@ -298,6 +298,15 @@ export default function PipelineDashboard() {
                       valueStyle={(queue?.protection_failures ?? 0) > 0 ? { color: '#ff4d4f' } : undefined}
                     />
                   </Col>
+                  <Col span={8}>
+                    <Statistic
+                      title="隔离事件（死信）"
+                      value={formatCount(metrics?.persistence?.event_quarantined)}
+                      valueStyle={
+                        (metrics?.persistence?.event_quarantined ?? 0) > 0 ? { color: '#faad14' } : undefined
+                      }
+                    />
+                  </Col>
                 </Row>
               </Card>
             </Col>

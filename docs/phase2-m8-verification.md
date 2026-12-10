@@ -106,6 +106,7 @@ WAL 在同一写锁中分配序号和写入记录。每个事务以自己的事�
 | `batch_writer.events_submitted`、`average_batch_size` | 累计／事件，均值／事件每批 | 批次启动时累计请求大小及其算术平均值 |
 | `batch_writer.last_success_at`、`last_error_at` | UTC 时间戳 | 最近事务提交和最近终态失败 |
 | `persistence.event_replay`、`event_replay_failed` | 累计／事件 | 提交并确认成功的启动重放事件、失败尝试涉及的事件 |
+| `persistence.event_quarantined` | 累计／事件 | 因不可重试字段错误被写入死信并确认序号的事件（M9 审计 F4 修复新增） |
 | `queue.ingress_latency` | 累计直方图／微秒 | 从生产者收到事件到取得入队许可 |
 | `processing.filter_latency`、`normalize_latency`、`dedup_latency` | 累计直方图／微秒 | 对应阶段调用耗时 |
 | `wal.append_latency`、`sync_latency` | 累计直方图／微秒 | append 包含阻塞任务调度、编码与策略刷盘，sync 只统计管理器刷盘调用 |

@@ -643,6 +643,16 @@ impl WalManager {
     pub fn encode_event_payload(event: &UnifiedEvent) -> Vec<u8> {
         encode_event(event)
     }
+
+    /// 死信目录：位于 WAL 目录下，与段文件分开，避免被段回收逻辑误删。
+    pub fn dead_letter(&self) -> crate::dead_letter::DeadLetter {
+        let dir = self
+            .inner
+            .lock()
+            .map(|inner| inner.config.dir.join("dead_letter"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("dead_letter"));
+        crate::dead_letter::DeadLetter::new(dir)
+    }
 }
 
 fn measure_space(

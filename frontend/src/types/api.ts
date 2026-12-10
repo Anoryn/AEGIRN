@@ -133,6 +133,8 @@ export interface BatchMetrics {
 export interface PersistenceMetrics {
   event_replay: number;
   event_replay_failed: number;
+  /** 因不可重试错误被隔离到死信的事件数。 */
+  event_quarantined: number;
   event_processing_latency: LatencySnapshot | null;
 }
 

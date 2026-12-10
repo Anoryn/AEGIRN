@@ -5,12 +5,14 @@
 
 pub mod batch_writer;
 pub mod database;
+pub mod dead_letter;
 pub mod migrate;
 pub mod repositories;
 pub mod wal;
 
 pub use batch_writer::{BatchMetrics, BatchWriteResult, BatchWriter, BatchWriterConfig};
 pub use database::{Database, DatabaseMetrics};
+pub use dead_letter::DeadLetter;
 pub use migrate::run_migrations;
 pub use repositories::{EventRepository, IngestStatRepository, ProcessRepository};
 pub use wal::{FlushPolicy, WalConfig, WalError, WalStatus};

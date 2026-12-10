@@ -137,4 +137,55 @@
 
 ## 5. F4（中）：单个永久非法事件阻塞确认与重放
 
-（见后续提交）
+### 5.1 原始问题
+
+`validate_event_columns` 对超长 `source`、非 ASCII `dedup_key` 等返回不可重试错误；消费者只计数不确认，WAL 中该序号永不确认，确认前缀停住；启动重放每 5 s 重试同一批并失败，健康长期 Recovering，段无法回收。
+
+### 5.2 根因
+
+- 写入失败被一律视为“暂时失败”处理：`commit_received` 直接 `?` 返回错误，未确认序号；
+- `replay` 对批次失败一律整批返回错误，没有把永久非法事件与可重试故障区分开。
+
+### 5.3 修复方案（死信隔离，最小改动）
+
+| 文件 | 变更 |
+| --- | --- |
+| `storage/src/dead_letter.rs`（新增） | 追加式 JSONL 死信写入器：记录 `quarantined_at/sequence/event_id/event_time/device_id/event_type/severity/source/code/reason/payload`，单文件 64 MiB 轮转，写入串行化 |
+| `storage/src/lib.rs` | 导出 `dead_letter` 模块与 `DeadLetter` |
+| `storage/src/wal/manager.rs` | 新增 `dead_letter()`，目录为 `<wal_dir>/dead_letter`（与段文件隔离，不被回收逻辑删除） |
+| `storage/src/wal/wal_sink.rs` | `BatchSink` 持有死信写入器与 `event_quarantined` 计数；`commit_received` 对不可重试错误先隔离再确认；`replay` 遇不可重试批次逐条降级、隔离失败项后仍推进前缀；`PersistenceMetrics` 增加 `event_quarantined` |
+| `frontend/src/types/api.ts`、`features/pipeline/PipelineDashboard.tsx`、`test/fixtures.ts` | 展示“隔离事件（死信）”指标 |
+
+关键语义：
+
+- **只隔离不可重试错误**（`USPError::InvalidInput`）。数据库/超时/IO 仍按原设计重试与重放，不改变可靠性前提。
+- **死信写入失败时不确认**，返回错误让事件留在 WAL，避免以“隔离”之名静默丢数据。
+- 隔离后仍返回 `ConsumeOutcome::Failure`，因此 `consumer_errors` 与会话错误时间上升，健康状态可见异常，不会伪装成功。
+- 重放路径：批次失败且不可重试 → 逐条提交，成功者入库、失败者隔离 → `ack_prefix` 推进到批末，重放不再无限重试。
+
+### 5.4 测试
+
+| 用例 | 位置 | 断言 |
+| --- | --- | --- |
+| `poison_event_is_quarantined_and_prefix_advances` | `storage/src/wal/wal_sink.rs` | 非法事件返回 `Failure`、`event_quarantined=1`、`unacked_events=0`、仅合法事件入库、死信记录含 `event_id` 与 `E_INVALID_INPUT` |
+| `replay_quarantines_unwritable_events` | 同上 | 重放返回 Ok、隔离 1 条、`event_replay=1`、`unacked_events=0`；再次重放为空操作且死信只有 1 行 |
+| `appends_jsonl_records` | `storage/src/dead_letter.rs` | JSONL 落盘与字段完整性、追加语义 |
+| `db_unavailable_keeps_events_in_wal`（既有） | 同上 | 无数据库时仍不确认、事件保留可重放 |
+
+### 5.5 残留风险
+
+- 死信文件含明文载荷（含可能的命令行），需按保留策略清理；当前无自动清理任务，仅 64 MiB 轮转。
+- 数据库类错误达到重试上限后仍按“可重试”处理，持续不可用的数据库不会触发隔离——这是有意的：数据库恢复后应继续重放。
+- 隔离事件不会自动补写回数据库，需要人工复核（后续可加运维命令）。
+
+## 6. 回归结果
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| 后端编译 | `cargo check --workspace --all-targets` | 通过 |
+| 后端测试（全新空库 `usp_f4`，MySQL 8.4.11） | `cargo test --workspace` | **166 通过 / 0 失败** |
+| 前端构建 | `npm run build` | 通过 |
+| 前端测试 | `npm test` | 28 通过 / 2 跳过 |
+| 前后端联调 | 隔离实例 + 隔离库 | 见验收报告 |
+
+修复前后对比：空库首跑 162/1 → 166/0；`npm run build` 失败 → 通过；确认前缀可越过毒事件。

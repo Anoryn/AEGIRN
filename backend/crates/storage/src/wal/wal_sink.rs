@@ -3,6 +3,7 @@
 //! 事件处理链：WalSink（先落 WAL）→ BatchSink（MySQL 提交）→ wal.ack(真实 sequence)。
 //! 协议保证：MySQL 事务提交成功后才写 Ack 记录；提交失败/断开时不确认，
 //! 事件保留在 WAL，重启后重放（数据库级幂等，由 M5 INSERT IGNORE 保证）。
+//! 不可重试的字段级错误不会无限阻塞：事件先写入死信目录再确认序号。
 //!
 //! Each commit confirms its own sequence. WalManager advances only the committed prefix.
 
@@ -12,13 +13,14 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::Serialize;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 use usp_app_common::{USPError, USPResult};
 use usp_event_model::{ConsumeOutcome, EventSink, UnifiedEvent};
 
 use crate::batch_writer::BatchWriter;
 use crate::database::Database;
+use crate::dead_letter::DeadLetter;
 use crate::wal::manager::WalManager;
 use crate::wal::recovery::RecoveryReport;
 
@@ -92,8 +94,10 @@ pub struct BatchSink {
     db: Arc<Database>,
     writer: Arc<BatchWriter>,
     wal: Arc<WalManager>,
+    dead_letter: DeadLetter,
     event_replay: AtomicU64,
     event_replay_failed: AtomicU64,
+    event_quarantined: AtomicU64,
     processing_latency: LatencyHistogram,
 }
 
@@ -101,17 +105,22 @@ pub struct BatchSink {
 pub struct PersistenceMetrics {
     pub event_replay: u64,
     pub event_replay_failed: u64,
+    /// 因不可重试错误被隔离到死信的事件数（已确认序号，不再重放）。
+    pub event_quarantined: u64,
     pub event_processing_latency: Option<LatencySnapshot>,
 }
 
 impl BatchSink {
     pub fn new(db: Arc<Database>, writer: Arc<BatchWriter>, wal: Arc<WalManager>) -> Self {
+        let dead_letter = wal.dead_letter();
         Self {
             db,
             writer,
             wal,
+            dead_letter,
             event_replay: AtomicU64::new(0),
             event_replay_failed: AtomicU64::new(0),
+            event_quarantined: AtomicU64::new(0),
             processing_latency: LatencyHistogram::default(),
         }
     }
@@ -130,7 +139,20 @@ impl BatchSink {
         sequence: u64,
         received_at: Instant,
     ) -> USPResult<ConsumeOutcome> {
-        let result = self.writer.write_batch(&self.db, &[event]).await?;
+        let result = match self
+            .writer
+            .write_batch(&self.db, std::slice::from_ref(&event))
+            .await
+        {
+            Ok(result) => result,
+            // 不可重试（字段越界、载荷非法）：隔离事件并确认序号，
+            // 否则该序号会永久阻塞确认前缀，重放也会反复失败。
+            Err(error) if !error.is_retryable() => {
+                self.quarantine(&event, sequence, &error).await?;
+                return Ok(ConsumeOutcome::Failure);
+            }
+            Err(error) => return Err(error),
+        };
         self.processing_latency.record(received_at.elapsed());
         if let Err(e) = self.wal.ack(sequence).await {
             error!(error = %e, "wal ack failed after mysql commit; replay will dedupe");
@@ -144,10 +166,37 @@ impl BatchSink {
         Ok(ConsumeOutcome::Success)
     }
 
+    /// 把不可写入的事件落盘到死信并确认其序号。
+    ///
+    /// 死信写入失败时返回错误且**不确认**，让事件保留在 WAL 中，避免静默丢数据。
+    async fn quarantine(
+        &self,
+        event: &UnifiedEvent,
+        sequence: u64,
+        error: &USPError,
+    ) -> USPResult<()> {
+        let path = self
+            .dead_letter
+            .append(event, Some(sequence), error.code(), &error.to_string())?;
+        self.event_quarantined.fetch_add(1, Ordering::Relaxed);
+        warn!(
+            event_id = %event.event_id,
+            sequence,
+            code = error.code(),
+            path = %path.display(),
+            "event quarantined to dead letter and confirmed"
+        );
+        if let Err(ack_error) = self.wal.ack(sequence).await {
+            error!(error = %ack_error, "wal ack failed after quarantine");
+        }
+        Ok(())
+    }
+
     pub fn metrics(&self) -> PersistenceMetrics {
         PersistenceMetrics {
             event_replay: self.event_replay.load(Ordering::Relaxed),
             event_replay_failed: self.event_replay_failed.load(Ordering::Relaxed),
+            event_quarantined: self.event_quarantined.load(Ordering::Relaxed),
             event_processing_latency: self.processing_latency.snapshot(),
         }
     }
@@ -166,19 +215,41 @@ impl BatchSink {
         let batches = report.replay_events[offset..].chunks(self.writer.batch_size());
         let sequences = report.replay_sequences[offset..].chunks(self.writer.batch_size());
         for (events, sequences) in batches.zip(sequences) {
-            let result = async {
-                self.writer.write_batch(&self.db, events).await?;
-                self.wal.ack_prefix(sequences[sequences.len() - 1]).await?;
-                Ok(())
+            let last_sequence = sequences[sequences.len() - 1];
+            match self.writer.write_batch(&self.db, events).await {
+                Ok(_) => {
+                    self.wal.ack_prefix(last_sequence).await?;
+                    self.event_replay
+                        .fetch_add(events.len() as u64, Ordering::Relaxed);
+                }
+                Err(error) if !error.is_retryable() => {
+                    // 批次内含永久非法事件：逐条提交，隔离失败项后仍推进前缀，
+                    // 避免同一批被无限重试。
+                    let mut quarantined = 0u64;
+                    for (event, sequence) in events.iter().zip(sequences.iter()) {
+                        match self
+                            .writer
+                            .write_batch(&self.db, std::slice::from_ref(event))
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(batch_error) if !batch_error.is_retryable() => {
+                                self.quarantine(event, *sequence, &batch_error).await?;
+                                quarantined += 1;
+                            }
+                            Err(batch_error) => return Err(batch_error),
+                        }
+                    }
+                    self.wal.ack_prefix(last_sequence).await?;
+                    self.event_replay
+                        .fetch_add(events.len() as u64 - quarantined, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    self.event_replay_failed
+                        .fetch_add(events.len() as u64, Ordering::Relaxed);
+                    return Err(error);
+                }
             }
-            .await;
-            if result.is_err() {
-                self.event_replay_failed
-                    .fetch_add(events.len() as u64, Ordering::Relaxed);
-                return result;
-            }
-            self.event_replay
-                .fetch_add(events.len() as u64, Ordering::Relaxed);
         }
         self.wal.complete_recovery()
     }
@@ -355,5 +426,85 @@ mod tests {
 
         let (_, report) = open(&cfg);
         assert_eq!(report.replay_events.len(), 2, "events preserved for replay");
+    }
+
+    /// 字段越界的事件无法写入 MySQL，但必须被隔离并确认，不能阻塞确认前缀。
+    #[tokio::test]
+    async fn poison_event_is_quarantined_and_prefix_advances() {
+        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+            eprintln!("SKIP: USP_DATABASE_URL not set");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = wal_config(dir.path());
+        let (wal, _) = open(&cfg);
+        let db = Arc::new(crate::test_support::connect(&url, 5).await);
+        let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
+        let batch = Arc::new(BatchSink::new(db.clone(), writer.clone(), wal.clone()));
+        let sink = WalSink::with_next(wal.clone(), Arc::new(AtomicU64::new(0)), batch.clone());
+
+        let mut poison = sample_event(0);
+        poison.source = "s".repeat(65);
+        let outcome = sink.consume(poison.clone()).await.unwrap();
+        assert!(
+            matches!(outcome, ConsumeOutcome::Failure),
+            "quarantined event must not report success: {outcome:?}"
+        );
+
+        sink.consume(sample_event(1)).await.unwrap();
+
+        assert_eq!(batch.metrics().event_quarantined, 1);
+        assert_eq!(wal.metrics().unwrap().unacked_events, 0, "prefix advanced");
+        assert_eq!(writer.metrics().event_persisted, 1, "only the valid event landed");
+
+        let dead_dir = dir.path().join("dead_letter");
+        let record = std::fs::read_to_string(dead_dir.join("events.jsonl")).unwrap();
+        let line: serde_json::Value = serde_json::from_str(record.trim()).unwrap();
+        assert_eq!(line["event_id"], poison.event_id.to_string());
+        assert_eq!(line["code"], "E_INVALID_INPUT");
+        assert!(line["sequence"].as_u64().is_some());
+
+        wal.shutdown().await.unwrap();
+        db.close().await;
+    }
+
+    /// 重放遇到永久非法事件时逐条降级，隔离后仍推进前缀，不得无限重试同一批。
+    #[tokio::test]
+    async fn replay_quarantines_unwritable_events() {
+        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+            eprintln!("SKIP: USP_DATABASE_URL not set");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = wal_config(dir.path());
+        let (wal, _) = open(&cfg);
+        let mut poison = sample_event(0);
+        poison.source = "s".repeat(65);
+        wal.append_batch(&[poison.clone(), sample_event(1)])
+            .await
+            .unwrap();
+        wal.shutdown().await.unwrap();
+
+        let (wal, report) = open(&cfg);
+        assert_eq!(report.replay_events.len(), 2);
+        let db = Arc::new(crate::test_support::connect(&url, 2).await);
+        let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
+        let batch = Arc::new(BatchSink::new(db.clone(), writer.clone(), wal.clone()));
+
+        batch.replay(&report).await.unwrap();
+        assert_eq!(batch.metrics().event_quarantined, 1);
+        assert_eq!(batch.metrics().event_replay, 1);
+        assert_eq!(wal.metrics().unwrap().unacked_events, 0);
+        assert_eq!(writer.metrics().event_persisted, 1);
+
+        // 再次重放必须是空操作，不能重复隔离或重复提交。
+        batch.replay(&report).await.unwrap();
+        assert_eq!(batch.metrics().event_quarantined, 1);
+        assert_eq!(batch.metrics().event_replay, 1);
+        let dead = std::fs::read_to_string(dir.path().join("dead_letter/events.jsonl")).unwrap();
+        assert_eq!(dead.lines().count(), 1);
+
+        wal.shutdown().await.unwrap();
+        db.close().await;
     }
 }
