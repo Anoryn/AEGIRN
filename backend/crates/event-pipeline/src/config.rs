@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use usp_app_common::{USPError, USPResult};
 
+use crate::backpressure::BackpressureConfig;
+
 /// 流水线配置。所有容量与水位参数可配置，禁止无界队列。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -9,10 +11,8 @@ pub struct PipelineConfig {
     pub queue_capacity: usize,
     /// 消费者任务数量。
     pub consumer_count: usize,
-    /// 警戒水位百分比（0-100），达到后进入背压预警。
-    pub warning_watermark_pct: u8,
-    /// 满载水位百分比（0-100），达到后执行丢弃策略。
-    pub critical_watermark_pct: u8,
+    /// 背压与丢弃策略配置（M6：四级水位 + 优先级丢弃 + 高危保护）。
+    pub backpressure: BackpressureConfig,
     /// 优雅关闭等待超时（毫秒）。
     pub shutdown_timeout_ms: u64,
     /// 消费者异常后重启的基础退避（毫秒）。
@@ -26,8 +26,7 @@ impl Default for PipelineConfig {
         Self {
             queue_capacity: 100_000,
             consumer_count: 4,
-            warning_watermark_pct: 70,
-            critical_watermark_pct: 90,
+            backpressure: BackpressureConfig::default(),
             shutdown_timeout_ms: 5_000,
             consumer_restart_backoff_ms: 500,
             max_consecutive_failures: 10,
@@ -47,13 +46,9 @@ impl PipelineConfig {
                 "pipeline.consumer_count must be in 1..=64".to_string(),
             ));
         }
-        if self.warning_watermark_pct >= self.critical_watermark_pct
-            || self.critical_watermark_pct > 100
-        {
-            return Err(USPError::Config(
-                "pipeline watermarks must satisfy warning < critical <= 100".to_string(),
-            ));
-        }
+        self.backpressure
+            .validate()
+            .map_err(|e| USPError::Config(e.to_string()))?;
         if self.shutdown_timeout_ms < 100 {
             return Err(USPError::Config(
                 "pipeline.shutdown_timeout_ms must be >= 100".to_string(),
@@ -73,11 +68,11 @@ impl PipelineConfig {
     }
 
     pub fn warning_threshold(&self) -> usize {
-        self.queue_capacity * self.warning_watermark_pct as usize / 100
+        self.queue_capacity * self.backpressure.warning_pct as usize / 100
     }
 
     pub fn critical_threshold(&self) -> usize {
-        self.queue_capacity * self.critical_watermark_pct as usize / 100
+        self.queue_capacity * self.backpressure.critical_pct as usize / 100
     }
 }
 
@@ -95,7 +90,7 @@ mod tests {
     #[test]
     fn rejects_invalid_watermarks() {
         let mut cfg = PipelineConfig::default();
-        cfg.warning_watermark_pct = 95;
+        cfg.backpressure.warning_pct = 95;
         assert!(cfg.validate().is_err());
     }
 
@@ -110,11 +105,9 @@ mod tests {
     fn thresholds_are_computed() {
         let cfg = PipelineConfig {
             queue_capacity: 100,
-            warning_watermark_pct: 70,
-            critical_watermark_pct: 90,
             ..Default::default()
         };
         assert_eq!(cfg.warning_threshold(), 70);
-        assert_eq!(cfg.critical_threshold(), 90);
+        assert_eq!(cfg.critical_threshold(), 95);
     }
 }

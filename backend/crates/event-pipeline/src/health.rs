@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::backpressure::{BackpressureConfig, WatermarkState};
+
 /// 流水线运行时计数器（原子，供多生产者/消费者共享）。
 #[derive(Debug, Default)]
 pub struct PipelineState {
@@ -13,11 +15,24 @@ pub struct PipelineState {
     pub consumer_restarts: AtomicU64,
     /// 当前队列长度（入队 - 出队），用于监控积压。
     pub queue_len: AtomicU64,
+    /// 背压丢弃的事件数（M6）。
+    pub dropped: AtomicU64,
+    /// 高危事件保护失败次数（M6：满载时受保护事件也无法入队）。
+    pub protection_failures: AtomicU64,
+    /// 带滞回的水位状态（M6）。
+    pub watermark: WatermarkState,
 }
 
 impl PipelineState {
-    pub fn snapshot(&self, capacity: usize) -> PipelineHealth {
+    pub fn snapshot(&self, capacity: usize, cfg: &BackpressureConfig) -> PipelineHealth {
         let current_len = self.queue_len.load(Ordering::Relaxed) as usize;
+        let utilization = if capacity == 0 {
+            0.0
+        } else {
+            current_len as f64 * 100.0 / capacity as f64
+        };
+        // 快照时刷新水位，保证健康接口反映实时状态
+        let watermark = self.watermark.update(utilization, cfg);
         PipelineHealth {
             received: self.received.load(Ordering::Relaxed),
             enqueued: self.enqueued.load(Ordering::Relaxed),
@@ -25,13 +40,12 @@ impl PipelineState {
             consumed: self.consumed.load(Ordering::Relaxed),
             consumer_errors: self.consumer_errors.load(Ordering::Relaxed),
             consumer_restarts: self.consumer_restarts.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            protection_failures: self.protection_failures.load(Ordering::Relaxed),
             queue_len: current_len,
             queue_capacity: capacity,
-            utilization_pct: if capacity == 0 {
-                0.0
-            } else {
-                current_len as f64 * 100.0 / capacity as f64
-            },
+            utilization_pct: utilization,
+            watermark: watermark.as_str().to_string(),
         }
     }
 }
@@ -45,9 +59,15 @@ pub struct PipelineHealth {
     pub consumed: u64,
     pub consumer_errors: u64,
     pub consumer_restarts: u64,
+    /// 背压丢弃数量。
+    pub dropped: u64,
+    /// 高危保护失败数量（明确失败，非成功）。
+    pub protection_failures: u64,
     pub queue_len: usize,
     pub queue_capacity: usize,
     pub utilization_pct: f64,
+    /// 当前水位：normal / warning / high / critical。
+    pub watermark: String,
 }
 
 #[cfg(test)]
@@ -62,16 +82,25 @@ mod tests {
         state.received.store(100, SeqCst);
         state.enqueued.store(90, SeqCst);
         state.queue_len.store(25, SeqCst);
-        let health = state.snapshot(100);
+        let health = state.snapshot(100, &BackpressureConfig::default());
         assert_eq!(health.received, 100);
         assert_eq!(health.enqueued, 90);
         assert_eq!(health.utilization_pct, 25.0);
+        assert_eq!(health.watermark, "normal");
     }
 
     #[test]
     fn zero_capacity_is_safe() {
         let state = PipelineState::default();
-        let health = state.snapshot(0);
+        let health = state.snapshot(0, &BackpressureConfig::default());
         assert_eq!(health.utilization_pct, 0.0);
+    }
+
+    #[test]
+    fn snapshot_reflects_watermark() {
+        let state = PipelineState::default();
+        state.queue_len.store(96, SeqCst);
+        let health = state.snapshot(100, &BackpressureConfig::default());
+        assert_eq!(health.watermark, "critical");
     }
 }

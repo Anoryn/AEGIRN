@@ -8,6 +8,7 @@ use usp_app_common::{USPError, USPResult};
 use usp_event_model::UnifiedEvent;
 
 use crate::config::PipelineConfig;
+use crate::backpressure::DropAudit;
 use crate::health::{PipelineHealth, PipelineState};
 use crate::queue::{ConsumeOutcome, EventProducer, EventSink, QueueFullPolicy};
 
@@ -57,7 +58,14 @@ impl PipelineManager {
             .take()
             .ok_or_else(|| USPError::Pipeline("pipeline already started".to_string()))?;
 
-        let producer = EventProducer::new(tx.clone(), self.state.clone(), QueueFullPolicy::Reject);
+        let producer = EventProducer::new(
+            tx.clone(),
+            self.config.queue_capacity,
+            self.state.clone(),
+            QueueFullPolicy::Reject,
+            Arc::new(self.config.backpressure.clone()),
+            Arc::new(DropAudit::new(self.config.backpressure.audit_capacity)),
+        );
 
         let shared_rx = Arc::new(tokio::sync::Mutex::new(rx));
 
@@ -107,7 +115,7 @@ impl PipelineManager {
     }
 
     pub fn health(&self) -> PipelineHealth {
-        self.state.snapshot(self.config.queue_capacity)
+        self.state.snapshot(self.config.queue_capacity, &self.config.backpressure)
     }
 
     pub fn is_running(&self) -> bool {
@@ -215,7 +223,7 @@ mod tests {
         let mut manager = PipelineManager::new(config, sink).unwrap();
         let result = manager.start().await.unwrap();
 
-        assert!(result.producer.send(make_event()).await);
+        assert!(result.producer.send(make_event()).await.is_accepted());
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(count.load(SeqCst), 1);
         manager.shutdown().await.unwrap();
@@ -235,7 +243,7 @@ mod tests {
         let result = manager.start().await.unwrap();
 
         for _ in 0..200 {
-            assert!(result.producer.send(make_event()).await);
+            assert!(result.producer.send(make_event()).await.is_accepted());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(count.load(SeqCst), 200);

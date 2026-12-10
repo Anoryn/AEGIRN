@@ -3,6 +3,7 @@
 //! 提供有界队列、多生产者/多消费者、生命周期管理与健康快照。
 //! 关键原则：进入内存队列 ≠ 已持久化，队列只是削峰手段。
 
+pub mod backpressure;
 pub mod config;
 pub mod dedup;
 pub mod filter;
