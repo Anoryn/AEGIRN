@@ -7,6 +7,7 @@
 pub mod config;
 pub mod error;
 pub mod format;
+pub mod segment;
 
 pub use config::{FlushPolicy, WalConfig, WalStatus};
 pub use error::WalError;
