@@ -40,6 +40,7 @@ pub struct RecoveryReport {
     pub acked_sequence: u64,
     /// 需要重放的未确认事件（按 sequence 升序）。
     pub replay_events: Vec<UnifiedEvent>,
+    pub replay_sequences: Vec<u64>,
     pub truncations: Vec<TruncationAudit>,
     pub corruptions: Vec<CorruptionReport>,
     pub status: WalStatus,
@@ -51,13 +52,17 @@ pub struct RecoveryReport {
 /// - 任一 Segment 头部损坏/非尾部 CRC 损坏/未知版本 → Failed（保留现场）
 /// - 存在尾部截断 → Recovering（截断后可服务）
 /// - 其余 → Healthy
-pub fn recover(wal_dir: &Path, max_payload: u32) -> Result<(Vec<(PathBuf, SegmentScan)>, RecoveryReport), WalError> {
+pub fn recover(
+    wal_dir: &Path,
+    max_payload: u32,
+) -> Result<(Vec<(PathBuf, SegmentScan)>, RecoveryReport), WalError> {
     let mut report = RecoveryReport {
         segments_scanned: 0,
         event_records: 0,
         ack_records: 0,
         acked_sequence: 0,
         replay_events: Vec::new(),
+        replay_sequences: Vec::new(),
         truncations: Vec::new(),
         corruptions: Vec::new(),
         status: WalStatus::Healthy,
@@ -132,19 +137,19 @@ pub fn recover(wal_dir: &Path, max_payload: u32) -> Result<(Vec<(PathBuf, Segmen
         }
     }
 
-    // 重放：sequence > acked 的事件，按全局顺序
-    for (_, scan) in &scans {
-        for record in &scan.records {
-            if record.record_type == super::format::RecordType::Event
+    let mut unconfirmed: Vec<_> = scans
+        .iter()
+        .flat_map(|(_, scan)| &scan.records)
+        .filter(|record| {
+            record.record_type == super::format::RecordType::Event
                 && record.sequence > report.acked_sequence
-            {
-                let event = decode_event(&record.payload)?;
-                report.replay_events.push(event);
-            }
-        }
+        })
+        .collect();
+    unconfirmed.sort_by_key(|record| record.sequence);
+    for record in unconfirmed {
+        report.replay_events.push(decode_event(&record.payload)?);
+        report.replay_sequences.push(record.sequence);
     }
-    // 按 sequence 排序，保证跨 Segment 顺序正确
-    report.replay_events.sort_by_key(|e| e.ingest_time);
 
     info!(
         segments = report.segments_scanned,
@@ -308,7 +313,11 @@ mod tests {
 
         // 截断后文件可再次干净恢复（幂等）
         let (_, report2) = recover(dir.path(), cfg.max_record_payload).unwrap();
-        assert_eq!(report2.status, WalStatus::Healthy, "second recovery is clean");
+        assert_eq!(
+            report2.status,
+            WalStatus::Healthy,
+            "second recovery is clean"
+        );
         assert_eq!(report2.truncations.len(), 0);
         assert_eq!(report2.replay_events.len(), 1);
         let _ = path;
@@ -335,14 +344,17 @@ mod tests {
 
         // 破坏第一条记录的 payload（非尾部损坏）
         let mut file_bytes = std::fs::read(&path).unwrap();
-        let idx = crate::wal::format::SEGMENT_HEADER_LEN
-            + crate::wal::format::RECORD_HEADER_LEN
-            + 2;
+        let idx =
+            crate::wal::format::SEGMENT_HEADER_LEN + crate::wal::format::RECORD_HEADER_LEN + 2;
         file_bytes[idx] ^= 0xFF;
         std::fs::write(&path, &file_bytes).unwrap();
 
         let (_, report) = recover(dir.path(), cfg.max_record_payload).unwrap();
-        assert_eq!(report.status, WalStatus::Failed, "corruption must fail loudly");
+        assert_eq!(
+            report.status,
+            WalStatus::Failed,
+            "corruption must fail loudly"
+        );
         assert_eq!(report.corruptions.len(), 1);
         // 现场保留：文件仍在且未被删除
         assert!(path.exists(), "corrupted file must be preserved");

@@ -4,9 +4,7 @@
 //! 协议保证：MySQL 事务提交成功后才写 Ack 记录；提交失败/断开时不确认，
 //! 事件保留在 WAL，重启后重放（数据库级幂等，由 M5 INSERT IGNORE 保证）。
 //!
-//! 重要：Ack 使用 append 返回的真实全局 sequence（Ack 记录本身也消耗
-//! sequence，因此不能按"已处理条数"计数）。链路按顺序消费时精确；
-//! 并发消费需提交前缀协调器（已知限制，见交付报告）。
+//! Each commit confirms its own sequence. WalManager advances only the committed prefix.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,9 +21,9 @@ use crate::wal::manager::WalManager;
 /// 事件处理链中的 WAL 环节：先落 WAL，再交给下游（BatchSink）。
 pub struct WalSink {
     wal: Arc<WalManager>,
-    /// 最近一次 append 分配的真实 sequence（与 BatchSink 共享）。
+    /// Most recently published append sequence for diagnostics.
     last_seq: Arc<AtomicU64>,
-    next: Option<Arc<dyn EventSink>>,
+    next: Option<Arc<BatchSink>>,
 }
 
 impl WalSink {
@@ -37,11 +35,7 @@ impl WalSink {
         }
     }
 
-    pub fn with_next(
-        wal: Arc<WalManager>,
-        last_seq: Arc<AtomicU64>,
-        next: Arc<dyn EventSink>,
-    ) -> Self {
+    pub fn with_next(wal: Arc<WalManager>, last_seq: Arc<AtomicU64>, next: Arc<BatchSink>) -> Self {
         Self {
             wal,
             last_seq,
@@ -71,7 +65,7 @@ impl EventSink for WalSink {
 
         // 2. 交给下游（BatchSink → MySQL）
         if let Some(next) = &self.next {
-            next.consume(event).await?;
+            return next.commit(event, seq).await;
         }
         Ok(ConsumeOutcome::Success)
     }
@@ -81,60 +75,34 @@ impl EventSink for WalSink {
     }
 }
 
-/// MySQL 批量写入环节：提交成功后用共享的真实 sequence 确认 WAL。
+/// MySQL writer that confirms the sequence supplied with the committed event.
 pub struct BatchSink {
     db: Arc<Database>,
     writer: Arc<BatchWriter>,
     wal: Arc<WalManager>,
-    /// 与 WalSink 共享的最近 append sequence。
-    last_seq: Arc<AtomicU64>,
 }
 
 impl BatchSink {
-    pub fn new(
-        db: Arc<Database>,
-        writer: Arc<BatchWriter>,
-        wal: Arc<WalManager>,
-        last_seq: Arc<AtomicU64>,
-    ) -> Self {
-        Self {
-            db,
-            writer,
-            wal,
-            last_seq,
-        }
+    pub fn new(db: Arc<Database>, writer: Arc<BatchWriter>, wal: Arc<WalManager>) -> Self {
+        Self { db, writer, wal }
     }
 
     pub fn confirmed(&self) -> u64 {
         self.wal.acked_sequence()
     }
-}
 
-#[async_trait]
-impl EventSink for BatchSink {
-    async fn consume(&self, event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
-        // 数据库不可用：不确认，事件保留在 WAL，重启后重放
-        BatchWriter::health_check(&self.db).await?;
-
-        let result = self.writer.write_batch(&self.db, &[event.clone()]).await?;
-
-        // MySQL 提交成功 → 用真实 sequence 确认 WAL（高水位单调；重复确认幂等忽略）。
-        // 提交成功但确认失败：事件已入库，WAL 重放时 INSERT IGNORE 幂等去重。
-        let seq = self.last_seq.load(Ordering::Relaxed);
-        if let Err(e) = self.wal.ack(seq).await {
+    pub async fn commit(&self, event: UnifiedEvent, sequence: u64) -> USPResult<ConsumeOutcome> {
+        let result = self.writer.write_batch(&self.db, &[event]).await?;
+        if let Err(e) = self.wal.ack(sequence).await {
             error!(error = %e, "wal ack failed after mysql commit; replay will dedupe");
         }
 
         info!(
             inserted = result.inserted,
             duplicates = result.duplicates,
-            "batch sink committed and acked"
+            "batch sink committed"
         );
         Ok(ConsumeOutcome::Success)
-    }
-
-    fn name(&self) -> &'static str {
-        "batch-sink"
     }
 }
 
@@ -146,7 +114,7 @@ pub fn build_pipeline_sink(
     wal: Arc<WalManager>,
 ) -> (Arc<dyn EventSink>, Arc<AtomicU64>) {
     let last_seq = Arc::new(AtomicU64::new(0));
-    let batch = Arc::new(BatchSink::new(db, writer, wal.clone(), last_seq.clone()));
+    let batch = Arc::new(BatchSink::new(db, writer, wal.clone()));
     let sink = Arc::new(WalSink::with_next(wal, last_seq.clone(), batch));
     (sink, last_seq)
 }
@@ -245,7 +213,11 @@ mod tests {
         db.close().await;
 
         // 第二轮（模拟重启）：确认高水位保留，无重放
-        let db2 = Arc::new(Database::connect(&url, 5, Duration::from_secs(5)).await.unwrap());
+        let db2 = Arc::new(
+            Database::connect(&url, 5, Duration::from_secs(5))
+                .await
+                .unwrap(),
+        );
         let (wal2, report) = open(&cfg);
         assert_eq!(report.acked_sequence, expected_acked);
         assert_eq!(report.replay_events.len(), 0, "acked events not replayed");
@@ -254,7 +226,10 @@ mod tests {
         // 相同 event_id 再次写入 → INSERT IGNORE 幂等去重，不产生重复业务记录
         let writer2 = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
         let result = writer2.write_batch(&db2, &round1).await.unwrap();
-        assert_eq!(result.inserted, 0, "replay must not duplicate business rows");
+        assert_eq!(
+            result.inserted, 0,
+            "replay must not duplicate business rows"
+        );
         assert_eq!(result.duplicates, 3);
 
         wal2.shutdown().await.unwrap();

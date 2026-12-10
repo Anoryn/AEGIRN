@@ -5,6 +5,7 @@
 //! 配额：WAL 目录总上限 + 最低磁盘剩余；达到上限拒绝写入并如实报错。
 //! 并发：内部 std Mutex 保护写入状态，async 方法经 spawn_blocking 执行。
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +43,7 @@ struct WalInner {
     segment_max_seq: Vec<(u64, u64)>,
     /// 已确认高水位。
     acked_sequence: u64,
+    pending: BTreeMap<u64, bool>,
     /// 自上次刷盘以来的记录数（跨轮转累计）。
     records_since_sync: u64,
     status: WalStatus,
@@ -49,6 +51,16 @@ struct WalInner {
 }
 
 impl WalInner {
+    fn require_writable(&self) -> USPResult<()> {
+        if self.closed {
+            return Err(WalError::Closed.into());
+        }
+        if self.status == WalStatus::Failed {
+            return Err(USPError::Database("WAL requires recovery".to_string()));
+        }
+        Ok(())
+    }
+
     /// 执行刷盘并返回持久化级别。
     fn do_sync(&mut self) -> Result<Durability, WalError> {
         match self.writer.as_mut() {
@@ -70,9 +82,8 @@ impl WalInner {
             return Ok(());
         }
         let usage = self.dir_size();
-        let warning_bytes = self.config.total_quota_bytes
-            * self.config.space_warning_pct as u64
-            / 100;
+        let warning_bytes =
+            self.config.total_quota_bytes * self.config.space_warning_pct as u64 / 100;
         if usage >= warning_bytes {
             if self.status != WalStatus::Degraded {
                 warn!(
@@ -155,12 +166,7 @@ impl WalManager {
         let segment_max_seq: Vec<(u64, u64)> = scans
             .iter()
             .map(|(_, s)| {
-                let max = s
-                    .records
-                    .iter()
-                    .map(|r| r.sequence)
-                    .max()
-                    .unwrap_or(0);
+                let max = s.records.iter().map(|r| r.sequence).max().unwrap_or(0);
                 (s.header.segment_id, max)
             })
             .collect();
@@ -181,6 +187,11 @@ impl WalManager {
                 next_segment_id: next_segment_id + 1,
                 segment_max_seq,
                 acked_sequence: report.acked_sequence,
+                pending: report
+                    .replay_sequences
+                    .iter()
+                    .map(|&seq| (seq, false))
+                    .collect(),
                 records_since_sync: 0,
                 status: report.status,
                 closed: false,
@@ -201,78 +212,66 @@ impl WalManager {
     /// 调用方必须在 MySQL 提交成功后用该 sequence 调用 ack。
     /// 配额/磁盘不足时返回明确错误，不虚报成功。
     pub async fn append(&self, event: &UnifiedEvent) -> USPResult<(Durability, u64)> {
-        let encoded = {
-            let mut inner = self.inner.lock().map_err(|_| poisoned())?;
-            check_space(&inner)?;
-            let seq = inner.next_sequence;
-            inner.next_sequence += 1;
-            (
-                encode_event_record(event, seq, inner.config.max_record_payload)?,
-                seq,
-            )
-        };
-        let level = self.append_encoded_blocking(encoded.0).await?;
-        Ok((level, encoded.1))
+        self.append_batch(std::slice::from_ref(event)).await
     }
 
-    /// 批量追加。整批处理；返回（持久化边界, 批内最后一个 sequence）。
+    /// Append in sequence order and return the sequence of the last event.
     pub async fn append_batch(&self, events: &[UnifiedEvent]) -> USPResult<(Durability, u64)> {
-        let encoded = {
-            let mut inner = self.inner.lock().map_err(|_| poisoned())?;
+        let this = self.clone();
+        let events = events.to_vec();
+        spawn_blocking(move || {
+            let mut inner = this.inner.lock().map_err(|_| poisoned())?;
+            inner.require_writable()?;
+            if events.is_empty() {
+                return Ok((Durability::Buffered, 0));
+            }
             check_space(&inner)?;
-            let mut buf = Vec::with_capacity(events.len() * 256);
-            let mut last_seq = 0;
-            for event in events {
-                let seq = inner.next_sequence;
-                inner.next_sequence += 1;
-                last_seq = seq;
-                buf.extend_from_slice(&encode_event_record(
+            let first = inner.next_sequence;
+            let mut encoded = Vec::new();
+            for (offset, event) in events.iter().enumerate() {
+                encoded.extend(encode_event_record(
                     event,
-                    seq,
+                    first + offset as u64,
                     inner.config.max_record_payload,
                 )?);
             }
-            (buf, last_seq)
-        };
-        let level = self.append_encoded_blocking(encoded.0).await?;
-        Ok((level, encoded.1))
+            let last = first + events.len() as u64 - 1;
+            let level = this
+                .append_sync(&mut inner, &encoded, last, false)
+                .inspect_err(|_| {
+                    // An I/O error can leave a partial record. Resume only after recovery.
+                    inner.status = WalStatus::Failed;
+                })?;
+            inner.next_sequence = last + 1;
+            inner.pending.extend((first..=last).map(|seq| (seq, false)));
+            Ok((level, last))
+        })
+        .await
+        .map_err(|e| USPError::Database(format!("wal append task failed: {e}")))?
     }
 
-    async fn append_encoded_blocking(&self, encoded: Vec<u8>) -> USPResult<Durability> {
-        let this = self.clone();
-        spawn_blocking(move || this.append_sync(encoded))
-            .await
-            .map_err(|e| USPError::Database(format!("wal append task failed: {e}")))?
-    }
-
-    fn append_sync(&self, encoded: Vec<u8>) -> USPResult<Durability> {
-        let mut inner = self.inner.lock().map_err(|_| poisoned())?;
-        if inner.closed {
-            return Err(WalError::Closed.into());
-        }
-
+    fn append_sync(
+        &self,
+        inner: &mut WalInner,
+        encoded: &[u8],
+        last_seq: u64,
+        force_sync: bool,
+    ) -> USPResult<Durability> {
         let policy = inner.config.flush.clone();
         let mut level = Durability::Buffered;
 
         // 轮转检查：写入前确保当前段有空间
-        let seg_size = inner
-            .writer
-            .as_ref()
-            .map(|w| w.size_bytes())
-            .unwrap_or(0);
+        let seg_size = inner.writer.as_ref().map(|w| w.size_bytes()).unwrap_or(0);
         if seg_size + encoded.len() as u64 > inner.config.max_segment_size {
-            rotate(&mut inner)?;
+            rotate(inner)?;
         }
 
         if let Some(w) = inner.writer.as_mut() {
-            level = w.append_encoded(&encoded)?;
+            level = w.append_encoded(encoded)?;
         }
         inner.records_since_sync += 1;
         // 更新当前段 max_seq（先取出 writer 信息再更新，避免借用冲突）
-        let (current_segment_id, last_seq) = {
-            let w = inner.writer.as_ref().ok_or(WalError::Closed)?;
-            (w.segment_id(), inner.next_sequence - 1)
-        };
+        let current_segment_id = inner.writer.as_ref().ok_or(WalError::Closed)?.segment_id();
         if let Some(entry) = inner
             .segment_max_seq
             .iter_mut()
@@ -284,26 +283,28 @@ impl WalManager {
         }
 
         // 按策略刷盘
-        match &policy {
-            FlushPolicy::EveryRecord => {
+        match (force_sync, &policy) {
+            (true, _) | (false, FlushPolicy::EveryRecord) => {
                 level = inner.do_sync()?;
             }
-            FlushPolicy::Batch {
-                max_records,
-                max_interval_ms,
-            } => {
-                let due =
-                    inner.records_since_sync >= *max_records as u64
-                        || inner
-                            .writer
-                            .as_ref()
-                            .map(|w| w.elapsed_since_sync().as_millis() as u64 >= *max_interval_ms)
-                            .unwrap_or(false);
+            (
+                false,
+                FlushPolicy::Batch {
+                    max_records,
+                    max_interval_ms,
+                },
+            ) => {
+                let due = inner.records_since_sync >= *max_records as u64
+                    || inner
+                        .writer
+                        .as_ref()
+                        .map(|w| w.elapsed_since_sync().as_millis() as u64 >= *max_interval_ms)
+                        .unwrap_or(false);
                 if due {
                     level = inner.do_sync()?;
                 }
             }
-            FlushPolicy::Manual => {}
+            (false, FlushPolicy::Manual) => {}
         }
 
         let _ = inner.update_space_status();
@@ -325,32 +326,54 @@ impl WalManager {
         .map_err(|e| USPError::Database(format!("wal flush task failed: {e}")))?
     }
 
-    /// 确认：写入 Ack 记录（acked_sequence 高水位）并按策略落盘。
-    /// 必须在 MySQL 事务提交成功后调用。
-    pub async fn ack(&self, acked_sequence: u64) -> USPResult<Durability> {
-        let encoded = {
-            let mut inner = self.inner.lock().map_err(|_| poisoned())?;
-            if inner.closed {
-                return Err(WalError::Closed.into());
-            }
-            if acked_sequence < inner.acked_sequence {
-                // 重复或乱序确认：幂等处理，不回退高水位
+    /// Confirm one committed event. Events behind a gap stay replayable.
+    pub async fn ack(&self, sequence: u64) -> USPResult<Durability> {
+        self.confirm(sequence, false).await
+    }
+
+    /// Confirm a prefix whose events have all been committed by the caller.
+    pub async fn ack_prefix(&self, sequence: u64) -> USPResult<Durability> {
+        self.confirm(sequence, true).await
+    }
+
+    async fn confirm(&self, sequence: u64, prefix: bool) -> USPResult<Durability> {
+        let this = self.clone();
+        spawn_blocking(move || {
+            let mut inner = this.inner.lock().map_err(|_| poisoned())?;
+            inner.require_writable()?;
+            if sequence <= inner.acked_sequence {
                 return Ok(Durability::Buffered);
             }
-            inner.acked_sequence = acked_sequence;
-            let seq = inner.next_sequence;
-            inner.next_sequence += 1;
-            WalRecord::ack(seq, acked_sequence).encode_exact(inner.config.max_record_payload)?
-        };
-
-        let this = self.clone();
-        let level = spawn_blocking(move || this.append_sync(encoded))
-            .await
-            .map_err(|e| USPError::Database(format!("wal ack task failed: {e}")))??;
-
-        // Ack 记录立即刷盘（确认必须比事件更可靠）
-        self.flush().await?;
-        Ok(level)
+            if !inner.pending.contains_key(&sequence) {
+                return Err(USPError::InvalidInput(
+                    "unknown WAL event sequence".to_string(),
+                ));
+            }
+            if prefix {
+                for (_, committed) in inner.pending.range_mut(..=sequence) {
+                    *committed = true;
+                }
+            } else if let Some(committed) = inner.pending.get_mut(&sequence) {
+                *committed = true;
+            }
+            let Some((&confirmed, _)) = inner.pending.iter().take_while(|(_, done)| **done).last()
+            else {
+                return Ok(Durability::Buffered);
+            };
+            let record_seq = inner.next_sequence;
+            let encoded = WalRecord::ack(record_seq, confirmed)
+                .encode_exact(inner.config.max_record_payload)?;
+            this.append_sync(&mut inner, &encoded, record_seq, true)
+                .inspect_err(|_| {
+                    inner.status = WalStatus::Failed;
+                })?;
+            inner.next_sequence = record_seq + 1;
+            inner.acked_sequence = confirmed;
+            inner.pending = inner.pending.split_off(&(confirmed + 1));
+            Ok(Durability::Synced)
+        })
+        .await
+        .map_err(|e| USPError::Database(format!("wal ack task failed: {e}")))?
     }
 
     pub fn acked_sequence(&self) -> u64 {
@@ -393,7 +416,6 @@ impl WalManager {
             let segments = std::mem::take(&mut inner.segment_max_seq);
             let dir = inner.config.dir.clone();
             let prefix = inner.config.segment_prefix.clone();
-            drop(inner);
 
             let mut removed = 0;
             let mut kept = Vec::new();
@@ -415,7 +437,6 @@ impl WalManager {
                     kept.push((segment_id, max_seq));
                 }
             }
-            let mut inner = this.inner.lock().map_err(|_| poisoned())?;
             inner.segment_max_seq = kept;
             Ok(removed)
         })
@@ -532,7 +553,10 @@ mod tests {
         let (wal, report) = WalManager::open(cfg.clone()).unwrap();
         assert_eq!(report.status, WalStatus::Healthy);
         // Batch 策略下 append 只到 Buffered，显式 flush 推进到 Synced
-        assert_eq!(wal.append(&sample_event()).await.unwrap().0, Durability::Buffered);
+        assert_eq!(
+            wal.append(&sample_event()).await.unwrap().0,
+            Durability::Buffered
+        );
         assert_eq!(wal.flush().await.unwrap(), Durability::Synced);
         let seq = 1u64;
         wal.ack(seq).await.unwrap();
@@ -565,7 +589,11 @@ mod tests {
             let _ = wal.append(&sample_event()).await.unwrap();
         }
         let usage = wal.space_usage().unwrap();
-        assert!(usage.segments >= 2, "rotation must create new segments, got {}", usage.segments);
+        assert!(
+            usage.segments >= 2,
+            "rotation must create new segments, got {}",
+            usage.segments
+        );
         wal.shutdown().await.unwrap();
 
         // 重启恢复：所有事件可读
@@ -597,9 +625,12 @@ mod tests {
         assert_eq!(removed, 0, "unconfirmed segments must not be deleted");
 
         // 确认所有事件后：可回收除当前段外的段
-        wal.ack(20).await.unwrap();
+        wal.ack_prefix(20).await.unwrap();
         let removed = wal.recycle_confirmed().await.unwrap();
-        assert!(removed >= 1, "confirmed segments should be recycled, removed={removed}");
+        assert!(
+            removed >= 1,
+            "confirmed segments should be recycled, removed={removed}"
+        );
 
         // 未确认事件不丢失（当前段保留）
         let usage = wal.space_usage().unwrap();
@@ -653,13 +684,17 @@ mod tests {
         for _ in 0..8 {
             let _ = wal.append(&sample_event()).await.unwrap();
         }
-        wal.ack(5).await.unwrap();
+        wal.ack_prefix(5).await.unwrap();
         wal.shutdown().await.unwrap();
 
         // 重新打开：前 5 条已确认，后 3 条待重放
         let (wal2, report) = WalManager::open(cfg).unwrap();
         assert_eq!(report.acked_sequence, 5);
-        assert_eq!(report.replay_events.len(), 3, "unacked events must survive reopen");
+        assert_eq!(
+            report.replay_events.len(),
+            3,
+            "unacked events must survive reopen"
+        );
         assert_eq!(wal2.acked_sequence(), 5);
         wal2.shutdown().await.unwrap();
     }
@@ -694,7 +729,10 @@ mod tests {
         wal.shutdown().await.unwrap();
 
         let (_, report) = crate::wal::recovery::recover(&cfg.dir, cfg.max_record_payload).unwrap();
-        assert_eq!(report.event_records, 100, "all concurrent appends must persist");
+        assert_eq!(
+            report.event_records, 100,
+            "all concurrent appends must persist"
+        );
     }
 
     #[tokio::test]
@@ -734,6 +772,49 @@ mod tests {
         // 显式 flush → Synced
         assert_eq!(wal.flush().await.unwrap(), Durability::Synced);
         wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn out_of_order_commits_do_not_confirm_across_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = small_config(dir.path());
+        let (wal, _) = WalManager::open(cfg.clone()).unwrap();
+        let first = sample_event();
+        let mut second = sample_event();
+        second.ingest_time = first.ingest_time - chrono::Duration::seconds(1);
+        let mut third = sample_event();
+        third.ingest_time = second.ingest_time;
+        let (_, first_seq) = wal.append(&first).await.unwrap();
+        let (_, second_seq) = wal.append(&second).await.unwrap();
+        let (_, third_seq) = wal.append(&third).await.unwrap();
+
+        let (second_ack, third_ack) = tokio::join!(wal.ack(second_seq), wal.ack(third_seq));
+        assert_eq!(second_ack.unwrap(), Durability::Buffered);
+        assert_eq!(third_ack.unwrap(), Durability::Buffered);
+        assert_eq!(wal.acked_sequence(), 0);
+        assert_eq!(wal.recycle_confirmed().await.unwrap(), 0);
+        wal.shutdown().await.unwrap();
+
+        let (wal, report) = WalManager::open(cfg.clone()).unwrap();
+        assert_eq!(
+            report.replay_sequences,
+            vec![first_seq, second_seq, third_seq]
+        );
+        assert_eq!(
+            report
+                .replay_events
+                .iter()
+                .map(|event| event.event_id)
+                .collect::<Vec<_>>(),
+            vec![first.event_id, second.event_id, third.event_id]
+        );
+        wal.ack(third_seq).await.unwrap();
+        wal.ack(second_seq).await.unwrap();
+        assert_eq!(wal.ack(first_seq).await.unwrap(), Durability::Synced);
+        assert_eq!(wal.acked_sequence(), third_seq);
+        wal.shutdown().await.unwrap();
+        let (_, report) = WalManager::open(cfg).unwrap();
+        assert!(report.replay_events.is_empty());
     }
 
     #[tokio::test]
