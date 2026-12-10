@@ -333,4 +333,92 @@ mod tests {
         const MAX_BATCH: usize = 10_000;
         assert!(MAX_BATCH > 0);
     }
+
+    async fn mysql() -> Option<Database> {
+        let url = std::env::var("USP_M9_DATABASE_URL").ok()?;
+        let db = Database::connect(&url, 4, std::time::Duration::from_secs(5))
+            .await
+            .expect("database connection");
+        crate::run_migrations(&db).await.expect("migrations");
+        Some(db)
+    }
+
+    /// 查询索引必须匹配实际访问路径，否则分页会退化为全表扫描。
+    #[tokio::test]
+    async fn mysql_event_indexes_match_the_access_paths() {
+        let Some(db) = mysql().await else {
+            eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+            return;
+        };
+        let rows = sqlx::query(
+            "SELECT INDEX_NAME AS name, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS columns \
+             FROM information_schema.STATISTICS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'security_event' \
+             GROUP BY INDEX_NAME",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("index metadata");
+        let columns: Vec<(String, String)> = rows
+            .into_iter()
+            .map(|row| (row.get("name"), row.get("columns")))
+            .collect();
+        let of = |name: &str| {
+            columns
+                .iter()
+                .find(|(index, _)| index == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(of("idx_event_time_id"), Some("event_time,event_id"));
+        assert_eq!(
+            of("idx_device_event_time"),
+            Some("device_id,event_time,event_id")
+        );
+        assert_eq!(of("idx_type_time"), Some("event_type,event_time"));
+        assert_eq!(of("idx_severity_time"), Some("severity,event_time"));
+        db.close().await;
+    }
+
+    /// 时间窗口查询必须走到索引，不能全表扫描。
+    #[tokio::test]
+    async fn mysql_time_window_plan_uses_range_index() {
+        let Some(db) = mysql().await else {
+            eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+            return;
+        };
+        for (label, sql) in [
+            (
+                "window",
+                "EXPLAIN SELECT event_id FROM security_event \
+                 WHERE event_time >= '2026-12-01 00:00:00' AND event_time < '2026-12-02 00:00:00' \
+                 ORDER BY event_time DESC, event_id DESC LIMIT 51",
+            ),
+            (
+                "type",
+                "EXPLAIN SELECT event_id FROM security_event \
+                 WHERE event_type = 'process' AND event_time >= '2026-12-01 00:00:00' \
+                 AND event_time < '2026-12-02 00:00:00' \
+                 ORDER BY event_time DESC, event_id DESC LIMIT 51",
+            ),
+            (
+                "severity",
+                "EXPLAIN SELECT event_id FROM security_event \
+                 WHERE severity = 3 AND event_time >= '2026-12-01 00:00:00' \
+                 AND event_time < '2026-12-02 00:00:00' \
+                 ORDER BY event_time DESC, event_id DESC LIMIT 51",
+            ),
+        ] {
+            let row = sqlx::query(sql)
+                .fetch_one(db.pool())
+                .await
+                .unwrap_or_else(|error| panic!("{label} explain failed: {error}"));
+            // EXPLAIN 列序固定：id, select_type, table, partitions, type, possible_keys, key, …
+            let access: Option<String> = row.try_get(4).expect("access type column");
+            let access = access.unwrap_or_default();
+            let key: Option<String> = row.try_get(6).expect("key column");
+            assert_ne!(access, "ALL", "{label} must not full-scan, key={key:?}");
+            assert!(key.is_some(), "{label} should use an index, access={access}");
+        }
+        db.close().await;
+    }
 }
