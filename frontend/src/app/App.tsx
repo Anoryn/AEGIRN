@@ -16,6 +16,7 @@ import {
   ToolOutlined,
 } from '@ant-design/icons';
 import Overview from '../features/dashboard/Overview';
+import EventExplorer from '../features/events/EventExplorer';
 import NotImplemented from '../components/NotImplemented';
 import PipelineDashboard from '../features/pipeline/PipelineDashboard';
 
@@ -136,6 +137,7 @@ export default function App() {
       return <Overview />;
     }
     if (selected === 'system-health') return <PipelineDashboard />;
+    if (selected === 'system-events') return <EventExplorer />;
     return <NotImplemented title={LABELS[selected] ?? selected} />;
   }, [selected]);
 
