@@ -36,6 +36,14 @@ impl Database {
         &self.pool
     }
 
+    /// 开启事务（仅供本 crate 的批量写入器使用）。
+    pub(crate) async fn begin(&self) -> USPResult<sqlx::Transaction<'_, sqlx::MySql>> {
+        self.pool
+            .begin()
+            .await
+            .map_err(|e| USPError::Database(format!("begin transaction failed: {}", e)))
+    }
+
     /// 健康检查。失败时返回错误，由 diagnostics 聚合为 Unhealthy。
     pub async fn health_check(&self) -> USPResult<()> {
         sqlx::query("SELECT 1")
