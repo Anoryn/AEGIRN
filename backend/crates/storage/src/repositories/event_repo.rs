@@ -86,6 +86,8 @@ pub struct EventSummary {
     #[sqlx(try_from = "Option<String>")]
     pub correlation_id: EventIdentifier,
     pub schema_version: i16,
+    /// 列表摘要。仅包含按事件类型挑选的标识字段，不含命令行、参数与证据。
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -113,6 +115,20 @@ impl From<Option<String>> for EventIdentifier {
 
 pub(super) const EVENT_COLUMNS: &str = "event_id, CAST(device_id AS CHAR CHARACTER SET utf8mb4) AS device_id, event_type, event_time, ingest_time, source, CAST(process_instance_id AS CHAR CHARACTER SET utf8mb4) AS process_instance_id, severity, CAST(correlation_id AS CHAR CHARACTER SET utf8mb4) AS correlation_id, schema_version";
 
+/// 按事件类型挑选单个标识字段作为摘要。命令行、脱敏参数与证据字段不进入列表投影。
+const EVENT_SUMMARY_COLUMN: &str = " CAST(SUBSTRING(CASE event_type \
+     WHEN 'process' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.image_path')) \
+     WHEN 'file' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.path')) \
+     WHEN 'network' THEN CONCAT(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_addr')), ':', JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_port'))) \
+     WHEN 'dns' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name')) \
+     WHEN 'system' THEN CONCAT(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.metric')), '=', JSON_UNQUOTE(JSON_EXTRACT(payload, '$.value'))) \
+     WHEN 'api' THEN CONCAT(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.api_name')), ' ', JSON_UNQUOTE(JSON_EXTRACT(payload, '$.operation'))) \
+     WHEN 'security' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.finding_type')) \
+     WHEN 'alert' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.title')) \
+     WHEN 'audit' THEN CONCAT(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.action')), ' ', JSON_UNQUOTE(JSON_EXTRACT(payload, '$.target'))) \
+     END, 1, 160) AS CHAR CHARACTER SET utf8mb4) AS summary";
+
+
 impl EventRepository {
     /// Fetch one event by its full primary key, with a capped payload transfer.
     pub async fn detail(
@@ -122,6 +138,8 @@ impl EventRepository {
     ) -> USPResult<Option<EventDetailRow>> {
         let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
         query.push(EVENT_COLUMNS)
+            .push(",")
+            .push(EVENT_SUMMARY_COLUMN)
             .push(", CASE WHEN JSON_STORAGE_SIZE(payload) <= 65536 THEN payload ELSE NULL END AS payload FROM security_event WHERE event_id = ")
             .push_bind(event_id.to_string())
             .push(" AND event_time = ").push_bind(event_time);
@@ -142,6 +160,8 @@ impl EventRepository {
         let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
         query
             .push(EVENT_COLUMNS)
+            .push(",")
+            .push(EVENT_SUMMARY_COLUMN)
             .push(" FROM security_event WHERE event_time >= ")
             .push_bind(filters.start)
             .push(" AND event_time < ")

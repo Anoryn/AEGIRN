@@ -416,6 +416,67 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    #[tokio::test]
+    async fn mysql_summary_exposes_identifiers_only() {
+        let Some(db) = database().await else { return };
+        let time = test_time();
+        let device = DeviceId::new();
+        let fixtures = [
+            (
+                EventType::Process,
+                json!({"action": "start", "image_path": "C:\\Windows\\System32\\cmd.exe", "command_line": "cmd.exe /c secret-token"}),
+                "C:\\Windows\\System32\\cmd.exe",
+            ),
+            (EventType::File, json!({"path": "C:\\Temp\\a.txt"}), "C:\\Temp\\a.txt"),
+            (
+                EventType::Alert,
+                json!({"title": "Suspicious PowerShell", "evidence": {"raw": "hidden"}}),
+                "Suspicious PowerShell",
+            ),
+        ];
+        let mut events = Vec::new();
+        for (index, (kind, payload, _)) in fixtures.iter().enumerate() {
+            let mut event = UnifiedEvent::new(
+                device,
+                *kind,
+                time + TimeDelta::microseconds(index as i64),
+                "m9-summary",
+                Severity::High,
+                payload.clone(),
+            );
+            event.severity = Severity::High;
+            events.push(event);
+        }
+        BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &events)
+            .await
+            .unwrap();
+        let start =
+            (time - TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let end =
+            (time + TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let router = crate::routes::build_router(state(Some(db.clone())));
+        let (status, page) = request(
+            &router,
+            &format!("/api/v1/events?start={start}&end={end}&order=asc&device_id={device}"),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), fixtures.len());
+        for (row, (kind, _, expected)) in rows.iter().zip(fixtures.iter()) {
+            assert_eq!(row["event_type"], kind.as_str());
+            assert_eq!(row["summary"], *expected);
+            assert!(
+                !serde_json::to_string(row).unwrap().contains("secret-token"),
+                "list projection must not expose command lines: {row}"
+            );
+        }
+        db.close().await;
+    }
+
     pub fn url_encode(value: &str) -> String {
         value.bytes().map(|byte| format!("%{byte:02X}")).collect()
     }
