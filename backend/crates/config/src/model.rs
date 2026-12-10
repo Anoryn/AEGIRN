@@ -9,6 +9,7 @@ pub struct AppConfig {
     pub database: DatabaseConfig,
     pub collection: CollectionConfig,
     pub logging: LoggingConfig,
+    pub metrics: MetricsConfig,
 }
 
 impl Default for AppConfig {
@@ -18,6 +19,7 @@ impl Default for AppConfig {
             database: DatabaseConfig::default(),
             collection: CollectionConfig::default(),
             logging: LoggingConfig::default(),
+            metrics: MetricsConfig::default(),
         }
     }
 }
@@ -29,6 +31,46 @@ impl AppConfig {
         self.database.validate()?;
         self.collection.validate()?;
         self.logging.validate()?;
+        self.metrics.validate()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsConfig {
+    pub sample_interval_ms: u64,
+    pub history_samples: usize,
+    pub probe_timeout_ms: u64,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            sample_interval_ms: 1_000,
+            history_samples: 300,
+            probe_timeout_ms: 500,
+        }
+    }
+}
+
+impl MetricsConfig {
+    pub fn validate(&self) -> USPResult<()> {
+        if !(250..=60_000).contains(&self.sample_interval_ms) {
+            return Err(USPError::Config(
+                "metrics.sample_interval_ms must be in 250..=60000".into(),
+            ));
+        }
+        if self.history_samples > usp_app_common::metrics::SampleWindow::<()>::MAX_SAMPLES {
+            return Err(USPError::Config(
+                "metrics.history_samples must be in 0..=3600".into(),
+            ));
+        }
+        if !(1..=self.sample_interval_ms).contains(&self.probe_timeout_ms) {
+            return Err(USPError::Config(
+                "metrics probe timeout must fit within its sample interval".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -123,10 +165,7 @@ impl DatabaseConfig {
     #[tracing::instrument(skip_all)]
     pub fn database_url(&self) -> USPResult<String> {
         let url = std::env::var(&self.url_env).map_err(|_| {
-            USPError::Config(format!(
-                "environment variable {} is not set",
-                self.url_env
-            ))
+            USPError::Config(format!("environment variable {} is not set", self.url_env))
         })?;
         if url.trim().is_empty() {
             return Err(USPError::Config(format!(

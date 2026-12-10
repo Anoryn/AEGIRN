@@ -17,6 +17,11 @@
     "batch_interval_ms": 200,
     "wal_dir": "var/wal"
   },
+  "metrics": {
+    "sample_interval_ms": 1000,
+    "history_samples": 300,
+    "probe_timeout_ms": 500
+  },
   "logging": {
     "level": "info",
     "dir": "var/log",

@@ -10,6 +10,7 @@ use usp_auth::Permission;
 use usp_diagnostics::{HealthReport, OverallStatus};
 
 use crate::middleware::authenticate;
+use crate::monitoring::{PipelineHealthSnapshot, RuntimeStatus};
 use crate::state::AppState;
 
 /// 版本信息。
@@ -38,12 +39,15 @@ pub struct HealthResponse {
     pub generated_at: DateTime<Utc>,
     pub modules: Vec<usp_diagnostics::ModuleHealth>,
     pub database_ok: bool,
+    pub pipeline: Option<PipelineHealthSnapshot>,
+    pub version: VersionResponse,
 }
 
 /// 根据请求路径决定所需权限。默认拒绝：未列出的路径返回 None。
 pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
     match (method.as_str(), path) {
         ("GET", "/api/v1/health") => Some(Permission::ReadHealth),
+        ("GET", "/api/v1/metrics") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/version") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/system/status") => Some(Permission::ReadHealth),
         ("GET", p) if p.starts_with("/api/v1/events") => Some(Permission::ReadEvents),
@@ -59,6 +63,7 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/v1/health", get(health_handler))
+        .route("/api/v1/metrics", get(metrics_handler))
         .route("/api/v1/version", get(version_handler))
         .route("/api/v1/system/status", get(system_status_handler))
         .layer(TimeoutLayer::with_status_code(
@@ -85,15 +90,23 @@ async fn health_handler(State(state): State<AppState>) -> Response {
         }
     };
 
-    let database_ok = match state.database.as_ref() {
-        Some(db) => db.health_check().await.is_ok(),
-        None => false,
-    };
-
-    let status = if database_ok {
-        report.status
-    } else {
-        OverallStatus::Degraded
+    let snapshot = state
+        .monitoring
+        .as_ref()
+        .and_then(|monitor| monitor.borrow().clone());
+    let pipeline = snapshot.as_ref().map(|snapshot| snapshot.health_now());
+    let database_ok = pipeline
+        .as_ref()
+        .is_some_and(|pipeline| pipeline.mysql == Some(RuntimeStatus::Healthy));
+    let status = match (
+        report.status,
+        pipeline.as_ref().map(|pipeline| pipeline.status),
+    ) {
+        (OverallStatus::Unhealthy, _) | (_, Some(RuntimeStatus::Failed)) => {
+            OverallStatus::Unhealthy
+        }
+        (OverallStatus::Healthy, Some(RuntimeStatus::Healthy)) => OverallStatus::Healthy,
+        _ => OverallStatus::Degraded,
     };
 
     Json(HealthResponse {
@@ -101,24 +114,46 @@ async fn health_handler(State(state): State<AppState>) -> Response {
         generated_at: report.generated_at,
         modules: report.modules,
         database_ok,
+        pipeline,
+        version: version(),
     })
     .into_response()
 }
 
+async fn metrics_handler(State(state): State<AppState>) -> Response {
+    let snapshot = state
+        .monitoring
+        .as_ref()
+        .and_then(|monitor| monitor.borrow().clone());
+    match snapshot {
+        Some(snapshot) if !snapshot.expired() => Json(&*snapshot).into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "unavailable"})),
+        )
+            .into_response(),
+    }
+}
+
 async fn version_handler() -> Json<VersionResponse> {
-    Json(VersionResponse {
+    Json(version())
+}
+
+fn version() -> VersionResponse {
+    VersionResponse {
         product: "Unified Security Platform",
         version: env!("CARGO_PKG_VERSION"),
-        build: "phase1-m4",
+        build: "phase2-m8",
         schema_version: usp_event_model::SCHEMA_VERSION,
-    })
+    }
 }
 
 async fn system_status_handler(State(state): State<AppState>) -> Json<SystemStatusResponse> {
-    let database_connected = match state.database.as_ref() {
-        Some(db) => db.health_check().await.is_ok(),
-        None => false,
-    };
+    let database_connected = state.monitoring.as_ref().is_some_and(|monitor| {
+        monitor.borrow().as_ref().is_some_and(|snapshot| {
+            !snapshot.expired() && snapshot.metrics.database.connected == Some(true)
+        })
+    });
 
     Json(SystemStatusResponse {
         uptime_seconds: state.uptime_seconds(),
@@ -137,15 +172,13 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::util::ServiceExt;
+    use usp_app_core::ModuleHealth;
     use usp_auth::TokenVerifier;
     use usp_diagnostics::HealthAggregator;
-    use usp_app_core::ModuleHealth;
 
     fn test_state(token: &str) -> AppState {
         let health = HealthAggregator::new();
-        health
-            .update(ModuleHealth::healthy("test-module"))
-            .unwrap();
+        health.update(ModuleHealth::healthy("test-module")).unwrap();
         AppState::new(
             TokenVerifier::from_token(token),
             std::sync::Arc::new(health),
@@ -187,6 +220,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metrics_requires_auth_and_reports_unavailable_before_first_sample() {
+        for (token, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("Bearer secret-token"), StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let mut request = Request::builder().uri("/api/v1/metrics");
+            if let Some(token) = token {
+                request = request.header("authorization", token);
+            }
+            let response = build_router(test_state("secret-token"))
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_health_reflects_the_published_runtime_status() {
+        use crate::monitoring::{MonitoringSnapshot, PipelineMetrics};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use usp_storage::DatabaseMetrics;
+
+        for (status, legacy) in [
+            (RuntimeStatus::Healthy, "healthy"),
+            (RuntimeStatus::Degraded, "degraded"),
+            (RuntimeStatus::Failed, "unhealthy"),
+            (RuntimeStatus::Recovering, "degraded"),
+            (RuntimeStatus::Stopping, "degraded"),
+        ] {
+            let mut state = test_state("secret-token");
+            let metrics = PipelineMetrics {
+                sampled_at: Utc::now(),
+                event_received_per_second: None,
+                queue: None,
+                drops: None,
+                processing: None,
+                wal: None,
+                database: DatabaseMetrics::unavailable(),
+                batch_writer: None,
+                persistence: None,
+            };
+            let mut health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
+            health.status = status;
+            let (_, receiver) = tokio::sync::watch::channel(Some(Arc::new(MonitoringSnapshot {
+                health,
+                metrics,
+                history: vec![],
+                expires_at: Instant::now() + Duration::from_secs(5),
+            })));
+            state.monitoring = Some(receiver);
+            let response = build_router(state)
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/health")
+                        .header("authorization", "Bearer secret-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["status"], legacy);
+            assert_eq!(
+                body["pipeline"]["status"],
+                serde_json::to_value(status).unwrap()
+            );
+            assert!(body["pipeline"]["mysql"].is_null());
+            assert_eq!(body["version"]["build"], "phase2-m8");
+        }
+    }
+
+    #[tokio::test]
     async fn system_status_reports_disabled_capabilities() {
         let router = build_router(test_state("secret-token"));
         let response = router
@@ -214,9 +325,6 @@ mod tests {
             required_permission(&Method::GET, "/api/v1/health"),
             Some(Permission::ReadHealth)
         );
-        assert_eq!(
-            required_permission(&Method::DELETE, "/api/v1/events"),
-            None
-        );
+        assert_eq!(required_permission(&Method::DELETE, "/api/v1/events"), None);
     }
 }

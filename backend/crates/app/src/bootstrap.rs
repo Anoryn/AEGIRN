@@ -12,6 +12,8 @@ use usp_config::{config_path_from_env, load_from_path, write_default_template, A
 use usp_diagnostics::{init_tracing, HealthAggregator, HealthStatus, TracingGuard};
 use usp_storage::Database;
 
+use crate::monitoring::RuntimeMonitor;
+
 /// 运行时句柄。持有日志 guard 与服务器句柄，保证资源生命周期正确。
 pub struct Runtime {
     pub config: AppConfig,
@@ -19,6 +21,7 @@ pub struct Runtime {
     pub health: Arc<HealthAggregator>,
     pub shutdown_tx: broadcast::Sender<()>,
     pub database: Option<Database>,
+    pub monitor: RuntimeMonitor,
     pub _tracing_guard: TracingGuard,
 }
 
@@ -95,7 +98,8 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         }
     };
 
-    let state = AppState::new(
+    let (monitor, monitoring) = RuntimeMonitor::start(&config, database.clone()).await?;
+    let mut state = AppState::new(
         verifier,
         health.clone(),
         database.clone(),
@@ -103,7 +107,14 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         Duration::from_millis(config.server.request_timeout_ms),
     );
 
-    let server = serve(config.server.clone(), state).await?;
+    state.monitoring = Some(monitoring);
+    let server = match serve(config.server.clone(), state).await {
+        Ok(server) => server,
+        Err(error) => {
+            monitor.shutdown().await;
+            return Err(error);
+        }
+    };
     health.update(ModuleHealth::healthy("app-api"))?;
 
     let (shutdown_tx, _) = broadcast::channel(4);
@@ -114,6 +125,7 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         health,
         shutdown_tx,
         database,
+        monitor,
         _tracing_guard: tracing_guard,
     })
 }
@@ -125,6 +137,7 @@ impl Runtime {
         if let Ok(report) = self.health.report() {
             tracing::info!(status = ?report.status, "final health status");
         }
+        self.monitor.shutdown().await;
         self.server.task.abort();
         if let Some(db) = self.database.as_ref() {
             db.close().await;

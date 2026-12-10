@@ -9,6 +9,8 @@ use usp_config::ServerConfig;
 use usp_diagnostics::HealthAggregator;
 use usp_storage::Database;
 
+use crate::monitoring::MonitoringReceiver;
+
 /// API 层共享状态。不可变字段使用 Arc，便于跨请求共享。
 #[derive(Clone)]
 pub struct AppState {
@@ -18,6 +20,7 @@ pub struct AppState {
     pub role: Role,
     pub started_at: DateTime<Utc>,
     pub request_timeout: Duration,
+    pub monitoring: Option<MonitoringReceiver>,
 }
 
 impl AppState {
@@ -35,6 +38,7 @@ impl AppState {
             role,
             started_at: Utc::now(),
             request_timeout,
+            monitoring: None,
         }
     }
 

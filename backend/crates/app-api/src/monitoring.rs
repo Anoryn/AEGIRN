@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -220,6 +221,23 @@ pub struct MonitoringSnapshot {
     pub health: PipelineHealthSnapshot,
     pub metrics: PipelineMetrics,
     pub history: Vec<MetricHistoryPoint>,
+    #[serde(skip)]
+    pub expires_at: Instant,
+}
+
+impl MonitoringSnapshot {
+    pub fn health_now(&self) -> PipelineHealthSnapshot {
+        let mut health = self.health.clone();
+        if self.expired() {
+            health.stale();
+            health.mysql = None;
+        }
+        health
+    }
+
+    pub fn expired(&self) -> bool {
+        Instant::now().saturating_duration_since(self.expires_at) > Duration::ZERO
+    }
 }
 
 pub type MonitoringReceiver = watch::Receiver<Option<Arc<MonitoringSnapshot>>>;

@@ -4,6 +4,7 @@
 //! - 开发/测试：设置环境变量 `USP_CONSOLE_MODE=1` 以控制台模式运行。
 
 mod bootstrap;
+mod monitoring;
 #[cfg(windows)]
 mod service;
 
