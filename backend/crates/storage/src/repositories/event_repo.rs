@@ -88,6 +88,13 @@ pub struct EventSummary {
     pub schema_version: i16,
 }
 
+#[derive(Debug, FromRow)]
+pub struct EventDetailRow {
+    #[sqlx(flatten)]
+    pub event: EventSummary,
+    pub payload: Option<sqlx::types::Json<Value>>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
 pub struct EventIdentifier(Option<Uuid>);
@@ -107,6 +114,23 @@ impl From<Option<String>> for EventIdentifier {
 pub(super) const EVENT_COLUMNS: &str = "event_id, CAST(device_id AS CHAR CHARACTER SET utf8mb4) AS device_id, event_type, event_time, ingest_time, source, CAST(process_instance_id AS CHAR CHARACTER SET utf8mb4) AS process_instance_id, severity, CAST(correlation_id AS CHAR CHARACTER SET utf8mb4) AS correlation_id, schema_version";
 
 impl EventRepository {
+    /// Fetch one event by its full primary key, with a capped payload transfer.
+    pub async fn detail(
+        db: &Database,
+        event_id: Uuid,
+        event_time: DateTime<Utc>,
+    ) -> USPResult<Option<EventDetailRow>> {
+        let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+        query.push(EVENT_COLUMNS)
+            .push(", CASE WHEN JSON_STORAGE_SIZE(payload) <= 65536 THEN payload ELSE NULL END AS payload FROM security_event WHERE event_id = ")
+            .push_bind(event_id.to_string())
+            .push(" AND event_time = ").push_bind(event_time);
+        query
+            .build_query_as()
+            .fetch_optional(db.pool())
+            .await
+            .map_err(|error| USPError::Database(format!("event lookup failed: {error}")))
+    }
     /// Bounded keyset query. The extra row lets the caller determine whether another page exists.
     pub async fn page(db: &Database, filters: &EventWindow) -> USPResult<Vec<EventSummary>> {
         if filters.start >= filters.end

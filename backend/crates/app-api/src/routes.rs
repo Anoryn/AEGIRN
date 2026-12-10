@@ -63,6 +63,10 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/v1/events", get(crate::events::list))
+        .route(
+            "/api/v1/events/{event_id}",
+            get(crate::event_detail::detail),
+        )
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/metrics", get(metrics_handler))
         .route("/api/v1/version", get(version_handler))

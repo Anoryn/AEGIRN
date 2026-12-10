@@ -16,7 +16,7 @@ use crate::state::AppState;
 
 const QUERY_DEADLINE: Duration = Duration::from_secs(2);
 
-pub(crate) struct ApiFailure(StatusCode, &'static str, &'static str);
+pub(crate) struct ApiFailure(pub(crate) StatusCode, pub(crate) &'static str, pub(crate) &'static str);
 
 impl ApiFailure {
     pub(crate) fn invalid(message: &'static str) -> Self {
