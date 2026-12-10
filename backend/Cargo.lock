@@ -2256,6 +2256,8 @@ dependencies = [
  "usp-app-common",
  "usp-app-core",
  "usp-auth",
+ "usp-collector-core",
+ "usp-collector-windows",
  "usp-config",
  "usp-diagnostics",
  "usp-event-model",
@@ -2339,6 +2341,8 @@ dependencies = [
  "tokio",
  "tracing",
  "usp-app-common",
+ "usp-event-model",
+ "usp-event-pipeline",
  "uuid",
 ]
 
@@ -2369,6 +2373,8 @@ dependencies = [
  "tempfile",
  "tracing",
  "usp-app-common",
+ "usp-collector-core",
+ "uuid",
 ]
 
 [[package]]

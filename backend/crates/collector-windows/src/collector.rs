@@ -99,6 +99,12 @@ impl WindowsProcessCollector {
         )));
 
         self.probe = probe(&self.config.session_name);
+        info!(
+            session = %self.config.session_name,
+            elevated = self.probe.elevated,
+            stale_session = self.probe.stale_session,
+            "ETW capture capability probed"
+        );
         if !self.probe.elevated {
             warn!(
                 session = %self.config.session_name,
