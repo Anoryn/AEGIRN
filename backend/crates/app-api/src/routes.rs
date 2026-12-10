@@ -174,9 +174,12 @@ async fn health_handler(State(state): State<AppState>) -> Response {
         .as_ref()
         .and_then(|monitor| monitor.borrow().clone());
     let pipeline = snapshot.as_ref().map(|snapshot| snapshot.health_now());
-    let database_ok = pipeline
-        .as_ref()
-        .is_some_and(|pipeline| pipeline.mysql == Some(RuntimeStatus::Healthy));
+    // 数据库可用性以真实探测为准：监控快照只是补充，
+    // 快照缺失时不能把可达的数据库报告为不可用。
+    let database_ok = match state.database.as_ref() {
+        Some(database) => database.health_check().await.is_ok(),
+        None => false,
+    };
     let status = match (
         report.status,
         pipeline.as_ref().map(|pipeline| pipeline.status),
@@ -372,8 +375,51 @@ mod tests {
                 serde_json::to_value(status).unwrap()
             );
             assert!(body["pipeline"]["mysql"].is_null());
+            // 没有数据库连接时，database_ok 必须为 false，且不依赖监控快照。
+            assert_eq!(body["database_ok"], false);
             assert_eq!(body["version"]["build"], "phase2-m9");
         }
+    }
+
+    /// F5：数据库可达性必须来自真实探测，监控快照缺失时也要正确。
+    #[tokio::test]
+    async fn health_reports_database_reachability_without_monitor_snapshot() {
+        let Ok(url) = std::env::var("USP_M9_DATABASE_URL") else {
+            eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+            return;
+        };
+        let database = usp_storage::Database::connect(&url, 2, std::time::Duration::from_secs(5))
+            .await
+            .expect("database connection");
+        let mut state = test_state("secret-token");
+        state.database = Some(database.clone());
+
+        let probe = |state: AppState| {
+            build_router(state).oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+
+        let response = probe(state.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["pipeline"].is_null(), "monitor snapshot is absent");
+        assert_eq!(body["database_ok"], true, "real probe must win over snapshot");
+
+        database.close().await;
+        let response = probe(state).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["database_ok"], false, "closed pool must report unavailable");
     }
 
     #[tokio::test]
