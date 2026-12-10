@@ -18,7 +18,7 @@ pub use format::{
     decode_event, encode_event, RecordType, SegmentHeader, FORMAT_VERSION, RECORD_HEADER_LEN,
     SEGMENT_HEADER_LEN,
 };
-pub use manager::{WalManager, WalSpaceUsage};
+pub use manager::{WalManager, WalMetrics, WalSpaceUsage};
 pub use recovery::RecoveryReport;
 pub use segment::Durability;
 pub use wal_sink::{build_pipeline_sink, BatchSink, WalSink};

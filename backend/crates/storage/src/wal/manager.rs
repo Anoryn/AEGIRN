@@ -8,10 +8,12 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::Serialize;
 use tokio::task::spawn_blocking;
 use tracing::{error, info, warn};
+use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 use usp_app_common::{USPError, USPResult};
 use usp_event_model::UnifiedEvent;
 
@@ -32,10 +34,48 @@ pub struct WalSpaceUsage {
     pub disk_free_bytes: u64,
     /// Segment 数量。
     pub segments: usize,
+    pub current_segment_bytes: u64,
+    pub available_quota_bytes: u64,
+    pub quota_warning: bool,
+}
+
+#[derive(Default)]
+struct WalOperations {
+    write_attempts: AtomicU64,
+    write_failures: AtomicU64,
+    sync_attempts: AtomicU64,
+    sync_failures: AtomicU64,
+    appended_events: AtomicU64,
+    synced_on_append_events: AtomicU64,
+    append_latency: LatencyHistogram,
+    sync_latency: LatencyHistogram,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WalMetrics {
+    pub status: WalStatus,
+    pub recovery_status: WalStatus,
+    pub recovered_tails: usize,
+    pub space: Option<WalSpaceUsage>,
+    pub unacked_events: u64,
+    pub acked_events: u64,
+    pub acked_sequence: u64,
+    pub write_attempts: u64,
+    pub write_failures: u64,
+    pub sync_attempts: u64,
+    pub sync_failures: u64,
+    pub appended_events: u64,
+    pub synced_on_append_events: u64,
+    pub append_latency: Option<LatencySnapshot>,
+    pub sync_latency: Option<LatencySnapshot>,
 }
 
 struct WalInner {
     config: WalConfig,
+    operations: Arc<WalOperations>,
+    acked_events: u64,
+    recovered_tails: usize,
+    recovery_status: WalStatus,
     writer: Option<SegmentWriter>,
     next_sequence: u64,
     next_segment_id: u64,
@@ -63,13 +103,25 @@ impl WalInner {
 
     /// 执行刷盘并返回持久化级别。
     fn do_sync(&mut self) -> Result<Durability, WalError> {
-        match self.writer.as_mut() {
-            Some(w) => {
-                let level = w.sync()?;
+        let writer = self.writer.as_mut().ok_or(WalError::Closed)?;
+        let start = Instant::now();
+        self.operations
+            .sync_attempts
+            .fetch_add(1, Ordering::Relaxed);
+        let result = writer.sync();
+        self.operations.sync_latency.record(start.elapsed());
+        match result {
+            Ok(level) => {
                 self.records_since_sync = 0;
                 Ok(level)
             }
-            None => Err(WalError::Closed),
+            Err(error) => {
+                self.operations
+                    .sync_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                self.status = WalStatus::Failed;
+                Err(error)
+            }
         }
     }
 
@@ -78,7 +130,10 @@ impl WalInner {
     }
 
     fn update_space_status(&mut self) -> Result<(), WalError> {
-        if self.status == WalStatus::Failed || self.status == WalStatus::Stopping {
+        if matches!(
+            self.status,
+            WalStatus::Failed | WalStatus::Stopping | WalStatus::Recovering
+        ) {
             return Ok(());
         }
         let usage = self.dir_size();
@@ -127,7 +182,7 @@ pub fn disk_free_bytes(dir: &std::path::Path) -> Result<u64, WalError> {
 #[derive(Clone)]
 pub struct WalManager {
     inner: Arc<Mutex<WalInner>>,
-    appender_counter: Arc<AtomicU64>,
+    operations: Arc<WalOperations>,
 }
 
 impl WalManager {
@@ -179,9 +234,14 @@ impl WalManager {
             WalStatus::Recovering
         };
 
+        let operations = Arc::new(WalOperations::default());
         let manager = Self {
             inner: Arc::new(Mutex::new(WalInner {
                 config: config.clone(),
+                operations: operations.clone(),
+                acked_events: 0,
+                recovered_tails: report.truncations.len(),
+                recovery_status: report.status,
                 writer: Some(writer),
                 next_sequence: max_seq + 1,
                 next_segment_id: next_segment_id + 1,
@@ -193,10 +253,14 @@ impl WalManager {
                     .map(|&seq| (seq, false))
                     .collect(),
                 records_since_sync: 0,
-                status: report.status,
+                status: if report.replay_sequences.is_empty() {
+                    report.status
+                } else {
+                    WalStatus::Recovering
+                },
                 closed: false,
             })),
-            appender_counter: Arc::new(AtomicU64::new(0)),
+            operations,
         };
 
         info!(
@@ -219,12 +283,22 @@ impl WalManager {
     pub async fn append_batch(&self, events: &[UnifiedEvent]) -> USPResult<(Durability, u64)> {
         let this = self.clone();
         let events = events.to_vec();
-        spawn_blocking(move || {
-            let mut inner = this.inner.lock().map_err(|_| poisoned())?;
+        let start = Instant::now();
+        let result = spawn_blocking(move || this.append_events(events)).await;
+        self.operations.append_latency.record(start.elapsed());
+        result.map_err(|e| USPError::Database(format!("wal append task failed: {e}")))?
+    }
+
+    fn append_events(&self, events: Vec<UnifiedEvent>) -> USPResult<(Durability, u64)> {
+        if events.is_empty() {
+            return Ok((Durability::Buffered, 0));
+        }
+        self.operations
+            .write_attempts
+            .fetch_add(1, Ordering::Relaxed);
+        let result = (|| {
+            let mut inner = self.inner.lock().map_err(|_| poisoned())?;
             inner.require_writable()?;
-            if events.is_empty() {
-                return Ok((Durability::Buffered, 0));
-            }
             check_space(&inner)?;
             let first = inner.next_sequence;
             let mut encoded = Vec::new();
@@ -236,7 +310,7 @@ impl WalManager {
                 )?);
             }
             let last = first + events.len() as u64 - 1;
-            let level = this
+            let level = self
                 .append_sync(&mut inner, &encoded, last, false)
                 .inspect_err(|_| {
                     // An I/O error can leave a partial record. Resume only after recovery.
@@ -244,10 +318,22 @@ impl WalManager {
                 })?;
             inner.next_sequence = last + 1;
             inner.pending.extend((first..=last).map(|seq| (seq, false)));
+            self.operations
+                .appended_events
+                .fetch_add(events.len() as u64, Ordering::Relaxed);
+            if level == Durability::Synced {
+                self.operations
+                    .synced_on_append_events
+                    .fetch_add(events.len() as u64, Ordering::Relaxed);
+            }
             Ok((level, last))
-        })
-        .await
-        .map_err(|e| USPError::Database(format!("wal append task failed: {e}")))?
+        })();
+        if result.is_err() {
+            self.operations
+                .write_failures
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     fn append_sync(
@@ -308,7 +394,6 @@ impl WalManager {
         }
 
         let _ = inner.update_space_status();
-        self.appender_counter.fetch_add(1, Ordering::Relaxed);
         Ok(level)
     }
 
@@ -363,13 +448,21 @@ impl WalManager {
             let record_seq = inner.next_sequence;
             let encoded = WalRecord::ack(record_seq, confirmed)
                 .encode_exact(inner.config.max_record_payload)?;
+            this.operations
+                .write_attempts
+                .fetch_add(1, Ordering::Relaxed);
             this.append_sync(&mut inner, &encoded, record_seq, true)
                 .inspect_err(|_| {
+                    this.operations
+                        .write_failures
+                        .fetch_add(1, Ordering::Relaxed);
                     inner.status = WalStatus::Failed;
                 })?;
             inner.next_sequence = record_seq + 1;
             inner.acked_sequence = confirmed;
-            inner.pending = inner.pending.split_off(&(confirmed + 1));
+            let remaining = inner.pending.split_off(&(confirmed + 1));
+            inner.acked_events += inner.pending.len() as u64;
+            inner.pending = remaining;
             Ok(Durability::Synced)
         })
         .await
@@ -390,16 +483,62 @@ impl WalManager {
             .unwrap_or(WalStatus::Failed)
     }
 
-    /// 空间使用情况。
+    /// Measure actual files without holding the WAL append lock during directory I/O.
     pub fn space_usage(&self) -> USPResult<WalSpaceUsage> {
-        let inner = self.inner.lock().map_err(|_| poisoned())?;
-        let disk_free = disk_free_bytes(&inner.config.dir)?;
-        Ok(WalSpaceUsage {
-            wal_bytes: inner.dir_size(),
-            quota_bytes: inner.config.total_quota_bytes,
-            disk_free_bytes: disk_free,
-            segments: inner.segment_max_seq.len(),
-        })
+        let (config, current_path) = {
+            let inner = self.inner.lock().map_err(|_| poisoned())?;
+            (
+                inner.config.clone(),
+                inner.writer.as_ref().map(|writer| writer.path().to_owned()),
+            )
+        };
+        Ok(measure_space(&config, current_path.as_deref())?)
+    }
+
+    /// A busy WAL yields an unavailable sample instead of delaying the append path.
+    pub fn metrics(&self) -> Option<WalMetrics> {
+        let inner = self.inner.try_lock().ok()?;
+        let config = inner.config.clone();
+        let current_path = inner.writer.as_ref().map(|writer| writer.path().to_owned());
+        let mut metrics = WalMetrics {
+            status: inner.status,
+            recovery_status: inner.recovery_status,
+            recovered_tails: inner.recovered_tails,
+            space: None,
+            unacked_events: inner.pending.len() as u64,
+            acked_events: inner.acked_events,
+            acked_sequence: inner.acked_sequence,
+            write_attempts: self.operations.write_attempts.load(Ordering::Relaxed),
+            write_failures: self.operations.write_failures.load(Ordering::Relaxed),
+            sync_attempts: self.operations.sync_attempts.load(Ordering::Relaxed),
+            sync_failures: self.operations.sync_failures.load(Ordering::Relaxed),
+            appended_events: self.operations.appended_events.load(Ordering::Relaxed),
+            synced_on_append_events: self
+                .operations
+                .synced_on_append_events
+                .load(Ordering::Relaxed),
+            append_latency: self.operations.append_latency.snapshot(),
+            sync_latency: self.operations.sync_latency.snapshot(),
+        };
+        drop(inner);
+        metrics.space = measure_space(&config, current_path.as_deref()).ok();
+        if matches!(metrics.status, WalStatus::Healthy)
+            && metrics
+                .space
+                .as_ref()
+                .is_some_and(|space| space.quota_warning)
+        {
+            metrics.status = WalStatus::Degraded;
+        }
+        Some(metrics)
+    }
+
+    pub fn complete_recovery(&self) -> USPResult<()> {
+        let mut inner = self.inner.lock().map_err(|_| poisoned())?;
+        if inner.status == WalStatus::Recovering && inner.pending.is_empty() {
+            inner.status = WalStatus::Healthy;
+        }
+        Ok(())
     }
 
     /// 回收已确认 Segment：段内最大 sequence ≤ acked_sequence 才删除。
@@ -453,14 +592,8 @@ impl WalManager {
                 return Ok(());
             }
             inner.status = WalStatus::Stopping;
-            if let Some(w) = inner.writer.as_mut() {
-                w.finalize().map_err(|e| {
-                    error!(error = %e, "wal final flush failed during shutdown");
-                    e
-                })?;
-            }
+            inner.do_sync()?;
             inner.closed = true;
-            inner.status = WalStatus::Healthy; // 已关闭，无待处理数据
             info!("wal shutdown complete (final flush done)");
             Ok(())
         })
@@ -474,11 +607,47 @@ impl WalManager {
     }
 }
 
+fn measure_space(
+    config: &WalConfig,
+    current_path: Option<&std::path::Path>,
+) -> Result<WalSpaceUsage, WalError> {
+    let io_error = |source| WalError::Io {
+        path: config.dir.clone(),
+        source,
+    };
+    let mut wal_bytes = 0u64;
+    let mut segments = 0;
+    let mut current_segment_bytes = 0;
+    for entry in std::fs::read_dir(&config.dir).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let metadata = entry.metadata().map_err(io_error)?;
+        if metadata.is_file() {
+            wal_bytes = wal_bytes.saturating_add(metadata.len());
+            let path = entry.path();
+            if path.extension().is_some_and(|value| value == "seg") {
+                segments += 1;
+            }
+            if current_path == Some(path.as_path()) {
+                current_segment_bytes = metadata.len();
+            }
+        }
+    }
+    let warning = u128::from(wal_bytes) * 100
+        >= u128::from(config.total_quota_bytes) * u128::from(config.space_warning_pct);
+    Ok(WalSpaceUsage {
+        wal_bytes,
+        quota_bytes: config.total_quota_bytes,
+        disk_free_bytes: disk_free_bytes(&config.dir)?,
+        segments,
+        current_segment_bytes,
+        available_quota_bytes: config.total_quota_bytes.saturating_sub(wal_bytes),
+        quota_warning: warning,
+    })
+}
+
 /// 轮转：关闭当前段，创建新段。
 fn rotate(inner: &mut WalInner) -> Result<(), WalError> {
-    if let Some(w) = inner.writer.as_mut() {
-        w.sync()?;
-    }
+    inner.do_sync()?;
     let new_id = inner.next_segment_id;
     inner.next_segment_id += 1;
     let writer = SegmentWriter::create(&inner.config, new_id)?;
@@ -772,6 +941,37 @@ mod tests {
         // 显式 flush → Synced
         assert_eq!(wal.flush().await.unwrap(), Durability::Synced);
         wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metrics_use_file_lengths_and_count_confirmed_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = WalManager::open(small_config(dir.path())).unwrap();
+        let (_, sequence) = wal
+            .append_batch(&[sample_event(), sample_event()])
+            .await
+            .unwrap();
+        let metrics = wal.metrics().unwrap();
+        assert_eq!(metrics.unacked_events, 2);
+        assert_eq!(metrics.appended_events, 2);
+        assert_eq!(metrics.write_attempts, 1);
+        assert_eq!(metrics.append_latency.unwrap().count, 1);
+
+        wal.ack_prefix(sequence).await.unwrap();
+        let metrics = wal.metrics().unwrap();
+        assert_eq!(metrics.unacked_events, 0);
+        assert_eq!(metrics.acked_events, 2);
+        assert_eq!(metrics.write_attempts, 2);
+        assert!(metrics.sync_attempts >= 1);
+        let space = metrics.space.unwrap();
+        let actual = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum::<u64>();
+        assert_eq!(space.segments, 1);
+        assert_eq!(space.wal_bytes, actual);
+        assert_eq!(space.current_segment_bytes, actual);
+        assert_eq!(space.available_quota_bytes, space.quota_bytes - actual);
     }
 
     #[tokio::test]
