@@ -7,6 +7,8 @@
 pub mod config;
 pub mod error;
 pub mod format;
+pub mod manager;
+pub mod recovery;
 pub mod segment;
 
 pub use config::{FlushPolicy, WalConfig, WalStatus};

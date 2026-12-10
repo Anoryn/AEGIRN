@@ -73,7 +73,8 @@ impl SegmentWriter {
         })
     }
 
-    /// 追加一条已编码记录（仅 write，不刷盘）。返回当前持久化边界。
+    /// 追加一条已编码记录（仅写入 BufWriter 用户态缓冲，不保证到达 OS/磁盘）。
+    /// 持久化边界为 Buffered；调用方按策略调用 sync() 推进到 OsCached/Synced。
     pub fn append_encoded(&mut self, encoded: &[u8]) -> Result<Durability, WalError> {
         self.writer
             .write_all(encoded)
@@ -83,7 +84,7 @@ impl SegmentWriter {
             })?;
         self.bytes_written += encoded.len() as u64;
         self.records_since_flush += 1;
-        Ok(Durability::OsCached)
+        Ok(Durability::Buffered)
     }
 
     /// 刷盘：flush 用户态缓冲 + sync_data 到磁盘。失败返回明确错误。
@@ -301,7 +302,7 @@ mod tests {
         let cfg = config(dir.path());
         let mut writer = SegmentWriter::create(&cfg, 1).unwrap();
         let d = writer.append_encoded(&[1u8; 8]).unwrap();
-        assert_eq!(d, Durability::OsCached);
+        assert_eq!(d, Durability::Buffered, "append only reaches user-space buffer");
         let d2 = writer.sync().unwrap();
         assert_eq!(d2, Durability::Synced);
     }
