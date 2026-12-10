@@ -1,16 +1,18 @@
 use axum::extract::State;
-use axum::http::{Method, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
 use usp_auth::Permission;
 use usp_diagnostics::{HealthReport, OverallStatus};
 
+use crate::events::ApiFailure;
 use crate::middleware::authenticate;
-use crate::monitoring::{PipelineHealthSnapshot, RuntimeStatus};
+use crate::monitoring::{MonitoringSnapshot, PipelineHealthSnapshot, RuntimeStatus};
 use crate::state::AppState;
 
 /// 版本信息。
@@ -48,6 +50,9 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
     match (method.as_str(), path) {
         ("GET", "/api/v1/health") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/metrics") => Some(Permission::ReadHealth),
+        ("GET", "/api/v1/pipeline/status" | "/api/v1/pipeline/metrics") => {
+            Some(Permission::ReadHealth)
+        }
         ("GET", "/api/v1/version") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/system/status") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/events" | "/api/v1/events/{event_id}") => Some(Permission::ReadEvents),
@@ -69,6 +74,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/metrics", get(metrics_handler))
+        .route("/api/v1/pipeline/status", get(pipeline_status))
+        .route("/api/v1/pipeline/metrics", get(pipeline_metrics))
         .route("/api/v1/version", get(version_handler))
         .route("/api/v1/system/status", get(system_status_handler))
         .layer(TimeoutLayer::with_status_code(
@@ -80,7 +87,74 @@ pub fn build_router(state: AppState) -> Router {
             authenticate,
         ));
 
-    protected.with_state(state)
+    protected.with_state(state).layer(
+        CorsLayer::new()
+            .allow_origin([
+                HeaderValue::from_static("http://tauri.localhost"),
+                HeaderValue::from_static("https://tauri.localhost"),
+                HeaderValue::from_static("tauri://localhost"),
+                HeaderValue::from_static("http://localhost:1420"),
+                HeaderValue::from_static("http://127.0.0.1:1420"),
+            ])
+            .allow_methods([Method::GET])
+            .allow_headers([header::AUTHORIZATION, header::ACCEPT]),
+    )
+}
+
+fn pipeline_snapshot(state: &AppState) -> Result<std::sync::Arc<MonitoringSnapshot>, ApiFailure> {
+    state
+        .monitoring
+        .as_ref()
+        .and_then(|monitor| monitor.borrow().clone())
+        .filter(|snapshot| !snapshot.expired())
+        .ok_or_else(|| {
+            ApiFailure::unavailable("E_MONITOR_UNAVAILABLE", "pipeline snapshot unavailable")
+        })
+}
+
+#[derive(Serialize)]
+struct PipelineStatusResponse<'a> {
+    health: &'a PipelineHealthSnapshot,
+    queue: Option<&'a usp_event_pipeline::PipelineHealth>,
+    consumers: Option<ConsumerStatus<'a>>,
+    database_connected: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ConsumerStatus<'a> {
+    state: &'static str,
+    #[serde(flatten)]
+    counts: &'a usp_event_pipeline::health::ConsumerSnapshot,
+}
+
+async fn pipeline_status(State(state): State<AppState>) -> Result<Response, ApiFailure> {
+    let snapshot = pipeline_snapshot(&state)?;
+    let queue = snapshot.metrics.queue.as_ref();
+    let consumers = queue.map(|queue| {
+        let counts = &queue.consumers;
+        let state = if snapshot.health.status == RuntimeStatus::Stopping {
+            "stopping"
+        } else if counts.alive < counts.configured {
+            "degraded"
+        } else if counts.backing_off > 0 {
+            "backing_off"
+        } else {
+            "running"
+        };
+        ConsumerStatus { state, counts }
+    });
+    Ok(Json(PipelineStatusResponse {
+        health: &snapshot.health,
+        queue,
+        consumers,
+        database_connected: snapshot.metrics.database.connected,
+    })
+    .into_response())
+}
+
+async fn pipeline_metrics(State(state): State<AppState>) -> Result<Response, ApiFailure> {
+    let snapshot = pipeline_snapshot(&state)?;
+    Ok(Json(&*snapshot).into_response())
 }
 
 async fn health_handler(State(state): State<AppState>) -> Response {
@@ -148,7 +222,7 @@ fn version() -> VersionResponse {
     VersionResponse {
         product: "Unified Security Platform",
         version: env!("CARGO_PKG_VERSION"),
-        build: "phase2-m8",
+        build: "phase2-m9",
         schema_version: usp_event_model::SCHEMA_VERSION,
     }
 }
@@ -298,7 +372,92 @@ mod tests {
                 serde_json::to_value(status).unwrap()
             );
             assert!(body["pipeline"]["mysql"].is_null());
-            assert_eq!(body["version"]["build"], "phase2-m8");
+            assert_eq!(body["version"]["build"], "phase2-m9");
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_endpoints_require_auth_and_reuse_one_snapshot() {
+        use crate::events::tests::{request, state};
+        use crate::monitoring::PipelineMetrics;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use usp_event_pipeline::{PipelineConfig, PipelineState};
+        use usp_storage::DatabaseMetrics;
+
+        let mut state = state(None);
+        let runtime = PipelineState::default();
+        runtime
+            .received
+            .store(42, std::sync::atomic::Ordering::Relaxed);
+        runtime
+            .queue_len
+            .store(7, std::sync::atomic::Ordering::Relaxed);
+        let config = PipelineConfig::default();
+        let metrics = PipelineMetrics {
+            sampled_at: Utc::now(),
+            event_received_per_second: Some(2.0),
+            queue: Some(runtime.snapshot(config.queue_capacity, &config.backpressure)),
+            drops: None,
+            processing: None,
+            wal: None,
+            database: DatabaseMetrics::unavailable(),
+            batch_writer: None,
+            persistence: None,
+        };
+        let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
+        let (sender, receiver) = tokio::sync::watch::channel(Some(Arc::new(MonitoringSnapshot {
+            health,
+            metrics,
+            history: Vec::new(),
+            expires_at: Instant::now() + Duration::from_secs(10),
+        })));
+        state.monitoring = Some(receiver);
+        let router = build_router(state);
+        assert_eq!(
+            request(&router, "/api/v1/pipeline/status", false).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, body) = request(&router, "/api/v1/pipeline/status", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["queue"]["queue_len"], 7);
+        assert!(body["database_connected"].is_null());
+        assert_eq!(body["consumers"]["alive"], 0);
+        let (status, body) = request(&router, "/api/v1/pipeline/metrics", true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["metrics"]["queue"]["received"], 42);
+        assert!(body["metrics"]["wal"].is_null());
+        sender.send_replace(None);
+        let (status, body) = request(&router, "/api/v1/pipeline/status", true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "E_MONITOR_UNAVAILABLE");
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_allows_only_configured_origins() {
+        for (origin, allowed) in [
+            ("http://tauri.localhost", true),
+            ("https://example.com", false),
+        ] {
+            let response = build_router(test_state("secret-token"))
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri("/api/v1/events")
+                        .header("origin", origin)
+                        .header("access-control-request-method", "GET")
+                        .header("access-control-request-headers", "authorization")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                allowed
+            );
         }
     }
 

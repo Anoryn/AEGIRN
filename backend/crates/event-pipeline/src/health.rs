@@ -16,6 +16,10 @@ pub struct PipelineState {
     pub consumed: AtomicU64,
     pub consumer_errors: AtomicU64,
     pub consumer_restarts: AtomicU64,
+    pub(crate) consumers_configured: AtomicU64,
+    pub(crate) consumers_alive: AtomicU64,
+    pub(crate) consumers_busy: AtomicU64,
+    pub(crate) consumers_backing_off: AtomicU64,
     /// 当前队列长度（入队 - 出队），用于监控积压。
     pub queue_len: AtomicU64,
     /// 背压丢弃的事件数（M6）。
@@ -56,6 +60,12 @@ impl PipelineState {
             consumed: self.consumed.load(Ordering::Relaxed),
             consumer_errors: self.consumer_errors.load(Ordering::Relaxed),
             consumer_restarts: self.consumer_restarts.load(Ordering::Relaxed),
+            consumers: ConsumerSnapshot {
+                configured: self.consumers_configured.load(Ordering::Relaxed),
+                alive: self.consumers_alive.load(Ordering::Relaxed),
+                busy: self.consumers_busy.load(Ordering::Relaxed),
+                backing_off: self.consumers_backing_off.load(Ordering::Relaxed),
+            },
             dropped: self.dropped.load(Ordering::Relaxed),
             protection_failures: self.protection_failures.load(Ordering::Relaxed),
             queue_len: current_len,
@@ -81,6 +91,8 @@ pub struct PipelineHealth {
     pub consumed: u64,
     pub consumer_errors: u64,
     pub consumer_restarts: u64,
+    #[serde(default)]
+    pub consumers: ConsumerSnapshot,
     /// 背压丢弃数量。
     pub dropped: u64,
     /// 高危保护失败数量（明确失败，非成功）。
@@ -96,6 +108,14 @@ pub struct PipelineHealth {
     pub ingress_latency: Option<LatencySnapshot>,
     #[serde(default)]
     pub last_error_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ConsumerSnapshot {
+    pub configured: u64,
+    pub alive: u64,
+    pub busy: u64,
+    pub backing_off: u64,
 }
 
 #[cfg(test)]

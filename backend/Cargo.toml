@@ -65,7 +65,7 @@ crc32fast = "1"
 fs2 = "0.4"
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["timeout", "trace"] }
+tower-http = { version = "0.6", features = ["timeout", "trace", "cors"] }
 rand = "0.8"
 base64 = "0.22"
 constant_time_eq = "0.3"

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,6 +71,9 @@ impl PipelineManager {
         );
 
         let shared_rx = Arc::new(tokio::sync::Mutex::new(rx));
+        self.state
+            .consumers_configured
+            .store(self.config.consumer_count as u64, Relaxed);
 
         for i in 0..self.config.consumer_count {
             let rx = shared_rx.clone();
@@ -146,6 +150,7 @@ async fn consumer_loop(
     config: PipelineConfig,
     mut close: tokio::sync::watch::Receiver<bool>,
 ) {
+    let _alive = ConsumerGuard::enter(&state.consumers_alive);
     let mut consecutive_failures = 0u32;
 
     loop {
@@ -176,7 +181,11 @@ async fn consumer_loop(
             || state.utilization(config.queue_capacity),
             &config.backpressure,
         );
-        match sink.consume_received(event.event, event.received_at).await {
+        let result = {
+            let _busy = ConsumerGuard::enter(&state.consumers_busy);
+            sink.consume_received(event.event, event.received_at).await
+        };
+        match result {
             Ok(ConsumeOutcome::Success) => {
                 consecutive_failures = 0;
                 state
@@ -198,12 +207,28 @@ async fn consumer_loop(
                     state
                         .consumer_restarts
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _backoff = ConsumerGuard::enter(&state.consumers_backing_off);
                     tokio::time::sleep(Duration::from_millis(config.consumer_restart_backoff_ms))
                         .await;
                     consecutive_failures = 0;
                 }
             }
         }
+    }
+}
+
+struct ConsumerGuard<'a>(&'a AtomicU64);
+
+impl<'a> ConsumerGuard<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ConsumerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
     }
 }
 
@@ -301,6 +326,12 @@ mod tests {
         assert!(producer.is_closed());
         assert_eq!(count.load(SeqCst), 100);
         let health = manager.health();
+        assert_eq!(
+            health.consumers.configured,
+            PipelineConfig::default().consumer_count as u64
+        );
+        assert_eq!(health.consumers.alive, 0);
+        assert_eq!(health.consumers.busy, 0);
         assert_eq!(health.queue_len, 0);
         assert_eq!(health.ingress_latency.unwrap().count, 100);
     }
