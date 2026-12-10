@@ -37,6 +37,24 @@ describe('apiGetSignal', () => {
     await expect(apiGetSignal('/api/v1/events', signal)).rejects.toMatchObject({ status: 502, code: 'E_HTTP' });
   });
 
+  it('捕获关联 ID 与稳定错误码，不依赖英文文本', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ code: 'E_FORBIDDEN', message: 'role lacks the required capability' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json', 'x-request-id': '2c1f6a4e-8f2b-4d8a-9c31-6b7a5f0d1e22' },
+        }),
+      ),
+    );
+    const failure = await apiGetSignal('/api/v1/events', signal).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ApiError);
+    const apiError = failure as ApiError;
+    expect(apiError.status).toBe(403);
+    expect(apiError.code).toBe('E_FORBIDDEN');
+    expect(apiError.requestId).toBe('2c1f6a4e-8f2b-4d8a-9c31-6b7a5f0d1e22');
+  });
+
   it('未授权响应保留状态码', async () => {
     stubFetch({ code: 'E_UNAUTHORIZED', message: 'missing token' }, 401);
     const failure = await apiGetSignal('/api/v1/events', signal).catch((error: unknown) => error);

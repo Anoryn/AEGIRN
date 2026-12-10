@@ -2,7 +2,6 @@ use axum::extract::{
     rejection::{PathRejection, QueryRejection},
     Path, Query, State,
 };
-use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,7 +10,8 @@ use usp_storage::repositories::EventSummary;
 use usp_storage::EventRepository;
 use uuid::Uuid;
 
-use crate::events::{event_query, valid_time, ApiFailure};
+use crate::error::{ApiFailure, ErrorCode};
+use crate::events::{event_query, valid_time};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -45,11 +45,7 @@ pub(crate) async fn detail(
         EventRepository::detail(db, id, params.event_time)
     })
     .await?
-    .ok_or(ApiFailure(
-        StatusCode::NOT_FOUND,
-        "E_EVENT_NOT_FOUND",
-        "event not found",
-    ))?;
+    .ok_or(ApiFailure::new(ErrorCode::EventNotFound, "event not found"))?;
     let payload = row
         .payload
         .as_ref()

@@ -10,5 +10,6 @@ pub mod state;
 pub use state::{serve, AppState, ServerHandle};
 pub use routes::build_router;
 pub mod monitoring;
+pub(crate) mod error;
 mod events;
 mod event_detail;

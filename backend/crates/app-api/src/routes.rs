@@ -10,7 +10,7 @@ use tower_http::timeout::TimeoutLayer;
 use usp_auth::Permission;
 use usp_diagnostics::{HealthReport, OverallStatus};
 
-use crate::events::ApiFailure;
+use crate::error::{ApiFailure, ErrorCode};
 use crate::middleware::authenticate;
 use crate::monitoring::{MonitoringSnapshot, PipelineHealthSnapshot, RuntimeStatus};
 use crate::state::AppState;
@@ -108,7 +108,7 @@ fn pipeline_snapshot(state: &AppState) -> Result<std::sync::Arc<MonitoringSnapsh
         .and_then(|monitor| monitor.borrow().clone())
         .filter(|snapshot| !snapshot.expired())
         .ok_or_else(|| {
-            ApiFailure::unavailable("E_MONITOR_UNAVAILABLE", "pipeline snapshot unavailable")
+            ApiFailure::unavailable(ErrorCode::MonitorUnavailable, "pipeline snapshot unavailable")
         })
 }
 
@@ -160,11 +160,10 @@ async fn pipeline_metrics(State(state): State<AppState>) -> Result<Response, Api
 async fn health_handler(State(state): State<AppState>) -> Response {
     let report: HealthReport = match state.health.report() {
         Ok(report) => report,
+        // 内部错误码与细节仅写日志，不返回给调用方。
         Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"code": err.code(), "message": err.to_string()})),
-            )
+            tracing::error!(code = err.code(), error = %err, "health report failed");
+            return ApiFailure::new(ErrorCode::Internal, "health report unavailable")
                 .into_response();
         }
     };
@@ -209,11 +208,11 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
         .and_then(|monitor| monitor.borrow().clone());
     match snapshot {
         Some(snapshot) if !snapshot.expired() => Json(&*snapshot).into_response(),
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"status": "unavailable"})),
+        _ => ApiFailure::unavailable(
+            ErrorCode::MonitorUnavailable,
+            "pipeline snapshot unavailable",
         )
-            .into_response(),
+        .into_response(),
     }
 }
 
@@ -316,6 +315,57 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), expected);
+            // 统一错误结构：即使指标快照缺失也不是 {"status":"unavailable"}。
+            if expected == StatusCode::SERVICE_UNAVAILABLE {
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["code"], "E_MONITOR_UNAVAILABLE");
+                assert!(body["message"].is_string());
+            }
+        }
+    }
+
+    /// F6：认证失败与成功都带关联 ID，且错误体使用统一错误码。
+    #[tokio::test]
+    async fn responses_carry_request_id_and_unified_error_codes() {
+        for (token, expected_status, expected_code) in [
+            (None, StatusCode::UNAUTHORIZED, Some("E_UNAUTHORIZED")),
+            (
+                Some("Bearer wrong-token"),
+                StatusCode::UNAUTHORIZED,
+                Some("E_UNAUTHORIZED"),
+            ),
+            (Some("Bearer secret-token"), StatusCode::OK, None),
+        ] {
+            let mut request = Request::builder().uri("/api/v1/version");
+            if let Some(token) = token {
+                request = request.header("authorization", token);
+            }
+            let response = build_router(test_state("secret-token"))
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected_status);
+            let request_id = response.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(request_id.len(), 36, "request id must be a uuid");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            match expected_code {
+                Some(code) => {
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["code"], code);
+                    assert!(body["message"].is_string());
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    assert!(!text.contains("secret-token"), "token must not leak");
+                }
+                None => assert!(!bytes.is_empty()),
+            }
         }
     }
 

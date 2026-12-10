@@ -1,12 +1,9 @@
 use std::time::Duration;
 
 use axum::extract::{rejection::QueryRejection, Query, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use usp_event_model::{EventType, Severity};
 use usp_storage::repositories::{EventOrder, EventSummary, EventWindow};
 use usp_storage::{Database, EventRepository};
@@ -16,23 +13,7 @@ use crate::state::AppState;
 
 const QUERY_DEADLINE: Duration = Duration::from_secs(2);
 
-pub(crate) struct ApiFailure(pub(crate) StatusCode, pub(crate) &'static str, pub(crate) &'static str);
-
-impl ApiFailure {
-    pub(crate) fn invalid(message: &'static str) -> Self {
-        Self(StatusCode::BAD_REQUEST, "E_INVALID_INPUT", message)
-    }
-
-    pub(crate) fn unavailable(code: &'static str, message: &'static str) -> Self {
-        Self(StatusCode::SERVICE_UNAVAILABLE, code, message)
-    }
-}
-
-impl IntoResponse for ApiFailure {
-    fn into_response(self) -> Response {
-        (self.0, Json(json!({"code": self.1, "message": self.2}))).into_response()
-    }
-}
+use crate::error::{ApiFailure, ErrorCode};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -215,9 +196,9 @@ where
     let database = state
         .database
         .as_ref()
-        .ok_or_else(|| ApiFailure::unavailable("E_DATABASE", "event database unavailable"))?;
+        .ok_or_else(|| ApiFailure::unavailable(ErrorCode::Database, "event database unavailable"))?;
     let _permit = state.event_queries.try_acquire().map_err(|_| {
-        ApiFailure::unavailable("E_QUERY_BUSY", "event query is busy, retry shortly")
+        ApiFailure::unavailable(ErrorCode::QueryBusy, "event query is busy, retry shortly")
     })?;
     match tokio::time::timeout(
         QUERY_DEADLINE.min(state.request_timeout / 2),
@@ -228,16 +209,9 @@ where
         Ok(Ok(result)) => Ok(result),
         Ok(Err(error)) => {
             tracing::warn!(code = error.code(), "event query failed");
-            Err(ApiFailure::unavailable(
-                "E_DATABASE",
-                "event database query failed",
-            ))
+            Err(ApiFailure::unavailable(ErrorCode::Database, "event database query failed"))
         }
-        Err(_) => Err(ApiFailure(
-            StatusCode::GATEWAY_TIMEOUT,
-            "E_QUERY_TIMEOUT",
-            "event query timed out",
-        )),
+        Err(_) => Err(ApiFailure::new(ErrorCode::QueryTimeout, "event query timed out")),
     }
 }
 
@@ -277,6 +251,9 @@ pub(crate) async fn list(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use serde_json::json;
 
     use axum::{
         body::{to_bytes, Body},

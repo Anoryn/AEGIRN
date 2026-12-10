@@ -22,9 +22,16 @@ export class ApiError extends Error {
     public readonly status: number,
     public readonly code: string,
     message: string,
+    /** 服务端关联 ID（响应头 x-request-id），用于对日志排查。 */
+    public readonly requestId?: string,
   ) {
     super(message);
   }
+}
+
+/** 统一从响应头读取关联 ID；缺失时为 undefined。 */
+function requestIdOf(response: Response): string | undefined {
+  return response.headers.get('x-request-id') ?? undefined;
 }
 
 export async function apiGet<T>(path: string): Promise<T> {
@@ -42,6 +49,7 @@ export async function apiGet<T>(path: string): Promise<T> {
       response.status,
       typeof body.code === 'string' ? body.code : 'E_HTTP',
       typeof body.message === 'string' ? body.message : `HTTP ${response.status}`,
+      requestIdOf(response),
     );
   }
 
@@ -59,6 +67,7 @@ export async function apiGetSignal<T>(path: string, signal: AbortSignal): Promis
       response.status,
       typeof body.code === 'string' ? body.code : 'E_HTTP',
       typeof body.message === 'string' ? body.message : `HTTP ${response.status}`,
+      requestIdOf(response),
     );
   }
   return body as T;

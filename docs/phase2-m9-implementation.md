@@ -103,6 +103,7 @@ collector / producer
 | 状态 | 代码 | 触发 |
 | --- | --- | --- |
 | 400 | `E_INVALID_INPUT` | 参数、时间窗口、游标非法 |
+| 408 | `E_REQUEST_TIMEOUT` | 请求整体超时（统一 JSON 体） |
 | 401 | `E_UNAUTHORIZED` | 缺令牌或令牌错误 |
 | 403 | `E_FORBIDDEN` | 角色缺少能力 |
 | 404 | `E_EVENT_NOT_FOUND` | 复合主键未命中 |
@@ -110,6 +111,8 @@ collector / producer
 | 503 | `E_QUERY_BUSY` | 查询并发已满 |
 | 503 | `E_MONITOR_UNAVAILABLE` | 监控快照缺失或过期 |
 | 504 | `E_QUERY_TIMEOUT` | 超过 2s 截止时间 |
+
+所有响应都带 `x-request-id` 关联头，与 `usp::audit` 日志中的 `request_id` 对应；错误体只含 `code` 与 `message`，不含 SQL、连接串、令牌或堆栈。
 
 桌面 webview 与本地开发来源通过 `CorsLayer` 白名单放行（`tauri://localhost`、`http(s)://tauri.localhost`、`http://localhost:1420`、`http://127.0.0.1:1420`），仅允许 `GET` 与 `Authorization`/`Accept`。
 

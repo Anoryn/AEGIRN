@@ -18,7 +18,9 @@ import {
 const REFRESH_INTERVAL_MS = 5000;
 
 function describeFailure(cause: unknown): string {
-  if (cause instanceof ApiError) return describeError(cause.status, cause.code, cause.message);
+  if (cause instanceof ApiError) {
+    return describeError(cause.status, cause.code, cause.message, cause.requestId);
+  }
   return '无法连接本地服务：请求被中断或服务未启动';
 }
 

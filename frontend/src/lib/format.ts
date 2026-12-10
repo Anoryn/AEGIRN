@@ -70,22 +70,33 @@ export function shortId(value: string | null | undefined): string {
   return value ? value.slice(0, 8) : '—';
 }
 
-/** 后端错误码到可读说明的映射；未知码直接展示，避免掩盖问题。 */
+/**
+ * 后端错误码到可读说明的映射；判断依据只使用 `code`，不使用英文 message 文本。
+ * 未登记的码原样展示，避免掩盖问题。
+ */
 const ERROR_HINTS: Record<string, string> = {
-  E_DATABASE: '事件数据库不可用',
-  E_QUERY_TIMEOUT: '查询超时，请缩小时间范围',
-  E_QUERY_BUSY: '查询并发已满，请稍后重试',
-  E_INVALID_INPUT: '查询参数不合法',
-  E_EVENT_NOT_FOUND: '事件不存在或已被清理',
-  E_MONITOR_UNAVAILABLE: '监控快照不可用，后台采样可能未启动',
   E_UNAUTHORIZED: '接口令牌无效或缺失',
   E_FORBIDDEN: '当前角色缺少该接口权限',
+  E_INVALID_INPUT: '查询参数不合法',
+  E_EVENT_NOT_FOUND: '事件不存在或已被清理',
+  E_DATABASE: '事件数据库不可用',
+  E_QUERY_BUSY: '查询并发已满，请稍后重试',
+  E_QUERY_TIMEOUT: '查询超时，请缩小时间范围',
+  E_MONITOR_UNAVAILABLE: '监控快照不可用，后台采样可能未启动',
+  E_REQUEST_TIMEOUT: '请求处理超时，请稍后重试',
+  E_INTERNAL: '服务内部错误，请联系管理员并提供关联编号',
   E_HTTP: '服务返回了非预期响应',
 };
 
-export function describeError(status: number | undefined, code: string, message: string): string {
+export function describeError(
+  status: number | undefined,
+  code: string,
+  message: string,
+  requestId?: string,
+): string {
   const hint = ERROR_HINTS[code];
   const layout = status ? `HTTP ${status}` : '请求失败';
   const detail = hint ? `${code}（${hint}）` : code;
-  return `${detail} · ${layout} · ${message}`;
+  const correlation = requestId ? ` · 关联编号 ${requestId}` : '';
+  return `${detail} · ${layout} · ${message}${correlation}`;
 }

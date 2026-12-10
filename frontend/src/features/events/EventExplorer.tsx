@@ -25,7 +25,9 @@ const REFRESH_INTERVAL_MS = 15000;
 const EVENT_TYPES = ['process', 'file', 'network', 'dns', 'system', 'api', 'security', 'alert', 'audit'];
 
 function describeFailure(cause: unknown, fallback: string): string {
-  if (cause instanceof ApiError) return describeError(cause.status, cause.code, cause.message);
+  if (cause instanceof ApiError) {
+    return describeError(cause.status, cause.code, cause.message, cause.requestId);
+  }
   return `${fallback}：请求被中断或本地服务未启动`;
 }
 
