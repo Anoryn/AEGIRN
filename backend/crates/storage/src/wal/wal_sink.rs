@@ -8,15 +8,19 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
+use serde::Serialize;
 use tracing::{error, info};
+use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 use usp_app_common::{USPError, USPResult};
 use usp_event_model::{ConsumeOutcome, EventSink, UnifiedEvent};
 
 use crate::batch_writer::BatchWriter;
 use crate::database::Database;
 use crate::wal::manager::WalManager;
+use crate::wal::recovery::RecoveryReport;
 
 /// 事件处理链中的 WAL 环节：先落 WAL，再交给下游（BatchSink）。
 pub struct WalSink {
@@ -55,6 +59,14 @@ impl WalSink {
 #[async_trait]
 impl EventSink for WalSink {
     async fn consume(&self, event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+        self.consume_received(event, Instant::now()).await
+    }
+
+    async fn consume_received(
+        &self,
+        event: UnifiedEvent,
+        received_at: Instant,
+    ) -> USPResult<ConsumeOutcome> {
         // 1. WAL 持久化（按策略刷盘）；失败时如实返回错误，不得当作成功
         let (_, seq) = self
             .wal
@@ -65,7 +77,7 @@ impl EventSink for WalSink {
 
         // 2. 交给下游（BatchSink → MySQL）
         if let Some(next) = &self.next {
-            return next.commit(event, seq).await;
+            return next.commit_received(event, seq, received_at).await;
         }
         Ok(ConsumeOutcome::Success)
     }
@@ -80,11 +92,28 @@ pub struct BatchSink {
     db: Arc<Database>,
     writer: Arc<BatchWriter>,
     wal: Arc<WalManager>,
+    event_replay: AtomicU64,
+    event_replay_failed: AtomicU64,
+    processing_latency: LatencyHistogram,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PersistenceMetrics {
+    pub event_replay: u64,
+    pub event_replay_failed: u64,
+    pub event_processing_latency: Option<LatencySnapshot>,
 }
 
 impl BatchSink {
     pub fn new(db: Arc<Database>, writer: Arc<BatchWriter>, wal: Arc<WalManager>) -> Self {
-        Self { db, writer, wal }
+        Self {
+            db,
+            writer,
+            wal,
+            event_replay: AtomicU64::new(0),
+            event_replay_failed: AtomicU64::new(0),
+            processing_latency: LatencyHistogram::default(),
+        }
     }
 
     pub fn confirmed(&self) -> u64 {
@@ -92,7 +121,17 @@ impl BatchSink {
     }
 
     pub async fn commit(&self, event: UnifiedEvent, sequence: u64) -> USPResult<ConsumeOutcome> {
+        self.commit_received(event, sequence, Instant::now()).await
+    }
+
+    async fn commit_received(
+        &self,
+        event: UnifiedEvent,
+        sequence: u64,
+        received_at: Instant,
+    ) -> USPResult<ConsumeOutcome> {
         let result = self.writer.write_batch(&self.db, &[event]).await?;
+        self.processing_latency.record(received_at.elapsed());
         if let Err(e) = self.wal.ack(sequence).await {
             error!(error = %e, "wal ack failed after mysql commit; replay will dedupe");
         }
@@ -103,6 +142,41 @@ impl BatchSink {
             "batch sink committed"
         );
         Ok(ConsumeOutcome::Success)
+    }
+
+    pub fn metrics(&self) -> PersistenceMetrics {
+        PersistenceMetrics {
+            event_replay: self.event_replay.load(Ordering::Relaxed),
+            event_replay_failed: self.event_replay_failed.load(Ordering::Relaxed),
+            event_processing_latency: self.processing_latency.snapshot(),
+        }
+    }
+
+    /// Replay in WAL order before opening live ingestion. Commit each batch before its Ack.
+    pub async fn replay(&self, report: &RecoveryReport) -> USPResult<()> {
+        if report.replay_events.len() != report.replay_sequences.len() {
+            return Err(USPError::InvalidInput(
+                "incomplete WAL replay sequence".into(),
+            ));
+        }
+        let batches = report.replay_events.chunks(self.writer.batch_size());
+        let sequences = report.replay_sequences.chunks(self.writer.batch_size());
+        for (events, sequences) in batches.zip(sequences) {
+            let result = async {
+                self.writer.write_batch(&self.db, events).await?;
+                self.wal.ack_prefix(sequences[sequences.len() - 1]).await?;
+                Ok(())
+            }
+            .await;
+            if result.is_err() {
+                self.event_replay_failed
+                    .fetch_add(events.len() as u64, Ordering::Relaxed);
+                return result;
+            }
+            self.event_replay
+                .fetch_add(events.len() as u64, Ordering::Relaxed);
+        }
+        self.wal.complete_recovery()
     }
 }
 
@@ -237,6 +311,41 @@ mod tests {
     }
 
     /// 数据库不可用：WalSink 单独使用时事件保留 WAL、无确认。
+    #[tokio::test]
+    async fn recovery_replay_counts_real_commits_and_live_end_to_end() {
+        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = wal_config(dir.path());
+        let (wal, _) = open(&cfg);
+        wal.append_batch(&[sample_event(0), sample_event(1)])
+            .await
+            .unwrap();
+        wal.shutdown().await.unwrap();
+        let (wal, report) = open(&cfg);
+        let db = Arc::new(
+            Database::connect(&url, 2, Duration::from_secs(5))
+                .await
+                .unwrap(),
+        );
+        let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
+        let batch = Arc::new(BatchSink::new(db.clone(), writer.clone(), wal.clone()));
+        batch.replay(&report).await.unwrap();
+        assert_eq!(batch.metrics().event_replay, 2);
+        assert_eq!(batch.metrics().event_replay_failed, 0);
+        assert_eq!(wal.metrics().unwrap().unacked_events, 0);
+        assert_eq!(writer.metrics().event_persisted, 2);
+        assert!(batch.metrics().event_processing_latency.is_none());
+
+        let sink = WalSink::with_next(wal.clone(), Arc::new(AtomicU64::new(0)), batch.clone());
+        sink.consume(sample_event(2)).await.unwrap();
+        assert_eq!(batch.metrics().event_processing_latency.unwrap().count, 1);
+        assert_eq!(writer.metrics().event_persisted, 3);
+        wal.shutdown().await.unwrap();
+        db.close().await;
+    }
+
     #[tokio::test]
     async fn db_unavailable_keeps_events_in_wal() {
         let dir = tempfile::tempdir().unwrap();
