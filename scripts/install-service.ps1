@@ -1,6 +1,6 @@
-# USP 核心服务安装脚本
-# 必须以管理员身份运行（右键 -> 以管理员身份运行 PowerShell）
-# 用法: powershell.exe -ExecutionPolicy Bypass -File install-service.ps1
+# USP core service installer.
+# Must be run as Administrator (right-click PowerShell -> Run as Administrator).
+# Usage: powershell.exe -ExecutionPolicy Bypass -File .\install-service.ps1
 
 $ErrorActionPreference = 'Stop'
 
@@ -8,79 +8,87 @@ $ServiceName = 'USPCoreService'
 $DisplayName = 'Unified Security Platform Core Service'
 $BinaryPath = Join-Path $PSScriptRoot '..\backend\target\debug\usp-service.exe'
 
-Write-Host "=== USP 核心服务安装 ===" -ForegroundColor Cyan
+Write-Host "=== USP core service installer ===" -ForegroundColor Cyan
 
-# 1. 管理员权限检查
+# 1. Check administrator privileges
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    Write-Error "此脚本必须以管理员身份运行。请右键 PowerShell -> 以管理员身份运行。"
+    Write-Error "This script must be run as Administrator."
     exit 1
 }
-Write-Host "[OK] 管理员权限已确认" -ForegroundColor Green
+Write-Host "[OK] Administrator privileges confirmed" -ForegroundColor Green
 
-# 2. 检查二进制文件
+# 2. Check binary exists
 if (-not (Test-Path $BinaryPath)) {
-    Write-Error "找不到服务程序: $BinaryPath。请先执行 cargo build -p usp-app。"
+    Write-Error "Service binary not found: $BinaryPath. Run 'cargo build -p usp-app' first."
     exit 1
 }
 $BinaryPath = (Resolve-Path $BinaryPath).Path
-Write-Host "[OK] 服务程序: $BinaryPath" -ForegroundColor Green
+Write-Host "[OK] Service binary: $BinaryPath" -ForegroundColor Green
 
-# 3. 检查是否已存在服务
+# 3. Remove existing service if present
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existing) {
-    Write-Host "服务已存在，将先停止并删除旧服务..." -ForegroundColor Yellow
+    Write-Host "Service exists. Stopping and removing old service..." -ForegroundColor Yellow
     Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
     & sc.exe delete $ServiceName | Out-Null
     Start-Sleep -Seconds 2
 }
 
-# 4. 创建服务（demand 启动，安装后再设置为 auto）
+# 4. Create service (demand start first, set to auto later)
 & sc.exe create $ServiceName binPath= "`"$BinaryPath`"" displayName= "`"$DisplayName`"" start= demand
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "服务创建失败，sc.exe 退出码: $LASTEXITCODE"
+    Write-Error "Service creation failed. sc.exe exit code: $LASTEXITCODE"
     exit 1
 }
-Write-Host "[OK] 服务已创建" -ForegroundColor Green
+Write-Host "[OK] Service created" -ForegroundColor Green
 
-# 5. 配置服务描述与恢复策略
-& sc.exe description $ServiceName "USP 本机安全监控核心采集服务，常驻运行，关闭桌面控制台不影响采集。" | Out-Null
+# 5. Configure description and recovery policy
+& sc.exe description $ServiceName "USP local security monitoring core service. Runs continuously; closing the desktop console does not stop collection." | Out-Null
 & sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
 
-# 6. 设置为自动启动并启动服务
+# 6. Set automatic start and start service
 & sc.exe config $ServiceName start= auto | Out-Null
-Write-Host "[OK] 已设置为自动启动" -ForegroundColor Green
+Write-Host "[OK] Automatic start configured" -ForegroundColor Green
 
-Write-Host "正在启动服务..." -ForegroundColor Cyan
+Write-Host "Starting service..." -ForegroundColor Cyan
 Start-Service -Name $ServiceName
 Start-Sleep -Seconds 3
 
-# 7. 验证服务状态
+# 7. Verify service state
 $service = Get-Service -Name $ServiceName
-Write-Host "服务状态: $($service.Status)" -ForegroundColor $(if ($service.Status -eq 'Running') { 'Green' } else { 'Red' })
+Write-Host "Service state: $($service.Status)" -ForegroundColor $(if ($service.Status -eq 'Running') { 'Green' } else { 'Red' })
 
 if ($service.Status -ne 'Running') {
-    Write-Error "服务未能正常运行。请检查事件查看器 -> Windows 日志 -> 应用程序。"
+    Write-Error "Service failed to start. Check Event Viewer -> Windows Logs -> Application."
     exit 1
 }
 
-# 8. 验证 API 可用性
-Write-Host "`n验证本地 API..." -ForegroundColor Cyan
+# 8. Verify local API (token is required, so a 401 also means the service is up)
+Write-Host "" -ForegroundColor Cyan
+Write-Host "Verifying local API..." -ForegroundColor Cyan
 try {
     $response = Invoke-WebRequest -Uri 'http://127.0.0.1:8787/api/v1/version' -UseBasicParsing -TimeoutSec 5
-    Write-Host "[OK] API 响应: $($response.Content)" -ForegroundColor Green
+    Write-Host "[OK] API responded: $($response.Content)" -ForegroundColor Green
 } catch {
-    Write-Warning "API 未响应或需要令牌: $($_.Exception.Message)"
-    Write-Host "注意: 服务模式下必须配置 USP_API_TOKEN 环境变量。" -ForegroundColor Yellow
+    $status = $_.Exception.Response.StatusCode.value__
+    if ($status -eq 401) {
+        Write-Host "[OK] API is up (401 = token required, expected without header)" -ForegroundColor Green
+    } else {
+        Write-Warning "API check failed: $($_.Exception.Message)"
+        Write-Host "NOTE: In service mode, USP_API_TOKEN environment variable must be set." -ForegroundColor Yellow
+    }
 }
 
-Write-Host "`n=== 安装完成 ===" -ForegroundColor Cyan
-Write-Host "服务名称: $ServiceName"
-Write-Host "启动类型: 自动"
-Write-Host "`n常用命令:"
-Write-Host "  查看状态: Get-Service $ServiceName"
-Write-Host "  停止服务: Stop-Service $ServiceName"
-Write-Host "  启动服务: Start-Service $ServiceName"
-Write-Host "  卸载服务: sc.exe delete $ServiceName"
+Write-Host "" -ForegroundColor Cyan
+Write-Host "=== Installation complete ===" -ForegroundColor Cyan
+Write-Host "Service name: $ServiceName"
+Write-Host "Start type: Automatic"
+Write-Host ""
+Write-Host "Common commands:"
+Write-Host "  Status:   Get-Service $ServiceName"
+Write-Host "  Stop:     Stop-Service $ServiceName"
+Write-Host "  Start:    Start-Service $ServiceName"
+Write-Host "  Uninstall: sc.exe delete $ServiceName"
