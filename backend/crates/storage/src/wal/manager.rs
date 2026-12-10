@@ -6,6 +6,7 @@
 //! 并发：内部 std Mutex 保护写入状态，async 方法经 spawn_blocking 执行。
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -76,6 +77,8 @@ struct WalInner {
     acked_events: u64,
     recovered_tails: usize,
     recovery_status: WalStatus,
+    recovery_through: u64,
+    directory_lock: Option<File>,
     writer: Option<SegmentWriter>,
     next_sequence: u64,
     next_segment_id: u64,
@@ -194,6 +197,21 @@ impl WalManager {
             path: config.dir.clone(),
             source,
         })?;
+        let lock_path = config.dir.join(".wal.lock");
+        let directory_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| WalError::Io {
+                path: lock_path.clone(),
+                source,
+            })?;
+        fs2::FileExt::try_lock_exclusive(&directory_lock).map_err(|source| WalError::Io {
+            path: lock_path,
+            source,
+        })?;
 
         let (scans, mut report) = recover(&config.dir, config.max_record_payload)?;
         if report.status == WalStatus::Failed {
@@ -242,6 +260,8 @@ impl WalManager {
                 acked_events: 0,
                 recovered_tails: report.truncations.len(),
                 recovery_status: report.status,
+                recovery_through: report.replay_sequences.last().copied().unwrap_or(0),
+                directory_lock: Some(directory_lock),
                 writer: Some(writer),
                 next_sequence: max_seq + 1,
                 next_segment_id: next_segment_id + 1,
@@ -535,7 +555,7 @@ impl WalManager {
 
     pub fn complete_recovery(&self) -> USPResult<()> {
         let mut inner = self.inner.lock().map_err(|_| poisoned())?;
-        if inner.status == WalStatus::Recovering && inner.pending.is_empty() {
+        if inner.status == WalStatus::Recovering && inner.acked_sequence >= inner.recovery_through {
             inner.status = WalStatus::Healthy;
         }
         Ok(())
@@ -594,6 +614,7 @@ impl WalManager {
             inner.status = WalStatus::Stopping;
             inner.do_sync()?;
             inner.closed = true;
+            inner.directory_lock.take();
             info!("wal shutdown complete (final flush done)");
             Ok(())
         })
@@ -941,6 +962,22 @@ mod tests {
         // 显式 flush → Synced
         assert_eq!(wal.flush().await.unwrap(), Durability::Synced);
         wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_syncs_empty_header_and_excludes_second_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = small_config(dir.path());
+        let (wal, _) = WalManager::open(cfg.clone()).unwrap();
+        assert_eq!(
+            wal.space_usage().unwrap().current_segment_bytes,
+            crate::wal::SEGMENT_HEADER_LEN as u64
+        );
+        assert!(WalManager::open(cfg.clone()).is_err());
+        wal.shutdown().await.unwrap();
+        let (_, report) = WalManager::open(cfg).unwrap();
+        assert!(report.corruptions.is_empty());
+        assert!(report.replay_events.is_empty());
     }
 
     #[tokio::test]

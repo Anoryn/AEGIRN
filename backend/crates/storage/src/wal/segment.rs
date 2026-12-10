@@ -43,7 +43,7 @@ impl SegmentWriter {
     /// 创建新 Segment 文件并写入头部。
     pub fn create(config: &WalConfig, segment_id: u64) -> Result<Self, WalError> {
         let path = config.dir.join(config.segment_file_name(segment_id));
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&path)
@@ -56,17 +56,19 @@ impl SegmentWriter {
             segment_id,
             created_at_ms: Utc::now().timestamp_millis(),
         };
-        let mut writer = BufWriter::new(file);
-        writer
-            .write_all(&header.encode())
+        file.write_all(&header.encode())
             .map_err(|source| WalError::Io {
                 path: path.clone(),
                 source,
             })?;
+        file.sync_data().map_err(|source| WalError::Io {
+            path: path.clone(),
+            source,
+        })?;
         Ok(Self {
             path,
             header,
-            writer,
+            writer: BufWriter::new(file),
             bytes_written: SEGMENT_HEADER_LEN as u64,
             records_since_flush: 0,
             last_sync: std::time::Instant::now(),
