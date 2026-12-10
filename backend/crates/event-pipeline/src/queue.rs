@@ -1,6 +1,8 @@
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
+use std::time::Instant;
 
-use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::{Permit, Sender};
 use usp_event_model::UnifiedEvent;
 
 use crate::backpressure::{
@@ -11,6 +13,11 @@ use crate::health::PipelineState;
 /// 消费者处理结果与消费者 trait 已下沉至 event-model（供 storage 等层实现同一接口）。
 /// 此处 re-export 保持既有路径 `crate::queue::ConsumeOutcome` / `EventSink` 兼容。
 pub use usp_event_model::{ConsumeOutcome, EventSink};
+
+pub(crate) struct QueuedEvent {
+    pub event: UnifiedEvent,
+    pub received_at: Instant,
+}
 
 /// 队列满载策略。高层级事件在满载时受保护。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +31,7 @@ pub enum QueueFullPolicy {
 /// 事件生产者。持有有界队列发送端，可 clone 供多生产者并发使用。
 #[derive(Debug, Clone)]
 pub struct EventProducer {
-    tx: Sender<UnifiedEvent>,
+    tx: Sender<QueuedEvent>,
     /// 配置的最大容量。注意 tokio Sender::capacity() 返回剩余许可数，
     /// 不可用于利用率计算，因此显式保存配置值。
     max_capacity: usize,
@@ -36,7 +43,7 @@ pub struct EventProducer {
 
 impl EventProducer {
     pub(crate) fn new(
-        tx: Sender<UnifiedEvent>,
+        tx: Sender<QueuedEvent>,
         max_capacity: usize,
         state: Arc<PipelineState>,
         policy: QueueFullPolicy,
@@ -71,6 +78,7 @@ impl EventProducer {
     /// 2. 按水位与事件级别决定是否丢弃（低优先级先丢，同级让位）；
     /// 3. try_send；满载时受保护事件返回 ProtectionFailed（显式失败，不虚报成功）。
     pub async fn send(&self, event: UnifiedEvent) -> SendOutcome {
+        let received_at = Instant::now();
         self.state
             .received
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -80,20 +88,15 @@ impl EventProducer {
         }
 
         match self.policy {
-            QueueFullPolicy::Block => match self.tx.send(event).await {
-                Ok(()) => {
-                    self.state
-                        .enqueued
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.state
-                        .queue_len
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    SendOutcome::Accepted
-                }
+            QueueFullPolicy::Block => match self.tx.reserve().await {
+                Ok(permit) => self.enqueue(permit, event, received_at),
                 Err(_) => SendOutcome::Closed,
             },
             QueueFullPolicy::Reject => {
-                let watermark = self.state.watermark.update(self.utilization(), &self.bp_config);
+                let watermark = self
+                    .state
+                    .watermark
+                    .observe(|| self.utilization(), &self.bp_config);
                 let severity = event.severity;
                 let event_type = event.event_type;
 
@@ -114,16 +117,8 @@ impl EventProducer {
                     return SendOutcome::Dropped { reason };
                 }
 
-                match self.tx.try_send(event) {
-                    Ok(()) => {
-                        self.state
-                            .enqueued
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.state
-                            .queue_len
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        SendOutcome::Accepted
-                    }
+                match self.tx.try_reserve() {
+                    Ok(permit) => self.enqueue(permit, event, received_at),
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                         self.state
                             .queue_full
@@ -168,6 +163,22 @@ impl EventProducer {
                 }
             }
         }
+    }
+
+    fn enqueue(
+        &self,
+        permit: Permit<'_, QueuedEvent>,
+        event: UnifiedEvent,
+        received_at: Instant,
+    ) -> SendOutcome {
+        self.state.enqueued.fetch_add(1, Relaxed);
+        self.state.queue_len.fetch_add(1, Relaxed);
+        self.state.ingress_latency.record(received_at.elapsed());
+        self.state
+            .watermark
+            .observe(|| self.utilization(), &self.bp_config);
+        permit.send(QueuedEvent { event, received_at });
+        SendOutcome::Accepted
     }
 
     pub fn len(&self) -> usize {
@@ -217,7 +228,7 @@ mod tests {
     fn producer_with(
         capacity: usize,
         state: Arc<PipelineState>,
-    ) -> (EventProducer, tokio::sync::mpsc::Receiver<UnifiedEvent>) {
+    ) -> (EventProducer, tokio::sync::mpsc::Receiver<QueuedEvent>) {
         let (tx, rx) = tokio::sync::mpsc::channel(capacity);
         let producer = EventProducer::new(
             tx,
@@ -281,6 +292,9 @@ mod tests {
         assert_eq!(snap.total_dropped, 1);
         assert_eq!(snap.total_protection_failures, 1);
         assert!(snap.first_at.is_some());
+        let totals = producer.audit().totals();
+        assert_eq!(totals.by_reason[&DropReason::QueueFullUnprotected], 1);
+        assert_eq!(totals.by_severity["info"], 1);
     }
 
     #[tokio::test]
@@ -329,6 +343,9 @@ mod tests {
             state.watermark.current(),
             crate::backpressure::WatermarkLevel::Normal
         );
+        let metrics = state.watermark.metrics();
+        assert_eq!(metrics.triggers, 1);
+        assert_eq!(metrics.recoveries, 1);
     }
 
     #[tokio::test]
@@ -398,8 +415,7 @@ mod tests {
             consumer_count: 1,
             ..Default::default()
         };
-        let mut manager =
-            crate::manager::PipelineManager::new(config, Arc::new(SlowSink)).unwrap();
+        let mut manager = crate::manager::PipelineManager::new(config, Arc::new(SlowSink)).unwrap();
         let result = manager.start().await.unwrap();
 
         // 快速发送 150 条低级别事件，消费者慢 → 队列积压触发背压
@@ -425,7 +441,11 @@ mod tests {
         // 等待消费者排空后恢复
         tokio::time::sleep(Duration::from_millis(2500)).await;
         let after = manager.health();
-        assert!(after.queue_len < 60, "queue should drain, len={}", after.queue_len);
+        assert!(
+            after.queue_len < 60,
+            "queue should drain, len={}",
+            after.queue_len
+        );
         // 恢复后新事件可接收
         assert!(result.producer.send(sample_event()).await.is_accepted());
 

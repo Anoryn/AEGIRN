@@ -1,8 +1,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
+
 use serde::{Deserialize, Serialize};
 
-use crate::backpressure::{BackpressureConfig, WatermarkState};
+use crate::backpressure::{BackpressureConfig, WatermarkMetrics, WatermarkState};
 
 /// 流水线运行时计数器（原子，供多生产者/消费者共享）。
 #[derive(Debug, Default)]
@@ -21,18 +23,25 @@ pub struct PipelineState {
     pub protection_failures: AtomicU64,
     /// 带滞回的水位状态（M6）。
     pub watermark: WatermarkState,
+    pub(crate) ingress_latency: LatencyHistogram,
 }
 
 impl PipelineState {
-    pub fn snapshot(&self, capacity: usize, cfg: &BackpressureConfig) -> PipelineHealth {
+    pub fn utilization(&self, capacity: usize) -> f64 {
+        if capacity == 0 {
+            return 0.0;
+        }
+        self.queue_len.load(Ordering::Relaxed) as f64 * 100.0 / capacity as f64
+    }
+
+    pub fn snapshot(&self, capacity: usize, _cfg: &BackpressureConfig) -> PipelineHealth {
         let current_len = self.queue_len.load(Ordering::Relaxed) as usize;
         let utilization = if capacity == 0 {
             0.0
         } else {
             current_len as f64 * 100.0 / capacity as f64
         };
-        // 快照时刷新水位，保证健康接口反映实时状态
-        let watermark = self.watermark.update(utilization, cfg);
+        let watermark = self.watermark.current();
         PipelineHealth {
             received: self.received.load(Ordering::Relaxed),
             enqueued: self.enqueued.load(Ordering::Relaxed),
@@ -46,6 +55,8 @@ impl PipelineState {
             queue_capacity: capacity,
             utilization_pct: utilization,
             watermark: watermark.as_str().to_string(),
+            backpressure: self.watermark.metrics(),
+            ingress_latency: self.ingress_latency.snapshot(),
         }
     }
 }
@@ -68,6 +79,10 @@ pub struct PipelineHealth {
     pub utilization_pct: f64,
     /// 当前水位：normal / warning / high / critical。
     pub watermark: String,
+    #[serde(default)]
+    pub backpressure: WatermarkMetrics,
+    #[serde(default)]
+    pub ingress_latency: Option<LatencySnapshot>,
 }
 
 #[cfg(test)]
@@ -100,6 +115,7 @@ mod tests {
     fn snapshot_reflects_watermark() {
         let state = PipelineState::default();
         state.queue_len.store(96, SeqCst);
+        state.watermark.update(96.0, &BackpressureConfig::default());
         let health = state.snapshot(100, &BackpressureConfig::default());
         assert_eq!(health.watermark, "critical");
     }

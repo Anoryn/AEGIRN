@@ -7,8 +7,9 @@
 //! - 水位降级需要滞回，防止阈值附近抖动造成持续丢弃。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -135,35 +136,107 @@ impl BackpressureConfig {
 }
 
 /// 带滞回的水位状态。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WatermarkState {
-    level: AtomicU8,
+    entered: AtomicU64,
+    started: Instant,
+    duration_ms: [AtomicU64; 4],
+    triggers: AtomicU64,
+    recoveries: AtomicU64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WatermarkMetrics {
+    pub warning_duration_ms: u64,
+    pub high_duration_ms: u64,
+    pub critical_duration_ms: u64,
+    pub triggers: u64,
+    pub recoveries: u64,
+}
+
+impl Default for WatermarkState {
+    fn default() -> Self {
+        Self {
+            entered: AtomicU64::new(0),
+            started: Instant::now(),
+            duration_ms: Default::default(),
+            triggers: AtomicU64::new(0),
+            recoveries: AtomicU64::new(0),
+        }
+    }
 }
 
 impl WatermarkState {
-    pub fn current(&self) -> WatermarkLevel {
-        WatermarkLevel::from_u8(self.level.load(Ordering::Relaxed))
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
     }
 
-    /// 根据当前利用率更新水位。升级立即生效；降级需利用率低于本级阈值 − 滞回。
-    pub fn update(&self, utilization_pct: f64, cfg: &BackpressureConfig) -> WatermarkLevel {
-        let target = Self::level_for(utilization_pct, cfg);
-        let current = self.current();
-        let next = if target > current {
-            target
-        } else if target < current {
-            let downgrade_barrier = cfg.entry_threshold(current) - cfg.recovery_hysteresis_pct as f64;
-            if utilization_pct < downgrade_barrier {
-                target
-            } else {
-                current
-            }
-        } else {
-            current
+    fn level(encoded: u64) -> WatermarkLevel {
+        WatermarkLevel::from_u8((encoded & 3) as u8)
+    }
+
+    pub fn current(&self) -> WatermarkLevel {
+        Self::level(self.entered.load(Ordering::Relaxed))
+    }
+
+    pub fn metrics(&self) -> WatermarkMetrics {
+        let entered = self.entered.load(Ordering::Relaxed);
+        let level = Self::level(entered);
+        let duration = |at: WatermarkLevel| {
+            self.duration_ms[WatermarkLevel::to_u8(at) as usize].load(Ordering::Relaxed)
+                + if at == level {
+                    self.now_ms().saturating_sub(entered >> 2)
+                } else {
+                    0
+                }
         };
-        self.level
-            .store(WatermarkLevel::to_u8(next), Ordering::Relaxed);
-        next
+        WatermarkMetrics {
+            warning_duration_ms: duration(WatermarkLevel::Warning),
+            high_duration_ms: duration(WatermarkLevel::High),
+            critical_duration_ms: duration(WatermarkLevel::Critical),
+            triggers: self.triggers.load(Ordering::Relaxed),
+            recoveries: self.recoveries.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn update(&self, utilization_pct: f64, cfg: &BackpressureConfig) -> WatermarkLevel {
+        self.observe(|| utilization_pct, cfg)
+    }
+
+    /// Apply M6 thresholds against a fresh utilization observation on CAS retry.
+    pub(crate) fn observe(
+        &self,
+        utilization: impl Fn() -> f64,
+        cfg: &BackpressureConfig,
+    ) -> WatermarkLevel {
+        loop {
+            let entered = self.entered.load(Ordering::Relaxed);
+            let pct = utilization();
+            let target = Self::level_for(pct, cfg);
+            let current = Self::level(entered);
+            let barrier = cfg.entry_threshold(current) - cfg.recovery_hysteresis_pct as f64;
+            if target == current || (target < current && pct >= barrier) {
+                return current;
+            }
+            let now = self.now_ms();
+            let next = (now << 2) | u64::from(WatermarkLevel::to_u8(target));
+            if self
+                .entered
+                .compare_exchange(entered, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+            {
+                continue;
+            }
+            self.duration_ms[WatermarkLevel::to_u8(current) as usize]
+                .fetch_add(now.saturating_sub(entered >> 2), Ordering::Relaxed);
+            if current == WatermarkLevel::Normal {
+                self.triggers.fetch_add(1, Ordering::Relaxed);
+            }
+            if target == WatermarkLevel::Normal {
+                self.recoveries.fetch_add(1, Ordering::Relaxed);
+            }
+            return target;
+        }
     }
 
     fn level_for(utilization_pct: f64, cfg: &BackpressureConfig) -> WatermarkLevel {
@@ -180,7 +253,7 @@ impl WatermarkState {
 }
 
 /// 丢弃原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DropReason {
     /// Warning 水位丢弃低优先级事件。
@@ -195,7 +268,9 @@ pub enum DropReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
     Accepted,
-    Dropped { reason: DropReason },
+    Dropped {
+        reason: DropReason,
+    },
     /// 高危事件在满载时无法入队：明确的保护失败状态。
     ProtectionFailed,
     /// 流水线已关闭。
@@ -241,11 +316,19 @@ pub struct DropAuditSnapshot {
     pub recent: Vec<DropAuditEntry>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DropTotals {
+    pub by_reason: HashMap<DropReason, u64>,
+    pub by_severity: HashMap<&'static str, u64>,
+}
+
 /// 有界丢弃审计日志（环形，防内存无界）。
 #[derive(Debug)]
 pub struct DropAudit {
     capacity: usize,
     entries: Mutex<VecDeque<DropAuditEntry>>,
+    dropped_by_severity: [AtomicU64; 5],
+    dropped_by_reason: [AtomicU64; 3],
     total_dropped: AtomicU64,
     total_protection_failures: AtomicU64,
 }
@@ -255,6 +338,8 @@ impl DropAudit {
         Self {
             capacity,
             entries: Mutex::new(VecDeque::with_capacity(capacity.min(1024))),
+            dropped_by_severity: Default::default(),
+            dropped_by_reason: Default::default(),
             total_dropped: AtomicU64::new(0),
             total_protection_failures: AtomicU64::new(0),
         }
@@ -262,18 +347,49 @@ impl DropAudit {
 
     pub fn record(&self, entry: DropAuditEntry) {
         match entry.kind {
-            AuditKind::Dropped { .. } => {
+            AuditKind::Dropped { reason } => {
+                self.dropped_by_severity[entry.severity as usize].fetch_add(1, Ordering::Relaxed);
+                self.dropped_by_reason[reason as usize].fetch_add(1, Ordering::Relaxed);
                 self.total_dropped.fetch_add(1, Ordering::Relaxed);
             }
             AuditKind::ProtectionFailure => {
-                self.total_protection_failures.fetch_add(1, Ordering::Relaxed);
+                self.total_protection_failures
+                    .fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if self.capacity == 0 {
+            return;
         }
         if let Ok(mut guard) = self.entries.lock() {
             if guard.len() >= self.capacity {
                 guard.pop_front();
             }
             guard.push_back(entry);
+        }
+    }
+
+    pub fn totals(&self) -> DropTotals {
+        use DropReason::*;
+        use Severity::*;
+        DropTotals {
+            by_reason: [BackpressureWarning, BackpressureHigh, QueueFullUnprotected]
+                .into_iter()
+                .map(|reason| {
+                    (
+                        reason,
+                        self.dropped_by_reason[reason as usize].load(Ordering::Relaxed),
+                    )
+                })
+                .collect(),
+            by_severity: [Info, Low, Medium, High, Critical]
+                .into_iter()
+                .map(|severity| {
+                    (
+                        severity.as_str(),
+                        self.dropped_by_severity[severity as usize].load(Ordering::Relaxed),
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -285,7 +401,9 @@ impl DropAudit {
             if let AuditKind::Dropped { reason } = entry.kind {
                 *by_reason.entry(format!("{:?}", reason)).or_insert(0) += 1;
             } else {
-                *by_reason.entry("protection_failure".to_string()).or_insert(0) += 1;
+                *by_reason
+                    .entry("protection_failure".to_string())
+                    .or_insert(0) += 1;
             }
             *by_severity
                 .entry(entry.severity.as_str().to_string())
@@ -319,8 +437,9 @@ pub fn should_drop(
         WatermarkLevel::High => {
             (rank < cfg.drop_at_high_below as u8).then_some(DropReason::BackpressureHigh)
         }
-        WatermarkLevel::Critical => (rank < cfg.protect_min_severity as u8)
-            .then_some(DropReason::QueueFullUnprotected),
+        WatermarkLevel::Critical => {
+            (rank < cfg.protect_min_severity as u8).then_some(DropReason::QueueFullUnprotected)
+        }
     }
 }
 
@@ -441,6 +560,10 @@ mod tests {
         }
         let snap = audit.snapshot();
         assert_eq!(snap.total_dropped, 20);
-        assert_eq!(snap.recent.len(), 5, "ring buffer keeps only latest entries");
+        assert_eq!(
+            snap.recent.len(),
+            5,
+            "ring buffer keeps only latest entries"
+        );
     }
 }

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const BUCKETS: usize = u64::BITS as usize + 1;
 
@@ -26,7 +26,7 @@ impl Default for LatencyHistogram {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LatencySnapshot {
     pub count: u64,
     pub min_us: u64,

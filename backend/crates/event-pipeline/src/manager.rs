@@ -5,12 +5,11 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use usp_app_common::{USPError, USPResult};
-use usp_event_model::UnifiedEvent;
 
-use crate::config::PipelineConfig;
 use crate::backpressure::DropAudit;
+use crate::config::PipelineConfig;
 use crate::health::{PipelineHealth, PipelineState};
-use crate::queue::{ConsumeOutcome, EventProducer, EventSink, QueueFullPolicy};
+use crate::queue::{ConsumeOutcome, EventProducer, EventSink, QueueFullPolicy, QueuedEvent};
 
 /// 流水线启动结果。
 #[derive(Debug)]
@@ -21,18 +20,20 @@ pub struct PipelineResult {
 /// 流水线管理器：负责生命周期、消费者任务与异常恢复。
 pub struct PipelineManager {
     config: PipelineConfig,
-    tx: Option<Sender<UnifiedEvent>>,
-    rx: Option<Receiver<UnifiedEvent>>,
+    tx: Option<Sender<QueuedEvent>>,
+    rx: Option<Receiver<QueuedEvent>>,
     state: Arc<PipelineState>,
     sink: Arc<dyn EventSink>,
     consumer_handles: Vec<JoinHandle<()>>,
     running: bool,
+    close: tokio::sync::watch::Sender<bool>,
 }
 
 impl PipelineManager {
     pub fn new(config: PipelineConfig, sink: Arc<dyn EventSink>) -> USPResult<Self> {
         config.validate()?;
         let (tx, rx) = tokio::sync::mpsc::channel(config.queue_capacity);
+        let (close, _) = tokio::sync::watch::channel(false);
         Ok(Self {
             config,
             tx: Some(tx),
@@ -41,6 +42,7 @@ impl PipelineManager {
             sink,
             consumer_handles: Vec::new(),
             running: false,
+            close,
         })
     }
 
@@ -74,8 +76,9 @@ impl PipelineManager {
             let sink = self.sink.clone();
             let state = self.state.clone();
             let config = self.config.clone();
+            let close = self.close.subscribe();
             let handle = tokio::spawn(async move {
-                consumer_loop(i, rx, sink, state, config).await;
+                consumer_loop(i, rx, sink, state, config, close).await;
             });
             self.consumer_handles.push(handle);
         }
@@ -98,24 +101,36 @@ impl PipelineManager {
         self.running = false;
 
         let timeout = Duration::from_millis(self.config.shutdown_timeout_ms);
-        let handles: Vec<JoinHandle<()>> = self.consumer_handles.drain(..).collect();
-        let shutdown_future = async {
-            for handle in handles {
-                let _ = handle.await;
+        self.close.send_replace(true);
+        self.tx.take();
+        let mut handles = std::mem::take(&mut self.consumer_handles);
+        if tokio::time::timeout(timeout, async {
+            for handle in &mut handles {
+                if let Err(error) = handle.await {
+                    warn!(%error, "pipeline consumer exited unexpectedly");
+                }
             }
-        };
-
-        match tokio::time::timeout(timeout, shutdown_future).await {
-            Ok(()) => info!("pipeline shut down gracefully"),
-            Err(_) => {
-                warn!("pipeline shutdown timed out; aborting consumers");
+        })
+        .await
+        .is_err()
+        {
+            for handle in &handles {
+                handle.abort();
             }
+            warn!("pipeline shutdown timed out; aborting consumers");
+            return Err(USPError::Pipeline("pipeline drain timed out".to_string()));
         }
+        info!("pipeline shut down gracefully");
         Ok(())
     }
 
     pub fn health(&self) -> PipelineHealth {
-        self.state.snapshot(self.config.queue_capacity, &self.config.backpressure)
+        self.state
+            .snapshot(self.config.queue_capacity, &self.config.backpressure)
+    }
+
+    pub fn state(&self) -> Arc<PipelineState> {
+        self.state.clone()
     }
 
     pub fn is_running(&self) -> bool {
@@ -125,19 +140,31 @@ impl PipelineManager {
 
 async fn consumer_loop(
     _index: usize,
-    rx: Arc<tokio::sync::Mutex<Receiver<UnifiedEvent>>>,
+    rx: Arc<tokio::sync::Mutex<Receiver<QueuedEvent>>>,
     sink: Arc<dyn EventSink>,
     state: Arc<PipelineState>,
     config: PipelineConfig,
+    mut close: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut consecutive_failures = 0u32;
 
     loop {
         let event = {
             let mut guard = rx.lock().await;
-            guard.recv().await
+            if *close.borrow() {
+                guard.close();
+                guard.recv().await
+            } else {
+                tokio::select! {
+                    _ = close.changed() => {
+                        guard.close();
+                        guard.recv().await
+                    }
+                    event = guard.recv() => event,
+                }
+            }
         };
-        let event: UnifiedEvent = match event {
+        let event: QueuedEvent = match event {
             Some(event) => event,
             None => break,
         };
@@ -145,7 +172,11 @@ async fn consumer_loop(
             .queue_len
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
 
-        match sink.consume(event).await {
+        state.watermark.observe(
+            || state.utilization(config.queue_capacity),
+            &config.backpressure,
+        );
+        match sink.consume_received(event.event, event.received_at).await {
             Ok(ConsumeOutcome::Success) => {
                 consecutive_failures = 0;
                 state
@@ -183,7 +214,7 @@ mod tests {
     use chrono::Utc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use usp_app_common::{DeviceId, USPResult};
-    use usp_event_model::{EventType, Severity};
+    use usp_event_model::{EventType, Severity, UnifiedEvent};
 
     struct CountingSink {
         count: Arc<AtomicUsize>,
@@ -214,7 +245,9 @@ mod tests {
     #[tokio::test]
     async fn single_event_flows_through_pipeline() {
         let count = Arc::new(AtomicUsize::new(0));
-        let sink = Arc::new(CountingSink { count: count.clone() });
+        let sink = Arc::new(CountingSink {
+            count: count.clone(),
+        });
         let config = PipelineConfig {
             queue_capacity: 100,
             consumer_count: 1,
@@ -233,7 +266,9 @@ mod tests {
     #[tokio::test]
     async fn multiple_consumers_process_all_events() {
         let count = Arc::new(AtomicUsize::new(0));
-        let sink = Arc::new(CountingSink { count: count.clone() });
+        let sink = Arc::new(CountingSink {
+            count: count.clone(),
+        });
         let config = PipelineConfig {
             queue_capacity: 1000,
             consumer_count: 4,
@@ -248,6 +283,23 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(count.load(SeqCst), 200);
         manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_accepted_events_with_producers_alive() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::new(CountingSink { count: count.clone() });
+        let mut manager = PipelineManager::new(PipelineConfig::default(), sink).unwrap();
+        let producer = manager.start().await.unwrap().producer;
+        for _ in 0..100 {
+            assert!(producer.send(make_event()).await.is_accepted());
+        }
+        manager.shutdown().await.unwrap();
+        assert!(producer.is_closed());
+        assert_eq!(count.load(SeqCst), 100);
+        let health = manager.health();
+        assert_eq!(health.queue_len, 0);
+        assert_eq!(health.ingress_latency.unwrap().count, 100);
     }
 
     #[tokio::test]
