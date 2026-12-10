@@ -2,7 +2,7 @@
 
 编制：2026-12-10
 目标服务：`USPCoreService`（Unified Security Platform Core Service）
-状态：**部署未执行**（当前会话无管理员权限，见第 6 节）
+状态：**已执行（2026-12-10 22:23–22:25）**，验收通过；执行记录见第 7 节
 
 ## 1. 部署前核查（已执行，只读）
 
@@ -132,7 +132,52 @@ sc.exe query USPCoreService
 
 回滚后旧版本行为：`/api/v1/version` = `phase1-m4`，M9 接口 404。数据库无需回滚（本次无迁移变更）。若新版本已写入 WAL，回滚后旧版不读取该目录，数据保留不删除。
 
-## 6. 当前状态与阻塞
+## 6. 执行记录（2026-12-10）
+
+### 6.1 时间线与产物
+
+| 时间 | 动作 | 结果 |
+| --- | --- | --- |
+| 22:23:25 | 预检 | 现装 `093D…B674`（9,170,944 B）；暂存 `5F05…0639`（11,428,352 B）；配置 `C91B…0141` |
+| 22:23:26 | 备份 | `target\backup\usp-service-20261210-222325.exe`（哈希与现装一致）、`default-20261210-222325.json` |
+| 22:23:27 | `Stop-Service` | `Stopped`，PID 4564 退出，8787 释放；停机约 13 秒 |
+| 22:23:38 | 替换二进制 | 部署后哈希 `5F05C925…DCC50639`，大小 11,428,352 B |
+| 22:23:39 | `Start-Service` | `Running`，PID 32168，仅监听 `127.0.0.1:8787` |
+| 22:24:5x | 重启验证 | `Restart-Service` 后 `Running`，PID 28448，恢复成功 |
+
+备份文件位于 `backend\target\backup\`（gitignore），未提交 Git，未复制任何凭据。
+
+### 6.2 验收结果
+
+| 检查 | 结果 |
+| --- | --- |
+| 服务状态 | `Running`（重启后仍为 `Running`） |
+| 版本 | `/api/v1/version` → 200，`build = phase2-m9` |
+| 健康 | `/api/v1/health` → 200，`status=healthy`，`database_ok=true` |
+| 事件列表 | 默认 1 小时窗口 200 / 0 条（该窗口内确无事件）；显式 2 天窗口 200 / 5 条，`next_cursor` 存在 |
+| 类型筛选 | `event_type=system` → 5 条 |
+| 详情 | 复合主键查询 200，`processing_status=persisted`，`payload_status=withheld`（system 事件载荷无白名单字段，符合策略） |
+| 监控 | `/pipeline/status` 200 `healthy`，consumers 4/4；`/pipeline/metrics` 200（4431 B） |
+| 认证 | 无令牌 → 401 `E_UNAUTHORIZED`，带 `x-request-id` |
+| 参数校验 | `page_size=999` → 400 `E_INVALID_INPUT` |
+| 监听范围 | `Get-NetTCPConnection` 仅 `127.0.0.1:8787` |
+| 断言关联 | 日志中 `request_id` 与响应头一一对应（如 401 的 `cb848d23…`） |
+| 日志 | 启动序列完整：`bootstrap started` → `database connected and migrations verified` → `wal opened` → `pipeline started` → `local API server started`；尾部落无 ERROR/panic |
+| WAL | `C://Windows//System32//var//wal` 已创建（2 个文件，36 B），启动 `replay=0` |
+| 重启恢复 | 重启后 build/health/pipeline/WAL 全部正常，无重放错误 |
+
+### 6.3 说明
+
+- 真实库中事件时间为 13:14（本地）；默认 1 小时窗口无数据属预期，页面会正确显示空态。
+- 桌面端 UI 与真实 API 的联调在部署前已用隔离实例验证（2 项通过）；本次对真实服务以 API 层验收为准，未改动桌面端。
+- WAL 目录当前落在 `C://Windows//System32//var//wal`（相对路径 + LocalSystem 工作目录）。建议后续维护窗口把 `collection.wal_dir` 与 `logging.dir` 改为数据盘绝对路径。
+
+## 7. 当前状态
+
+- 部署完成，服务运行 `phase2-m9`；回滚只需还原第 6.1 节备份二进制并重启服务。
+- 数据库无变更，回滚不影响既有数据。
+
+## 8. 原始阻塞说明（已解除）
 
 - **未执行部署**：当前 WorkBuddy 会话非管理员（`IsAdmin=False`，账户 `ANORYN-OS\anysg`），`sc.exe` 亦受本地命令安全规则限制。
 - 未触碰：`USPCoreService` 未停止、二进制未替换、服务未重启、MySQL 服务未改动、DPAPI/令牌未重生成。
