@@ -3,6 +3,8 @@
 //! 放置在 model 层是为了让 storage（WAL/BatchSink）无需依赖 pipeline 即可实现
 //! 同一消费者接口；event-pipeline 通过 re-export 保持既有路径兼容。
 
+use std::time::Instant;
+
 use usp_app_common::USPResult;
 
 use crate::model::UnifiedEvent;
@@ -18,6 +20,13 @@ pub enum ConsumeOutcome {
 #[async_trait::async_trait]
 pub trait EventSink: Send + Sync + 'static {
     async fn consume(&self, event: UnifiedEvent) -> USPResult<ConsumeOutcome>;
+    async fn consume_received(
+        &self,
+        event: UnifiedEvent,
+        _received_at: Instant,
+    ) -> USPResult<ConsumeOutcome> {
+        self.consume(event).await
+    }
     fn name(&self) -> &'static str {
         "unnamed-consumer"
     }

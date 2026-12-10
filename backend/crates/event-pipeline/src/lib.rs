@@ -10,6 +10,7 @@ pub mod filter;
 pub mod health;
 pub mod manager;
 pub mod normalize;
+pub mod processing;
 pub mod queue;
 
 pub use config::PipelineConfig;
