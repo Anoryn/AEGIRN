@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{MySql, QueryBuilder, Transaction};
 use tracing::{debug, warn};
@@ -78,6 +78,7 @@ pub struct BatchWriter {
 
 #[derive(Default)]
 struct BatchOperations {
+    submitted: AtomicU64,
     successes: AtomicU64,
     failures: AtomicU64,
     submitted_events: AtomicU64,
@@ -128,7 +129,7 @@ impl BatchWriter {
         let ops = &self.operations;
         let succeeded = ops.successes.load(Relaxed);
         let failed = ops.failures.load(Relaxed);
-        let submitted = succeeded + failed;
+        let submitted = ops.submitted.load(Relaxed);
         let events = ops.submitted_events.load(Relaxed);
         let timestamp = |value: &AtomicI64| {
             let millis = value.load(Relaxed);
@@ -154,7 +155,7 @@ impl BatchWriter {
 
     /// 幂等批量写入。
     ///
-    /// 使用 `INSERT ... ON DUPLICATE KEY UPDATE`，以 (event_id, event_time) 为主键实现幂等。
+    /// 使用 `INSERT IGNORE`，以 (event_id, event_time) 为主键实现幂等。
     /// 返回 inserted/duplicates 计数，用于区分真实写入与重复重放。
     /// 失败时指数退避重试；事务失败整体回滚，批次由调用方决定是否重投（幂等保证安全）。
     pub async fn write_batch(
@@ -177,6 +178,14 @@ impl BatchWriter {
         let mut attempt = 0u32;
         let ops = &self.operations;
         let start = Instant::now();
+        ops.submitted.fetch_add(1, Relaxed);
+        ops.submitted_events.fetch_add(events.len() as u64, Relaxed);
+
+        // Validate against the table schema before INSERT IGNORE can coerce values.
+        if let Err(error) = validate_event_columns(events) {
+            ops.record_failure(events.len(), start);
+            return Err(error);
+        }
 
         loop {
             match self.write_once(db, events).await {
@@ -186,7 +195,6 @@ impl BatchWriter {
                     result.retries = attempt;
                     ops.persisted.fetch_add(inserted, Relaxed);
                     ops.duplicates.fetch_add(duplicates, Relaxed);
-                    ops.submitted_events.fetch_add(events.len() as u64, Relaxed);
                     ops.last_success
                         .fetch_max(Utc::now().timestamp_millis(), Relaxed);
                     ops.write_latency.record(start.elapsed());
@@ -195,17 +203,11 @@ impl BatchWriter {
                 }
                 Err(err) => {
                     if !err.is_retryable() || attempt >= self.config.max_retries {
-                        ops.failed_events.fetch_add(events.len() as u64, Relaxed);
-                        ops.submitted_events.fetch_add(events.len() as u64, Relaxed);
-                        ops.last_failure
-                            .fetch_max(Utc::now().timestamp_millis(), Relaxed);
-                        ops.write_latency.record(start.elapsed());
-                        ops.failures.fetch_add(1, Relaxed);
+                        ops.record_failure(events.len(), start);
                         warn!(attempt = attempt, error = %err, "batch write failed permanently");
                         return Err(err);
                     }
                     attempt += 1;
-                    ops.retries.fetch_add(1, Relaxed);
                     let backoff = self.config.retry_base_ms * (1u64 << (attempt - 1));
                     warn!(
                         attempt = attempt,
@@ -213,6 +215,7 @@ impl BatchWriter {
                         "batch write retrying"
                     );
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
+                    ops.retries.fetch_add(1, Relaxed);
                 }
             }
         }
@@ -227,14 +230,14 @@ impl BatchWriter {
         );
         builder.push_values(events, |mut b, event| {
             b.push_bind(event.event_id.to_string())
-                .push_bind(event.device_id.as_uuid())
+                .push_bind(event.device_id.to_string())
                 .push_bind(event.event_type.as_str())
                 .push_bind(event.event_time)
                 .push_bind(event.ingest_time)
                 .push_bind(event.source.clone())
-                .push_bind(event.process_instance_id.map(|v| v.as_uuid()))
+                .push_bind(event.process_instance_id.map(|v| v.to_string()))
                 .push_bind(event.severity as i8)
-                .push_bind(event.correlation_id.map(|v| v.as_uuid()))
+                .push_bind(event.correlation_id.map(|v| v.to_string()))
                 .push_bind(event.schema_version as i16)
                 .push_bind(event.payload.clone())
                 .push_bind(event.dedup_key.clone());
@@ -262,9 +265,87 @@ impl BatchWriter {
     }
 }
 
+impl BatchOperations {
+    fn record_failure(&self, events: usize, start: Instant) {
+        self.failed_events.fetch_add(events as u64, Relaxed);
+        self.last_failure
+            .fetch_max(Utc::now().timestamp_millis(), Relaxed);
+        self.write_latency.record(start.elapsed());
+        self.failures.fetch_add(1, Relaxed);
+    }
+}
+
+fn validate_event_columns(events: &[UnifiedEvent]) -> USPResult<()> {
+    let valid_datetime = |time: DateTime<Utc>| {
+        (1000..=9999).contains(&time.year()) && time.nanosecond() < 1_000_000_000
+    };
+    for event in events {
+        if event.source.chars().count() > 64
+            || event
+                .dedup_key
+                .as_ref()
+                .is_some_and(|key| key.len() > 128 || !key.is_ascii())
+            || event.schema_version > i16::MAX as u16
+            || !valid_datetime(event.event_time)
+            || !valid_datetime(event.ingest_time)
+        {
+            return Err(USPError::InvalidInput(
+                "event exceeds storage column constraints".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn committed_identifier_columns_match_the_event() {
+        use usp_app_common::{CorrelationId, DeviceId, InstanceId};
+        use usp_event_model::{EventType, Severity};
+
+        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+            return;
+        };
+        let db = Database::connect(&url, 1, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
+        let mut event = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::System,
+            Utc::now(),
+            "column-test",
+            Severity::Info,
+            serde_json::json!({}),
+        );
+        let instance = InstanceId::new();
+        let correlation = CorrelationId::new();
+        event.process_instance_id = Some(instance);
+        event.correlation_id = Some(correlation);
+        writer.write_batch(&db, &[event.clone()]).await.unwrap();
+        let stored: (String, String, String) = sqlx::query_as(
+            "SELECT device_id, process_instance_id, correlation_id FROM security_event WHERE event_id = ?",
+        ).bind(event.event_id.to_string()).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(
+            stored,
+            (
+                event.device_id.to_string(),
+                instance.to_string(),
+                correlation.to_string()
+            )
+        );
+        event.source = "a".repeat(65);
+        assert!(writer.write_batch(&db, &[event]).await.is_err());
+        let metrics = writer.metrics();
+        assert_eq!(metrics.batches_submitted, 2);
+        assert_eq!(metrics.event_persisted, 1);
+        assert_eq!(metrics.event_persist_failed, 1);
+        assert_eq!(metrics.event_retry, 0);
+        db.close().await;
+    }
 
     #[test]
     fn config_validation() {
