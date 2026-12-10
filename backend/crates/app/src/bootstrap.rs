@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +7,10 @@ use usp_app_api::{serve, AppState, ServerHandle};
 use usp_app_common::{USPError, USPResult};
 use usp_app_core::ModuleHealth;
 use usp_auth::{generate_token, TokenVerifier};
-use usp_config::{config_path_from_env, load_from_path, write_default_template, AppConfig};
+use usp_config::{
+    config_path_from_env, ensure_storage_dir, load_from_path, write_default_template, AppConfig,
+    ResolvedPaths,
+};
 use usp_diagnostics::{init_tracing, HealthAggregator, HealthStatus, TracingGuard};
 use usp_storage::Database;
 
@@ -42,13 +44,21 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
     }
 
     let config = load_from_path(&config_path)?;
-    let tracing_guard = init_tracing(
-        Path::new(&config.logging.dir),
-        &config.logging.level,
-        config.logging.json_format,
-    )?;
+    // 数据目录：按统一规则解析为绝对路径，并在启动前完成创建与可写性预检。
+    // 任何一项失败都直接返回 E_CONFIG，不回退到当前工作目录。
+    let paths: ResolvedPaths = config.resolve_storage_paths(console_mode)?;
+    ensure_storage_dir(&paths.log_dir, "logging")?;
+    ensure_storage_dir(&paths.wal_dir, "wal")?;
 
-    info!("USP core service bootstrap started");
+    let tracing_guard = init_tracing(&paths.log_dir, &config.logging.level, config.logging.json_format)?;
+
+    info!(
+        config = %config_path.display(),
+        data_root = %paths.data_root.display(),
+        wal_dir = %paths.wal_dir.display(),
+        log_dir = %paths.log_dir.display(),
+        "USP core service bootstrap started"
+    );
 
     let token = std::env::var(&config.server.token_env).unwrap_or_else(|_| {
         if console_mode {
@@ -98,7 +108,7 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         }
     };
 
-    let (monitor, monitoring) = RuntimeMonitor::start(&config, database.clone()).await?;
+    let (monitor, monitoring) = RuntimeMonitor::start(&config, &paths, database.clone()).await?;
     let mut state = AppState::new(
         verifier,
         health.clone(),

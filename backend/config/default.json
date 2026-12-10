@@ -26,5 +26,8 @@
     "level": "info",
     "dir": "var/log",
     "json_format": true
+  },
+  "paths": {
+    "data_root": null
   }
 }

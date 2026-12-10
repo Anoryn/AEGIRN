@@ -5,6 +5,8 @@
 
 pub mod loader;
 pub mod model;
+pub mod paths;
 
 pub use loader::{config_path_from_env, load, load_from_path, write_default_template};
-pub use model::{AppConfig, CollectionConfig, DatabaseConfig, LoggingConfig, ServerConfig};
+pub use model::{AppConfig, CollectionConfig, DatabaseConfig, LoggingConfig, PathsConfig, ServerConfig};
+pub use paths::{ensure_storage_dir, ResolvedPaths, DATA_DIR_ENV, MIN_FREE_BYTES};

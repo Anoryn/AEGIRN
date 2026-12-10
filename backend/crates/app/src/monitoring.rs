@@ -11,7 +11,7 @@ use usp_app_api::monitoring::{
 };
 use usp_app_common::metrics::SampleWindow;
 use usp_app_common::USPResult;
-use usp_config::{model::MetricsConfig, AppConfig};
+use usp_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
 use usp_event_pipeline::processing::ProcessingSink;
 use usp_event_pipeline::{EventProducer, PipelineConfig, PipelineManager, PipelineState};
 use usp_storage::wal::{BatchSink, WalManager, WalMetrics, WalSink};
@@ -46,11 +46,12 @@ pub struct RuntimeMonitor {
 impl RuntimeMonitor {
     pub async fn start(
         config: &AppConfig,
+        paths: &ResolvedPaths,
         database: Option<Database>,
     ) -> USPResult<(Self, MonitoringReceiver)> {
         let database = database.map(Arc::new);
         let wal_config = WalConfig {
-            dir: config.collection.wal_dir.clone().into(),
+            dir: paths.wal_dir.clone(),
             flush: FlushPolicy::EveryRecord,
             ..WalConfig::default()
         };
@@ -323,7 +324,8 @@ mod tests {
         usp_storage::run_migrations(&db)
             .await
             .expect("test schema migrations");
-        let (monitor, mut snapshots) = RuntimeMonitor::start(&config, Some(db.clone()))
+        let paths = config.resolve_storage_paths(false).unwrap();
+        let (monitor, mut snapshots) = RuntimeMonitor::start(&config, &paths, Some(db.clone()))
             .await
             .unwrap();
         let event = UnifiedEvent::new(
@@ -398,7 +400,8 @@ mod tests {
             .path()
             .join(WalConfig::default().segment_file_name(1));
         std::fs::write(bad_segment, b"unsalvageable header").unwrap();
-        let (monitor, mut snapshots) = RuntimeMonitor::start(&config, None).await.unwrap();
+        let paths = config.resolve_storage_paths(false).unwrap();
+        let (monitor, mut snapshots) = RuntimeMonitor::start(&config, &paths, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), snapshots.changed())
             .await
             .unwrap()
@@ -420,7 +423,8 @@ mod tests {
             history_samples: 2,
             probe_timeout_ms: 200,
         };
-        let (monitor, mut snapshots) = RuntimeMonitor::start(&config, None).await.unwrap();
+        let paths = config.resolve_storage_paths(false).unwrap();
+        let (monitor, mut snapshots) = RuntimeMonitor::start(&config, &paths, None).await.unwrap();
         let event = UnifiedEvent::new(
             DeviceId::new(),
             EventType::System,

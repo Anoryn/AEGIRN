@@ -10,6 +10,8 @@ pub struct AppConfig {
     pub collection: CollectionConfig,
     pub logging: LoggingConfig,
     pub metrics: MetricsConfig,
+    /// 数据目录配置。缺省时按平台默认目录解析，详见 `paths` 模块。
+    pub paths: PathsConfig,
 }
 
 impl Default for AppConfig {
@@ -20,6 +22,7 @@ impl Default for AppConfig {
             collection: CollectionConfig::default(),
             logging: LoggingConfig::default(),
             metrics: MetricsConfig::default(),
+            paths: PathsConfig::default(),
         }
     }
 }
@@ -32,6 +35,26 @@ impl AppConfig {
         self.collection.validate()?;
         self.logging.validate()?;
         self.metrics.validate()?;
+        self.paths.validate()?;
+        Ok(())
+    }
+}
+
+/// 数据目录配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PathsConfig {
+    /// 数据根目录（绝对路径）。为 `None` 时使用平台默认目录。
+    pub data_root: Option<String>,
+}
+
+impl PathsConfig {
+    pub fn validate(&self) -> USPResult<()> {
+        if let Some(root) = self.data_root.as_deref() {
+            if root.trim().is_empty() {
+                return Err(USPError::Config("paths.data_root must not be empty".into()));
+            }
+        }
         Ok(())
     }
 }
