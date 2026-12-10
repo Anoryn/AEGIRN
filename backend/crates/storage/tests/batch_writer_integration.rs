@@ -32,6 +32,10 @@ async fn batch_insert_is_idempotent() {
         .expect("database connection");
 
     let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
+    let pool = db.metrics(Duration::from_secs(1)).await;
+    assert_eq!(pool.connected, Some(true));
+    assert!(pool.pool_connections.unwrap() > 0);
+    assert_eq!(pool.active_connections, None);
     let events = vec![
         make_event(EventType::System, Severity::Info, "idempotent-a"),
         make_event(EventType::System, Severity::Low, "idempotent-b"),
@@ -51,9 +55,24 @@ async fn batch_insert_is_idempotent() {
         .await
         .expect("second batch write");
     assert_eq!(second.inserted, 0, "duplicate write should insert 0 rows");
-    assert_eq!(second.duplicates, 2, "duplicate write should report 2 duplicates");
+    assert_eq!(
+        second.duplicates, 2,
+        "duplicate write should report 2 duplicates"
+    );
 
+    let metrics = writer.metrics();
+    assert_eq!(metrics.batches_succeeded, 2);
+    assert_eq!(metrics.event_persisted, 2);
+    assert_eq!(metrics.duplicate_rows, 2);
+    assert_eq!(metrics.average_batch_size, Some(2.0));
     db.close().await;
+    assert!(writer.write_batch(&db, &events).await.is_err());
+    let metrics = writer.metrics();
+    assert_eq!(metrics.batches_failed, 1);
+    assert_eq!(metrics.event_persist_failed, 2);
+    assert_eq!(metrics.event_retry, 3);
+    assert_eq!(metrics.event_persisted, 2);
+    assert_eq!(metrics.write_latency.unwrap().count, 3);
 }
 
 #[tokio::test]

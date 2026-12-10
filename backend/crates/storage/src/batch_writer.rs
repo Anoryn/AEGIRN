@@ -3,11 +3,14 @@
 //! 只有本模块（storage crate）执行数据库写入。提供事务、幂等插入、
 //! 指数退避重试与连接池健康检查。
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{MySql, QueryBuilder, Transaction};
 use tracing::{debug, warn};
+use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 use usp_app_common::{USPError, USPResult};
 use usp_event_model::UnifiedEvent;
 
@@ -70,17 +73,83 @@ pub struct BatchWriteResult {
 /// 批量写入器。
 pub struct BatchWriter {
     config: BatchWriterConfig,
+    operations: BatchOperations,
+}
+
+#[derive(Default)]
+struct BatchOperations {
+    successes: AtomicU64,
+    failures: AtomicU64,
+    submitted_events: AtomicU64,
+    persisted: AtomicU64,
+    duplicates: AtomicU64,
+    failed_events: AtomicU64,
+    retries: AtomicU64,
+    last_success: AtomicI64,
+    last_failure: AtomicI64,
+    write_latency: LatencyHistogram,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchMetrics {
+    pub event_persisted: u64,
+    pub event_persist_failed: u64,
+    pub event_retry: u64,
+    pub duplicate_rows: u64,
+    pub batches_submitted: u64,
+    pub batches_succeeded: u64,
+    pub batches_failed: u64,
+    pub events_submitted: u64,
+    pub average_batch_size: Option<f64>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_error_at: Option<DateTime<Utc>>,
+    pub write_latency: Option<LatencySnapshot>,
 }
 
 impl BatchWriter {
     pub fn new(config: BatchWriterConfig) -> USPResult<Self> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            operations: BatchOperations::default(),
+        })
     }
 
     /// 连接池健康检查。
     pub async fn health_check(db: &Database) -> USPResult<()> {
         db.health_check().await
+    }
+
+    pub fn batch_size(&self) -> usize {
+        self.config.batch_size
+    }
+
+    pub fn metrics(&self) -> BatchMetrics {
+        let ops = &self.operations;
+        let succeeded = ops.successes.load(Relaxed);
+        let failed = ops.failures.load(Relaxed);
+        let submitted = succeeded + failed;
+        let events = ops.submitted_events.load(Relaxed);
+        let timestamp = |value: &AtomicI64| {
+            let millis = value.load(Relaxed);
+            (millis != 0)
+                .then(|| DateTime::from_timestamp_millis(millis))
+                .flatten()
+        };
+        BatchMetrics {
+            event_persisted: ops.persisted.load(Relaxed),
+            event_persist_failed: ops.failed_events.load(Relaxed),
+            event_retry: ops.retries.load(Relaxed),
+            duplicate_rows: ops.duplicates.load(Relaxed),
+            batches_submitted: submitted,
+            batches_succeeded: succeeded,
+            batches_failed: failed,
+            events_submitted: events,
+            average_batch_size: (submitted > 0).then(|| events as f64 / submitted as f64),
+            last_success_at: timestamp(&ops.last_success),
+            last_error_at: timestamp(&ops.last_failure),
+            write_latency: ops.write_latency.snapshot(),
+        }
     }
 
     /// 幂等批量写入。
@@ -106,6 +175,8 @@ impl BatchWriter {
 
         let mut result = BatchWriteResult::default();
         let mut attempt = 0u32;
+        let ops = &self.operations;
+        let start = Instant::now();
 
         loop {
             match self.write_once(db, events).await {
@@ -113,27 +184,41 @@ impl BatchWriter {
                     result.inserted = inserted;
                     result.duplicates = duplicates;
                     result.retries = attempt;
+                    ops.persisted.fetch_add(inserted, Relaxed);
+                    ops.duplicates.fetch_add(duplicates, Relaxed);
+                    ops.submitted_events.fetch_add(events.len() as u64, Relaxed);
+                    ops.last_success
+                        .fetch_max(Utc::now().timestamp_millis(), Relaxed);
+                    ops.write_latency.record(start.elapsed());
+                    ops.successes.fetch_add(1, Relaxed);
                     return Ok(result);
                 }
                 Err(err) => {
                     if !err.is_retryable() || attempt >= self.config.max_retries {
+                        ops.failed_events.fetch_add(events.len() as u64, Relaxed);
+                        ops.submitted_events.fetch_add(events.len() as u64, Relaxed);
+                        ops.last_failure
+                            .fetch_max(Utc::now().timestamp_millis(), Relaxed);
+                        ops.write_latency.record(start.elapsed());
+                        ops.failures.fetch_add(1, Relaxed);
                         warn!(attempt = attempt, error = %err, "batch write failed permanently");
                         return Err(err);
                     }
                     attempt += 1;
+                    ops.retries.fetch_add(1, Relaxed);
                     let backoff = self.config.retry_base_ms * (1u64 << (attempt - 1));
-                    warn!(attempt = attempt, backoff_ms = backoff, "batch write retrying");
+                    warn!(
+                        attempt = attempt,
+                        backoff_ms = backoff,
+                        "batch write retrying"
+                    );
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                 }
             }
         }
     }
 
-    async fn write_once(
-        &self,
-        db: &Database,
-        events: &[UnifiedEvent],
-    ) -> USPResult<(u64, u64)> {
+    async fn write_once(&self, db: &Database, events: &[UnifiedEvent]) -> USPResult<(u64, u64)> {
         let mut tx: Transaction<'_, MySql> = db.begin().await?;
 
         // INSERT IGNORE：主键冲突时跳过（幂等），rows_affected 精确等于新增行数。
@@ -168,7 +253,11 @@ impl BatchWriter {
         // INSERT IGNORE 下 rows_affected = 实际插入行数；
         // 差值即为被幂等跳过的重复事件数。
         let duplicates = events.len() as u64 - affected;
-        debug!(inserted = affected, duplicates = duplicates, "batch committed");
+        debug!(
+            inserted = affected,
+            duplicates = duplicates,
+            "batch committed"
+        );
         Ok((affected, duplicates))
     }
 }

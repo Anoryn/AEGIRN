@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use serde::Serialize;
 use sqlx::mysql::MySqlPoolOptions;
 use sqlx::MySqlPool;
 use tracing::info;
@@ -9,6 +10,25 @@ use usp_app_common::{USPError, USPResult};
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: MySqlPool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct DatabaseMetrics {
+    pub connected: Option<bool>,
+    pub pool_connections: Option<u32>,
+    pub idle_connections: Option<u32>,
+    pub active_connections: Option<u32>,
+}
+
+impl DatabaseMetrics {
+    pub fn unavailable() -> Self {
+        Self {
+            connected: None,
+            pool_connections: None,
+            idle_connections: None,
+            active_connections: None,
+        }
+    }
 }
 
 impl Database {
@@ -24,7 +44,10 @@ impl Database {
             .connect(url)
             .await
             .map_err(|e| {
-                USPError::Database(format!("cannot connect to MySQL: {}", sanitize_db_error(&e)))
+                USPError::Database(format!(
+                    "cannot connect to MySQL: {}",
+                    sanitize_db_error(&e)
+                ))
             })?;
 
         info!("database connection pool established");
@@ -49,7 +72,9 @@ impl Database {
         sqlx::query("SELECT 1")
             .execute(self.pool())
             .await
-            .map_err(|e| USPError::Database(format!("health check failed: {}", sanitize_db_error(&e))))?;
+            .map_err(|e| {
+                USPError::Database(format!("health check failed: {}", sanitize_db_error(&e)))
+            })?;
         Ok(())
     }
 
@@ -62,6 +87,19 @@ impl Database {
     /// 当前空闲连接数，用于诊断。
     pub fn idle_connections(&self) -> u32 {
         self.pool.num_idle() as u32
+    }
+
+    /// Bounded probe for background sampling. SQLx does not expose active MySQL sessions.
+    pub async fn metrics(&self, timeout: Duration) -> DatabaseMetrics {
+        let connected = tokio::time::timeout(timeout, self.health_check())
+            .await
+            .is_ok_and(|result| result.is_ok());
+        DatabaseMetrics {
+            connected: Some(connected),
+            pool_connections: Some(self.pool.size()),
+            idle_connections: Some(self.idle_connections()),
+            active_connections: None,
+        }
     }
 }
 
@@ -83,7 +121,10 @@ mod tests {
     #[test]
     fn access_denied_is_redacted() {
         let err = sqlx::Error::Protocol("Access denied for user 'root'@'localhost'".to_string());
-        assert_eq!(sanitize_db_error(&err), "access denied (credentials redacted)");
+        assert_eq!(
+            sanitize_db_error(&err),
+            "access denied (credentials redacted)"
+        );
     }
 
     #[tokio::test]
