@@ -2109,6 +2109,7 @@ dependencies = [
 name = "usp-event-model"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "serde",
  "serde_json",
@@ -2145,6 +2146,7 @@ version = "0.1.0"
 name = "usp-storage"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "crc32fast",
  "fs2",
