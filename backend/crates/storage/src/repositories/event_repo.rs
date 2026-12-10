@@ -4,7 +4,7 @@ use serde_json::Value;
 use sqlx::{FromRow, MySql, QueryBuilder, Row};
 use tracing::instrument;
 use usp_app_common::{USPError, USPResult};
-use usp_event_model::{EventType, UnifiedEvent};
+use usp_event_model::{EventType, Severity, UnifiedEvent};
 use uuid::Uuid;
 
 use crate::database::Database;
@@ -49,7 +49,125 @@ pub struct EventRow {
 /// 安全事件仓储。批量写入与查询的唯一实现。
 pub struct EventRepository;
 
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventOrder {
+    Asc,
+    #[default]
+    Desc,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventWindow {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub event_type: Option<EventType>,
+    pub severity: Option<Severity>,
+    pub device_id: Option<Uuid>,
+    pub process_instance_id: Option<Uuid>,
+    pub event_id: Option<Uuid>,
+    pub order: EventOrder,
+    pub limit: u16,
+    pub after: Option<(DateTime<Utc>, Uuid)>,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct EventSummary {
+    pub event_id: String,
+    #[sqlx(try_from = "String")]
+    pub device_id: EventIdentifier,
+    pub event_type: String,
+    pub event_time: DateTime<Utc>,
+    pub ingest_time: DateTime<Utc>,
+    pub source: String,
+    #[sqlx(try_from = "Option<String>")]
+    pub process_instance_id: EventIdentifier,
+    pub severity: i8,
+    #[sqlx(try_from = "Option<String>")]
+    pub correlation_id: EventIdentifier,
+    pub schema_version: i16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct EventIdentifier(Option<Uuid>);
+
+impl From<String> for EventIdentifier {
+    fn from(value: String) -> Self {
+        Self(Uuid::parse_str(&value).ok())
+    }
+}
+
+impl From<Option<String>> for EventIdentifier {
+    fn from(value: Option<String>) -> Self {
+        Self(value.and_then(|id| Uuid::parse_str(&id).ok()))
+    }
+}
+
+pub(super) const EVENT_COLUMNS: &str = "event_id, CAST(device_id AS CHAR CHARACTER SET utf8mb4) AS device_id, event_type, event_time, ingest_time, source, CAST(process_instance_id AS CHAR CHARACTER SET utf8mb4) AS process_instance_id, severity, CAST(correlation_id AS CHAR CHARACTER SET utf8mb4) AS correlation_id, schema_version";
+
 impl EventRepository {
+    /// Bounded keyset query. The extra row lets the caller determine whether another page exists.
+    pub async fn page(db: &Database, filters: &EventWindow) -> USPResult<Vec<EventSummary>> {
+        if filters.start >= filters.end
+            || filters.end - filters.start > chrono::Duration::days(7)
+            || !(1..=100).contains(&filters.limit)
+        {
+            return Err(USPError::InvalidInput("invalid event query bounds".into()));
+        }
+        let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+        query
+            .push(EVENT_COLUMNS)
+            .push(" FROM security_event WHERE event_time >= ")
+            .push_bind(filters.start)
+            .push(" AND event_time < ")
+            .push_bind(filters.end);
+        if let Some(event_type) = filters.event_type {
+            query
+                .push(" AND event_type = ")
+                .push_bind(event_type.as_str());
+        }
+        if let Some(severity) = filters.severity {
+            query.push(" AND severity = ").push_bind(severity as i8);
+        }
+        if let Some(device) = filters.device_id {
+            query
+                .push(" AND device_id = ")
+                .push_bind(device.to_string());
+        }
+        if let Some(process) = filters.process_instance_id {
+            query
+                .push(" AND process_instance_id = ")
+                .push_bind(process.to_string());
+        }
+        if let Some(event) = filters.event_id {
+            query.push(" AND event_id = ").push_bind(event.to_string());
+        }
+        let (comparison, order) = match filters.order {
+            EventOrder::Asc => (">", " ORDER BY event_time ASC, event_id ASC LIMIT "),
+            EventOrder::Desc => ("<", " ORDER BY event_time DESC, event_id DESC LIMIT "),
+        };
+        if let Some((time, id)) = filters.after {
+            query
+                .push(" AND (event_time ")
+                .push(comparison)
+                .push(" ")
+                .push_bind(time)
+                .push(" OR (event_time = ")
+                .push_bind(time)
+                .push(" AND event_id ")
+                .push(comparison)
+                .push(" ")
+                .push_bind(id.to_string())
+                .push("))");
+        }
+        query.push(order).push_bind(u32::from(filters.limit) + 1);
+        query
+            .build_query_as()
+            .fetch_all(db.pool())
+            .await
+            .map_err(|error| USPError::Database(format!("event query failed: {error}")))
+    }
     /// 批量插入事件。使用单条多值 INSERT 降低往返次数。
     #[instrument(skip(db, events), fields(count = events.len()))]
     pub async fn insert_batch(db: &Database, events: &[UnifiedEvent]) -> USPResult<u64> {

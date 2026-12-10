@@ -1,13 +1,13 @@
-use axum::extract::State;
 use axum::body::Body;
+use axum::extract::{MatchedPath, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use tracing::warn;
-use usp_auth::Permission;
 
+use crate::routes::required_permission;
 use crate::state::AppState;
 
 /// 从请求头提取 Bearer 令牌。
@@ -30,7 +30,12 @@ pub async fn authenticate(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let path = request.uri().path().to_string();
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or(request.uri().path())
+        .to_owned();
 
     let token = match bearer_token(&headers) {
         Some(value) => value,
@@ -45,20 +50,21 @@ pub async fn authenticate(
         return unauthorized();
     }
 
-    if state.role.authorize(Permission::ReadHealth).is_err() {
-        warn!(path = %path, "authenticated role lacks base permission");
+    let permission = required_permission(request.method(), &path);
+    if !permission.is_some_and(|permission| state.role.has(permission)) {
+        warn!(path = %path, "authenticated role lacks route permission");
         return forbidden();
     }
 
-    // 审计记录：Phase 1 使用结构化日志，Phase 5 接入持久化 audit_log 表。
+    let response = next.run(request).await;
     tracing::info!(
         target: "usp::audit",
         event = "api_request",
         path = %path,
-        result = "authenticated"
+        status = response.status().as_u16()
     );
 
-    next.run(request).await
+    response
 }
 
 fn unauthorized() -> Response {

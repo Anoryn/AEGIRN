@@ -2278,6 +2278,7 @@ dependencies = [
  "usp-event-model",
  "usp-event-pipeline",
  "usp-storage",
+ "uuid",
 ]
 
 [[package]]

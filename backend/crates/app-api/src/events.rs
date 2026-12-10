@@ -1,0 +1,422 @@
+use std::time::Duration;
+
+use axum::extract::{rejection::QueryRejection, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use usp_event_model::{EventType, Severity};
+use usp_storage::repositories::{EventOrder, EventSummary, EventWindow};
+use usp_storage::{Database, EventRepository};
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+const QUERY_DEADLINE: Duration = Duration::from_secs(2);
+
+pub(crate) struct ApiFailure(StatusCode, &'static str, &'static str);
+
+impl ApiFailure {
+    pub(crate) fn invalid(message: &'static str) -> Self {
+        Self(StatusCode::BAD_REQUEST, "E_INVALID_INPUT", message)
+    }
+
+    pub(crate) fn unavailable(code: &'static str, message: &'static str) -> Self {
+        Self(StatusCode::SERVICE_UNAVAILABLE, code, message)
+    }
+}
+
+impl IntoResponse for ApiFailure {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"code": self.1, "message": self.2}))).into_response()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListParams {
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
+    event_type: Option<EventType>,
+    severity: Option<Severity>,
+    device_id: Option<Uuid>,
+    process_instance_id: Option<Uuid>,
+    event_id: Option<Uuid>,
+    page_size: Option<u16>,
+    order: Option<EventOrder>,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct EventPage {
+    items: Vec<EventSummary>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    page_size: u16,
+    next_cursor: Option<String>,
+}
+
+pub(crate) fn valid_time(time: DateTime<Utc>) -> bool {
+    (1000..=9999).contains(&time.year())
+        && time.nanosecond() < 1_000_000_000
+        && time.nanosecond() % 1000 == 0
+}
+
+impl ListParams {
+    fn bounds(self, now: DateTime<Utc>) -> Result<EventWindow, ApiFailure> {
+        let cursor = self.cursor.as_deref().map(Cursor::parse).transpose()?;
+        let now = now
+            .with_nanosecond(now.nanosecond() / 1000 * 1000)
+            .unwrap_or(now);
+        let end = self
+            .end
+            .or_else(|| cursor.as_ref().map(|cursor| cursor.end))
+            .unwrap_or(now);
+        let start = match self
+            .start
+            .or_else(|| cursor.as_ref().map(|cursor| cursor.start))
+        {
+            Some(start) => start,
+            None => end
+                .checked_sub_signed(TimeDelta::hours(1))
+                .ok_or_else(|| ApiFailure::invalid("invalid time window"))?,
+        };
+        let limit = self.page_size.unwrap_or(50);
+        let order = self
+            .order
+            .or_else(|| cursor.as_ref().map(|cursor| cursor.order))
+            .unwrap_or_default();
+        if !valid_time(start)
+            || !valid_time(end)
+            || start >= end
+            || end - start > TimeDelta::days(7)
+        {
+            return Err(ApiFailure::invalid(
+                "time window must be increasing, at most seven days, and microsecond-aligned",
+            ));
+        }
+        if !(1..=100).contains(&limit) {
+            return Err(ApiFailure::invalid("page_size must be between 1 and 100"));
+        }
+        if cursor.as_ref().is_some_and(|cursor| {
+            cursor.start != start
+                || cursor.end != end
+                || cursor.time < start
+                || cursor.time >= end
+                || sort_name(cursor.order) != sort_name(order)
+        }) {
+            return Err(ApiFailure::invalid(
+                "cursor does not match the time window or sort order",
+            ));
+        }
+        Ok(EventWindow {
+            start,
+            end,
+            event_type: self.event_type,
+            severity: self.severity,
+            device_id: self.device_id,
+            process_instance_id: self.process_instance_id,
+            event_id: self.event_id,
+            limit,
+            order,
+            after: cursor.map(|cursor| (cursor.time, cursor.id)),
+        })
+    }
+}
+
+struct Cursor {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    time: DateTime<Utc>,
+    id: Uuid,
+    order: EventOrder,
+}
+
+fn sort_name(order: EventOrder) -> &'static str {
+    match order {
+        EventOrder::Asc => "asc",
+        EventOrder::Desc => "desc",
+    }
+}
+
+impl Cursor {
+    fn parse(value: &str) -> Result<Self, ApiFailure> {
+        let error = || ApiFailure::invalid("invalid event cursor");
+        if value.len() > 160 {
+            return Err(error());
+        }
+        let mut fields = value.split('|');
+        let time = |value: Option<&str>| {
+            value
+                .and_then(|value| value.parse().ok())
+                .filter(|time| valid_time(*time))
+                .ok_or_else(error)
+        };
+        let start = time(fields.next())?;
+        let end = time(fields.next())?;
+        let time = time(fields.next())?;
+        let id = fields
+            .next()
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(error)?;
+        let order = match fields.next() {
+            Some("asc") => EventOrder::Asc,
+            Some("desc") => EventOrder::Desc,
+            _ => return Err(error()),
+        };
+        if fields.next().is_some() {
+            return Err(error());
+        }
+        Ok(Self {
+            start,
+            end,
+            time,
+            id,
+            order,
+        })
+    }
+}
+
+pub(crate) async fn event_query<'a, T, F>(
+    state: &'a AppState,
+    query: impl FnOnce(&'a Database) -> F,
+) -> Result<T, ApiFailure>
+where
+    F: std::future::Future<Output = usp_app_common::USPResult<T>>,
+{
+    let database = state
+        .database
+        .as_ref()
+        .ok_or_else(|| ApiFailure::unavailable("E_DATABASE", "event database unavailable"))?;
+    let _permit = state.event_queries.try_acquire().map_err(|_| {
+        ApiFailure::unavailable("E_QUERY_BUSY", "event query is busy, retry shortly")
+    })?;
+    match tokio::time::timeout(
+        QUERY_DEADLINE.min(state.request_timeout / 2),
+        query(database),
+    )
+    .await
+    {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(error)) => {
+            tracing::warn!(code = error.code(), "event query failed");
+            Err(ApiFailure::unavailable(
+                "E_DATABASE",
+                "event database query failed",
+            ))
+        }
+        Err(_) => Err(ApiFailure(
+            StatusCode::GATEWAY_TIMEOUT,
+            "E_QUERY_TIMEOUT",
+            "event query timed out",
+        )),
+    }
+}
+
+pub(crate) async fn list(
+    State(state): State<AppState>,
+    params: Result<Query<ListParams>, QueryRejection>,
+) -> Result<Json<EventPage>, ApiFailure> {
+    let Query(params) =
+        params.map_err(|_| ApiFailure::invalid("invalid event query parameters"))?;
+    let filters = params.bounds(Utc::now())?;
+    let mut items = event_query(&state, |db| EventRepository::page(db, &filters)).await?;
+    let has_more = items.len() > filters.limit.into();
+    items.truncate(filters.limit.into());
+    let next_cursor = if has_more {
+        items.last().map(|row| {
+            format!(
+                "{}|{}|{}|{}|{}",
+                filters.start.to_rfc3339(),
+                filters.end.to_rfc3339(),
+                row.event_time.to_rfc3339(),
+                row.event_id,
+                sort_name(filters.order)
+            )
+        })
+    } else {
+        None
+    };
+    Ok(Json(EventPage {
+        items,
+        start: filters.start,
+        end: filters.end,
+        page_size: filters.limit,
+        next_cursor,
+    }))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+        Router,
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
+    use usp_app_common::{DeviceId, InstanceId};
+    use usp_auth::{Role, TokenVerifier};
+    use usp_diagnostics::HealthAggregator;
+    use usp_event_model::UnifiedEvent;
+    use usp_storage::BatchWriter;
+
+    use super::*;
+
+    pub const TOKEN: &str = "m9-test-token";
+
+    pub fn state(db: Option<Database>) -> AppState {
+        AppState::new(
+            TokenVerifier::from_token(TOKEN),
+            Arc::new(HealthAggregator::new()),
+            db,
+            Role::Observer,
+            Duration::from_secs(5),
+        )
+    }
+
+    pub async fn request(router: &Router, uri: &str, authorized: bool) -> (StatusCode, Value) {
+        let mut req = Request::builder().uri(uri);
+        if authorized {
+            req = req.header("authorization", format!("Bearer {TOKEN}"));
+        }
+        let response = router
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 512 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    pub async fn database() -> Option<Database> {
+        let url = std::env::var("USP_M9_DATABASE_URL").ok()?;
+        let db = Database::connect(&url, 4, Duration::from_secs(5))
+            .await
+            .unwrap();
+        usp_storage::run_migrations(&db).await.unwrap();
+        Some(db)
+    }
+
+    pub fn test_time() -> DateTime<Utc> {
+        let now = Utc::now();
+        now.with_nanosecond(now.nanosecond() / 1000 * 1000).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_bounds_and_missing_permission_token() {
+        let router = crate::routes::build_router(state(None));
+        let (status, _) = request(&router, "/api/v1/events", false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for query in [
+            "page_size=101",
+            "page_size=0",
+            "page_size=bad",
+            "severity=unknown",
+            "device_id=some-untyped-input",
+            "order=invalid",
+            "cursor=garbage",
+            "start=2026-12-01T00:00:00Z&end=2026-12-10T00:00:00Z",
+            "start=2026-12-05T00:00:00Z&end=2026-12-04T00:00:00Z",
+            "start=2026-12-05T00:00:00.0000001Z&end=2026-12-06T00:00:00Z",
+            "event_type=process%20%27%3B%20arbitrary",
+            "keyword=unindexed",
+        ] {
+            let (status, body) = request(&router, &format!("/api/v1/events?{query}"), true).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(body["code"], "E_INVALID_INPUT");
+        }
+        let (status, body) = request(&router, "/api/v1/events", true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "E_DATABASE");
+    }
+
+    #[tokio::test]
+    async fn mysql_keyset_pages_are_stable_in_both_directions() {
+        let Some(db) = database().await else { return };
+        let time = test_time();
+        let device = DeviceId::new();
+        let process = InstanceId::new();
+        let types = [
+            EventType::System,
+            EventType::System,
+            EventType::System,
+            EventType::File,
+            EventType::System,
+            EventType::System,
+        ];
+        let events: Vec<_> = types
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                let mut event = UnifiedEvent::new(
+                    device,
+                    kind,
+                    if index == 5 {
+                        time - TimeDelta::hours(2)
+                    } else {
+                        time
+                    },
+                    "m9-fixture",
+                    if index == 4 {
+                        Severity::Low
+                    } else {
+                        Severity::High
+                    },
+                    json!({"sensitive": "excluded"}),
+                );
+                event.process_instance_id = Some(process);
+                event
+            })
+            .collect();
+        let writer = BatchWriter::new(Default::default()).unwrap();
+        writer.write_batch(&db, &events).await.unwrap();
+        let start =
+            (time - TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let end =
+            (time + TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let base = format!("/api/v1/events?start={start}&end={end}&page_size=2&event_type=system&severity=high&device_id={device}&process_instance_id={process}");
+        let router = crate::routes::build_router(state(Some(db.clone())));
+        let mut expected: Vec<_> = events[..3]
+            .iter()
+            .map(|event| event.event_id.to_string())
+            .collect();
+        expected.sort();
+        for order in ["asc", "desc"] {
+            if order == "desc" {
+                expected.reverse();
+            }
+            let (status, page) = request(&router, &format!("{base}&order={order}"), true).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let rows = page["items"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["event_id"], expected[0]);
+            assert_eq!(rows[1]["event_id"], expected[1]);
+            assert!(rows[0].get("payload").is_none());
+            let cursor: String = url_encode(page["next_cursor"].as_str().unwrap());
+            let (status, page) = request(&router, &format!("{base}&cursor={cursor}"), true).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            assert_eq!(page["items"][0]["event_id"], expected[2]);
+            assert!(page["next_cursor"].is_null());
+        }
+        let (_, empty) = request(
+            &router,
+            &format!("{base}&event_id={}", Uuid::new_v4()),
+            true,
+        )
+        .await;
+        assert_eq!(empty["items"], json!([]));
+        db.close().await;
+        let (status, _) = request(&router, &base, true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    pub fn url_encode(value: &str) -> String {
+        value.bytes().map(|byte| format!("%{byte:02X}")).collect()
+    }
+}

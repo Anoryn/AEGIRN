@@ -21,6 +21,7 @@ pub struct AppState {
     pub started_at: DateTime<Utc>,
     pub request_timeout: Duration,
     pub monitoring: Option<MonitoringReceiver>,
+    pub(crate) event_queries: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -39,6 +40,7 @@ impl AppState {
             started_at: Utc::now(),
             request_timeout,
             monitoring: None,
+            event_queries: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 

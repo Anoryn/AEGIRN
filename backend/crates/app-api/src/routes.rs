@@ -50,7 +50,7 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ("GET", "/api/v1/metrics") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/version") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/system/status") => Some(Permission::ReadHealth),
-        ("GET", p) if p.starts_with("/api/v1/events") => Some(Permission::ReadEvents),
+        ("GET", "/api/v1/events" | "/api/v1/events/{event_id}") => Some(Permission::ReadEvents),
         ("GET", p) if p.starts_with("/api/v1/processes") => Some(Permission::ReadProcesses),
         ("GET", p) if p.starts_with("/api/v1/file-events") => Some(Permission::ReadFiles),
         ("GET", p) if p.starts_with("/api/v1/network") => Some(Permission::ReadNetwork),
@@ -62,6 +62,7 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
 /// 构造 API 路由。所有路由统一经过认证中间件与超时层。
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
+        .route("/api/v1/events", get(crate::events::list))
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/metrics", get(metrics_handler))
         .route("/api/v1/version", get(version_handler))
