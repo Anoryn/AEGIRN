@@ -6,6 +6,7 @@
 
 pub mod error;
 pub mod ids;
+pub mod metrics;
 
 pub use error::{USPError, USPResult};
 pub use ids::{CorrelationId, DeviceId, InstanceId};
