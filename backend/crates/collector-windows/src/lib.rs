@@ -33,10 +33,18 @@ mod unsupported;
 
 #[cfg(windows)]
 pub use collector::WindowsProcessCollector;
+#[cfg(windows)]
+pub use session::session_exists_named;
 #[cfg(not(windows))]
 pub use unsupported::WindowsProcessCollector;
 
 use usp_collector_core::CollectorMetricsSnapshot;
+
+/// 按名字检查 ETW 会话是否存在。非 Windows 平台恒为 `false`。
+#[cfg(not(windows))]
+pub fn session_exists_named(_session_name: &str) -> bool {
+    false
+}
 
 /// 采集器状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

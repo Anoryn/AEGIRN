@@ -361,6 +361,7 @@ fn describe(error: &USPError) -> String {
 mod tests {
     use super::*;
     use chrono::Utc;
+    use std::time::Duration;
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -426,6 +427,62 @@ mod tests {
         assert_eq!(sink.accepted.load(Ordering::SeqCst), 2);
         assert_eq!(metrics.snapshot(None).submitted, 2);
         assert_eq!(tracker.lock().unwrap().tracked_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn bridge_capacity_bounds_memory_under_flood() {
+        struct SlowSink {
+            accepted: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ResolvedEventSink for SlowSink {
+            async fn submit(&self, _event: ResolvedEvent) -> USPResult<SubmitOutcome> {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                self.accepted.fetch_add(1, Ordering::SeqCst);
+                Ok(SubmitOutcome::Accepted)
+            }
+
+            fn name(&self) -> &'static str {
+                "slow-sink"
+            }
+        }
+
+        let (bridge, receiver) = channel(64);
+        let tracker = Arc::new(Mutex::new(InstanceTracker::new(DeviceId::new(), 10_000)));
+        let sink = Arc::new(SlowSink {
+            accepted: Arc::new(AtomicUsize::new(0)),
+        });
+        let metrics = Arc::new(CollectorMetrics::default());
+        let handle = tokio::spawn(dispatch_loop(
+            receiver,
+            tracker.clone(),
+            sink.clone(),
+            metrics.clone(),
+        ));
+
+        let mut accepted = 0usize;
+        let mut dropped = 0usize;
+        for pid in 1..=2_000u32 {
+            match bridge.try_offer(sample_raw(pid, ProcessEventKind::Start)) {
+                usp_collector_core::BridgeOffer::Accepted => accepted += 1,
+                usp_collector_core::BridgeOffer::DroppedFull => dropped += 1,
+                usp_collector_core::BridgeOffer::Closed => break,
+            }
+        }
+        assert!(dropped > 0, "有界队列必须在洪峰下丢弃而不是无限缓存");
+        assert_eq!(accepted + dropped, 2_000, "每个事件必须有明确归宿");
+        assert!(tracker.lock().unwrap().tracked_len() <= 10_000);
+
+        drop(bridge);
+        handle.await.unwrap();
+        let snapshot = metrics.snapshot(None);
+        assert_eq!(
+            snapshot.submitted as usize, accepted,
+            "已入队事件必须全部投递到下游"
+        );
+        assert_eq!(snapshot.pipeline_dropped, 0);
+        assert!(sink.accepted.load(Ordering::SeqCst) <= accepted);
     }
 
     #[tokio::test]

@@ -67,6 +67,13 @@ pub struct EventDetailRow {
 #[serde(transparent)]
 pub struct EventIdentifier(Option<Uuid>);
 
+impl EventIdentifier {
+    /// 读取内部标识（用于关联校验与诊断；不存在时为 `None`）。
+    pub fn uuid(&self) -> Option<Uuid> {
+        self.0
+    }
+}
+
 impl From<String> for EventIdentifier {
     fn from(value: String) -> Self {
         Self(Uuid::parse_str(&value).ok())

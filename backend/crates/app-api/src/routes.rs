@@ -224,7 +224,7 @@ fn version() -> VersionResponse {
     VersionResponse {
         product: "Unified Security Platform",
         version: env!("CARGO_PKG_VERSION"),
-        build: "phase2-m9",
+        build: "phase3-m1",
         schema_version: usp_event_model::SCHEMA_VERSION,
     }
 }
@@ -427,7 +427,7 @@ mod tests {
             assert!(body["pipeline"]["mysql"].is_null());
             // 没有数据库连接时，database_ok 必须为 false，且不依赖监控快照。
             assert_eq!(body["database_ok"], false);
-            assert_eq!(body["version"]["build"], "phase2-m9");
+            assert_eq!(body["version"]["build"], "phase3-m1");
         }
     }
 

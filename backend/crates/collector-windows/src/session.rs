@@ -335,6 +335,11 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 按名字查询 ETW 会话是否存在（诊断与验收用，无副作用）。
+pub fn session_exists_named(session_name: &str) -> bool {
+    session_exists(&wide(session_name))
+}
+
 /// 查询同名会话是否存在。
 fn session_exists(name: &[u16]) -> bool {
     let mut properties = TraceProperties::new(name);

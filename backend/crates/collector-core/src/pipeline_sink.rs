@@ -74,7 +74,7 @@ mod tests {
 
     use super::*;
 
-    struct Collector(Vec<UnifiedEvent>);
+    struct Collector;
 
     #[async_trait]
     impl EventSink for Collector {
@@ -179,7 +179,7 @@ mod tests {
         };
         let mut manager = PipelineManager::new(
             config,
-            Arc::new(Collector(Vec::new())),
+            Arc::new(Collector),
         )
         .unwrap();
         let producer = manager.start().await.unwrap().producer;
