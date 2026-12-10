@@ -1,0 +1,11 @@
+//! 本地应用 API（ADR D1）。
+//!
+//! 仅监听 127.0.0.1，所有请求必须经过令牌校验、权限校验、超时控制与审计记录。
+//! 本模块不实现业务逻辑，只负责协议转换与请求调度。
+
+pub mod middleware;
+pub mod routes;
+pub mod state;
+
+pub use state::{serve, AppState, ServerHandle};
+pub use routes::build_router;

@@ -1,0 +1,20 @@
+[package]
+name = "usp-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+usp-app-common.workspace = true
+tracing.workspace = true
+serde.workspace = true
+sha2.workspace = true
+rand.workspace = true
+base64.workspace = true
+constant_time_eq.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

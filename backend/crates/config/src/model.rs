@@ -1,0 +1,261 @@
+use serde::{Deserialize, Serialize};
+use usp_app_common::{USPError, USPResult};
+
+/// 应用总配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppConfig {
+    pub server: ServerConfig,
+    pub database: DatabaseConfig,
+    pub collection: CollectionConfig,
+    pub logging: LoggingConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            database: DatabaseConfig::default(),
+            collection: CollectionConfig::default(),
+            logging: LoggingConfig::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// 校验配置。校验失败时返回 `E_CONFIG`，由上层统一处理。
+    pub fn validate(&self) -> USPResult<()> {
+        self.server.validate()?;
+        self.database.validate()?;
+        self.collection.validate()?;
+        self.logging.validate()?;
+        Ok(())
+    }
+}
+
+/// 本地 API 服务配置。第一版强制 loopback，禁止配置为 `0.0.0.0`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub port: u16,
+    pub request_timeout_ms: u64,
+    pub token_env: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1".to_string(),
+            port: 8787,
+            request_timeout_ms: 10_000,
+            token_env: "USP_API_TOKEN".to_string(),
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn validate(&self) -> USPResult<()> {
+        if self.bind != "127.0.0.1" && self.bind != "localhost" && self.bind != "::1" {
+            return Err(USPError::Config(
+                "server.bind must be loopback-only in v1".to_string(),
+            ));
+        }
+        if self.port == 0 {
+            return Err(USPError::Config("server.port must be > 0".to_string()));
+        }
+        if self.request_timeout_ms < 1_000 {
+            return Err(USPError::Config(
+                "server.request_timeout_ms must be >= 1000".to_string(),
+            ));
+        }
+        if self.token_env.trim().is_empty() {
+            return Err(USPError::Config(
+                "server.token_env must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 数据库配置。只保存环境变量名，不保存 URL 或密码。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DatabaseConfig {
+    pub url_env: String,
+    pub max_connections: u32,
+    pub acquire_timeout_sec: u64,
+    pub migrate_on_start: bool,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            url_env: "USP_DATABASE_URL".to_string(),
+            max_connections: 10,
+            acquire_timeout_sec: 5,
+            migrate_on_start: true,
+        }
+    }
+}
+
+impl DatabaseConfig {
+    pub fn validate(&self) -> USPResult<()> {
+        if self.url_env.trim().is_empty() {
+            return Err(USPError::Config(
+                "database.url_env must not be empty".to_string(),
+            ));
+        }
+        if self.max_connections == 0 || self.max_connections > 100 {
+            return Err(USPError::Config(
+                "database.max_connections must be in 1..=100".to_string(),
+            ));
+        }
+        if self.acquire_timeout_sec == 0 {
+            return Err(USPError::Config(
+                "database.acquire_timeout_sec must be > 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 读取数据库连接串。返回值标记为 `#[secret]` 语义，禁止写入日志。
+    #[tracing::instrument(skip_all)]
+    pub fn database_url(&self) -> USPResult<String> {
+        let url = std::env::var(&self.url_env).map_err(|_| {
+            USPError::Config(format!(
+                "environment variable {} is not set",
+                self.url_env
+            ))
+        })?;
+        if url.trim().is_empty() {
+            return Err(USPError::Config(format!(
+                "environment variable {} is empty",
+                self.url_env
+            )));
+        }
+        Ok(url)
+    }
+}
+
+/// 事件流水线配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CollectionConfig {
+    pub queue_capacity: usize,
+    pub batch_size: usize,
+    pub batch_interval_ms: u64,
+    pub wal_dir: String,
+}
+
+impl Default for CollectionConfig {
+    fn default() -> Self {
+        Self {
+            queue_capacity: 100_000,
+            batch_size: 500,
+            batch_interval_ms: 200,
+            wal_dir: "var/wal".to_string(),
+        }
+    }
+}
+
+impl CollectionConfig {
+    pub fn validate(&self) -> USPResult<()> {
+        if self.queue_capacity < 1_000 {
+            return Err(USPError::Config(
+                "collection.queue_capacity must be >= 1000".to_string(),
+            ));
+        }
+        if self.batch_size == 0 || self.batch_size > 10_000 {
+            return Err(USPError::Config(
+                "collection.batch_size must be in 1..=10000".to_string(),
+            ));
+        }
+        if self.batch_interval_ms < 10 {
+            return Err(USPError::Config(
+                "collection.batch_interval_ms must be >= 10".to_string(),
+            ));
+        }
+        if self.wal_dir.trim().is_empty() {
+            return Err(USPError::Config(
+                "collection.wal_dir must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 日志配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoggingConfig {
+    pub level: String,
+    pub dir: String,
+    pub json_format: bool,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_string(),
+            dir: "var/log".to_string(),
+            json_format: true,
+        }
+    }
+}
+
+impl LoggingConfig {
+    pub fn validate(&self) -> USPResult<()> {
+        let valid = ["trace", "debug", "info", "warn", "error", "off"];
+        if !valid.contains(&self.level.to_lowercase().as_str()) {
+            return Err(USPError::Config(format!(
+                "logging.level must be one of {:?}",
+                valid
+            )));
+        }
+        if self.dir.trim().is_empty() {
+            return Err(USPError::Config(
+                "logging.dir must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_valid() {
+        let cfg = AppConfig::default();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.server.bind, "127.0.0.1");
+    }
+
+    #[test]
+    fn rejects_non_loopback_bind() {
+        let mut cfg = AppConfig::default();
+        cfg.server.bind = "0.0.0.0".to_string();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn database_url_reads_env_only() {
+        let cfg = DatabaseConfig {
+            url_env: "USP_TEST_DB_URL_UNIQUE_0001".to_string(),
+            ..Default::default()
+        };
+        assert!(cfg.database_url().is_err());
+        std::env::set_var("USP_TEST_DB_URL_UNIQUE_0001", "mysql://example");
+        assert_eq!(cfg.database_url().unwrap(), "mysql://example");
+        std::env::remove_var("USP_TEST_DB_URL_UNIQUE_0001");
+    }
+
+    #[test]
+    fn config_does_not_contain_password_field() {
+        let json = serde_json::to_string(&DatabaseConfig::default()).unwrap();
+        assert!(!json.to_lowercase().contains("password"));
+        assert!(json.contains("url_env"));
+    }
+}

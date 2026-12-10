@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capabilities for the USP console. No filesystem or shell access.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

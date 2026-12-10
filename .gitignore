@@ -1,0 +1,22 @@
+# Rust / Node build outputs
+target/
+node_modules/
+frontend/dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Local runtime data
+var/
+*.log
+
+# Secrets - never commit
+.dev-db-password
+*.env
+.env.*
+config/local.json
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/app",
+    "crates/app-common",
+    "crates/app-core",
+    "crates/app-api",
+    "crates/auth",
+    "crates/config",
+    "crates/collector-core",
+    "crates/collector-windows",
+    "crates/event-model",
+    "crates/event-pipeline",
+    "crates/correlation",
+    "crates/detection",
+    "crates/response",
+    "crates/storage",
+    "crates/plugin-runtime",
+    "crates/audit",
+    "crates/diagnostics",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "PROPRIETARY"
+publish = false
+
+[workspace.dependencies]
+# 内部 crate（统一使用 usp- 前缀，目录名保持设计文档命名）
+usp-app = { path = "crates/app" }
+usp-app-common = { path = "crates/app-common" }
+usp-app-core = { path = "crates/app-core" }
+usp-app-api = { path = "crates/app-api" }
+usp-auth = { path = "crates/auth" }
+usp-config = { path = "crates/config" }
+usp-collector-core = { path = "crates/collector-core" }
+usp-collector-windows = { path = "crates/collector-windows" }
+usp-event-model = { path = "crates/event-model" }
+usp-event-pipeline = { path = "crates/event-pipeline" }
+usp-correlation = { path = "crates/correlation" }
+usp-detection = { path = "crates/detection" }
+usp-response = { path = "crates/response" }
+usp-storage = { path = "crates/storage" }
+usp-plugin-runtime = { path = "crates/plugin-runtime" }
+usp-audit = { path = "crates/audit" }
+usp-diagnostics = { path = "crates/diagnostics" }
+
+# 外部依赖
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-appender = "0.2"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+async-trait = "0.1"
+sqlx = { version = "0.8", features = ["runtime-tokio", "mysql", "macros", "chrono", "uuid", "json"] }
+sha2 = "0.10"
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["timeout", "trace"] }
+rand = "0.8"
+base64 = "0.22"
+constant_time_eq = "0.3"
+windows-sys = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Memory"] }

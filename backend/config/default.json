@@ -1,0 +1,25 @@
+{
+  "server": {
+    "bind": "127.0.0.1",
+    "port": 8787,
+    "request_timeout_ms": 10000,
+    "token_env": "USP_API_TOKEN"
+  },
+  "database": {
+    "url_env": "USP_DATABASE_URL",
+    "max_connections": 10,
+    "acquire_timeout_sec": 5,
+    "migrate_on_start": true
+  },
+  "collection": {
+    "queue_capacity": 100000,
+    "batch_size": 500,
+    "batch_interval_ms": 200,
+    "wal_dir": "var/wal"
+  },
+  "logging": {
+    "level": "info",
+    "dir": "var/log",
+    "json_format": true
+  }
+}
