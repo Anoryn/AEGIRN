@@ -87,12 +87,18 @@ impl SegmentWriter {
         Ok(Durability::Buffered)
     }
 
-    /// 刷盘：flush 用户态缓冲 + sync_data 到磁盘。失败返回明确错误。
-    pub fn sync(&mut self) -> Result<Durability, WalError> {
+    /// Flush the userspace buffer to the operating system without syncing the device.
+    pub fn flush_to_os(&mut self) -> Result<Durability, WalError> {
         self.writer.flush().map_err(|source| WalError::Io {
             path: self.path.clone(),
             source,
         })?;
+        Ok(Durability::OsCached)
+    }
+
+    /// 刷盘：flush 用户态缓冲 + sync_data 到磁盘。失败返回明确错误。
+    pub fn sync(&mut self) -> Result<Durability, WalError> {
+        self.flush_to_os()?;
         self.writer
             .get_ref()
             .sync_data()
@@ -148,20 +154,16 @@ pub struct SegmentScan {
 
 /// 读取并校验整个 Segment。
 /// 返回 Err 的情况：头部损坏、非尾部 CRC 损坏、未知版本/类型（保留现场，不删文件）。
-pub fn scan_segment(
-    path: &Path,
-    max_payload: u32,
-) -> Result<SegmentScan, WalError> {
+pub fn scan_segment(path: &Path, max_payload: u32) -> Result<SegmentScan, WalError> {
     let mut file = File::open(path).map_err(|source| WalError::Io {
         path: path.to_path_buf(),
         source,
     })?;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf)
-        .map_err(|source| WalError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    file.read_to_end(&mut buf).map_err(|source| WalError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
 
     let header = SegmentHeader::decode(path, &buf)?;
 
@@ -179,7 +181,9 @@ pub fn scan_segment(
             }
             Ok(None) => break,
             // 不完整尾部：可安全截断（数据未完整写入），记录审计信息
-            Err(WalError::TruncatedTail { expected, found, .. }) => {
+            Err(WalError::TruncatedTail {
+                expected, found, ..
+            }) => {
                 truncated_tail_bytes = (buf.len() - offset) as u64;
                 tracing::debug!(
                     path = %path.display(),
@@ -204,9 +208,7 @@ pub fn scan_segment(
 
 /// 按 sequence 重放顺序校验辅助：事件记录是否连续。
 pub fn sequences_are_ordered(records: &[DecodedRecord]) -> bool {
-    records
-        .windows(2)
-        .all(|w| w[0].sequence <= w[1].sequence)
+    records.windows(2).all(|w| w[0].sequence <= w[1].sequence)
 }
 
 /// 编码便捷函数：事件 → 记录。
@@ -221,7 +223,11 @@ pub fn encode_event_record(
 }
 
 /// 编码便捷函数：Ack 记录。
-pub fn encode_ack_record(acked_sequence: u64, sequence: u64, max_payload: u32) -> Result<Vec<u8>, WalError> {
+pub fn encode_ack_record(
+    acked_sequence: u64,
+    sequence: u64,
+    max_payload: u32,
+) -> Result<Vec<u8>, WalError> {
     WalRecord::ack(sequence, acked_sequence).encode_exact(max_payload)
 }
 
@@ -302,7 +308,11 @@ mod tests {
         let cfg = config(dir.path());
         let mut writer = SegmentWriter::create(&cfg, 1).unwrap();
         let d = writer.append_encoded(&[1u8; 8]).unwrap();
-        assert_eq!(d, Durability::Buffered, "append only reaches user-space buffer");
+        assert_eq!(
+            d,
+            Durability::Buffered,
+            "append only reaches user-space buffer"
+        );
         let d2 = writer.sync().unwrap();
         assert_eq!(d2, Durability::Synced);
     }
