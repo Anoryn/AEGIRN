@@ -85,6 +85,10 @@ impl PipelineHealthSnapshot {
             Some(Failed)
         } else {
             match metrics.wal.as_ref() {
+                Some(wal) if wal.space.as_ref().is_some_and(|space| space.disk_space_low) => {
+                    faults.push("wal_disk_space_low");
+                    Some(Failed)
+                }
                 Some(wal)
                     if wal.status == WalStatus::Failed
                         || wal.write_failures > 0
@@ -171,10 +175,18 @@ impl PipelineHealthSnapshot {
                 .batch_writer
                 .as_ref()
                 .and_then(|batch| batch.last_success_at),
-            last_error_at: metrics
-                .batch_writer
-                .as_ref()
-                .and_then(|batch| batch.last_error_at),
+            last_error_at: [
+                metrics
+                    .batch_writer
+                    .as_ref()
+                    .and_then(|batch| batch.last_error_at),
+                metrics.wal.as_ref().and_then(|wal| wal.last_error_at),
+                metrics.queue.as_ref().and_then(|queue| queue.last_error_at),
+                (metrics.database.connected == Some(false)).then_some(metrics.sampled_at),
+            ]
+            .into_iter()
+            .flatten()
+            .max(),
             degradation_reasons: reasons,
             critical_faults: faults,
         }

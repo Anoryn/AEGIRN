@@ -137,6 +137,7 @@ impl EventProducer {
                                 queue_capacity: self.max_capacity,
                                 watermark,
                             });
+                            self.state.record_error();
                             SendOutcome::ProtectionFailed
                         } else {
                             // 理论上 Critical 水位已拦截；水位刷新窗口期的兜底

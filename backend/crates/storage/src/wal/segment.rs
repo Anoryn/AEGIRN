@@ -40,6 +40,13 @@ pub struct SegmentWriter {
 }
 
 impl SegmentWriter {
+    #[cfg(test)]
+    pub(super) fn fail_next_buffer_flush(&mut self) {
+        let read_only = File::open(&self.path).unwrap();
+        self.writer = BufWriter::new(read_only);
+        self.writer.write_all(&[0]).unwrap();
+    }
+
     /// 创建新 Segment 文件并写入头部。
     pub fn create(config: &WalConfig, segment_id: u64) -> Result<Self, WalError> {
         let path = config.dir.join(config.segment_file_name(segment_id));

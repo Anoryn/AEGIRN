@@ -194,6 +194,10 @@ impl RuntimeMonitor {
                 true,
                 false,
             );
+            stopping.health.last_error_at = stopping
+                .health
+                .last_error_at
+                .max(current.health.last_error_at);
             // The last sample remains available for the shutdown interval.
             stopping.expires_at = Instant::now() + Duration::from_secs(10);
             self.snapshots.send_replace(Some(Arc::new(stopping)));
@@ -269,7 +273,7 @@ async fn sample(
             batch_writer: sources.writer.as_ref().map(|writer| writer.metrics()),
             persistence: sources.batch.as_ref().map(|batch| batch.metrics()),
         };
-        let health = PipelineHealthSnapshot::evaluate(
+        let mut health = PipelineHealthSnapshot::evaluate(
             &metrics,
             sources.wal.is_none(),
             sources.recovering.load(Relaxed),
@@ -279,6 +283,11 @@ async fn sample(
                 .as_ref()
                 .is_none_or(|intake| intake.producer.is_closed()),
         );
+        let prior_error = publisher
+            .borrow()
+            .as_ref()
+            .and_then(|snapshot| snapshot.health.last_error_at);
+        health.last_error_at = health.last_error_at.max(prior_error);
         window.push(MetricHistoryPoint::from(&metrics));
         publisher.send_replace(Some(Arc::new(MonitoringSnapshot {
             health,
@@ -295,6 +304,106 @@ mod tests {
     use usp_app_api::monitoring::RuntimeStatus;
     use usp_app_common::DeviceId;
     use usp_event_model::{EventType, Severity, UnifiedEvent};
+
+    #[tokio::test]
+    async fn real_pipeline_commits_to_mysql_and_faults_on_unreadable_wal() {
+        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.collection.wal_dir = temp.path().to_string_lossy().into_owned();
+        config.metrics.sample_interval_ms = 250;
+        config.metrics.probe_timeout_ms = 200;
+        let db = Database::connect(&url, 2, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (monitor, mut snapshots) = RuntimeMonitor::start(&config, Some(db.clone()))
+            .await
+            .unwrap();
+        let event = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::System,
+            Utc::now(),
+            "metric-test",
+            Severity::High,
+            serde_json::json!({}),
+        );
+        let producer = &monitor.sources.intake.as_ref().unwrap().producer;
+        assert!(producer.send(event).await.is_accepted());
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                snapshots.changed().await.unwrap();
+                let snapshot = snapshots.borrow_and_update().clone().unwrap();
+                if snapshot
+                    .metrics
+                    .wal
+                    .as_ref()
+                    .is_some_and(|wal| wal.acked_events == 1)
+                {
+                    break snapshot;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(snapshot.health.status, RuntimeStatus::Healthy);
+        assert!(snapshot.health.last_persisted_at.is_some());
+        assert_eq!(
+            snapshot
+                .metrics
+                .batch_writer
+                .as_ref()
+                .unwrap()
+                .event_persisted,
+            1
+        );
+        assert_eq!(
+            snapshot
+                .metrics
+                .persistence
+                .as_ref()
+                .unwrap()
+                .event_processing_latency
+                .as_ref()
+                .unwrap()
+                .count,
+            1
+        );
+
+        db.close().await;
+        let unavailable = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                snapshots.changed().await.unwrap();
+                let snapshot = snapshots.borrow_and_update().clone().unwrap();
+                if snapshot.metrics.database.connected == Some(false) {
+                    break snapshot;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(unavailable.health.status, RuntimeStatus::Degraded);
+        assert!(unavailable.health.last_error_at.is_some());
+        monitor.shutdown().await;
+
+        let bad_dir = tempfile::tempdir().unwrap();
+        config.collection.wal_dir = bad_dir.path().to_string_lossy().into_owned();
+        let bad_segment = bad_dir
+            .path()
+            .join(WalConfig::default().segment_file_name(1));
+        std::fs::write(bad_segment, b"unsalvageable header").unwrap();
+        let (monitor, mut snapshots) = RuntimeMonitor::start(&config, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), snapshots.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = snapshots.borrow().clone().unwrap();
+        assert_eq!(snapshot.health.status, RuntimeStatus::Failed);
+        assert!(snapshot.health.critical_faults.contains(&"wal_open_failed"));
+        assert!(snapshot.metrics.wal.is_none());
+        monitor.shutdown().await;
+    }
 
     #[tokio::test]
     async fn publishes_real_wal_only_pipeline_and_stops() {

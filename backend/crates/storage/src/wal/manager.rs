@@ -7,10 +7,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tokio::task::spawn_blocking;
 use tracing::{error, info, warn};
@@ -38,6 +39,7 @@ pub struct WalSpaceUsage {
     pub current_segment_bytes: u64,
     pub available_quota_bytes: u64,
     pub quota_warning: bool,
+    pub disk_space_low: bool,
 }
 
 #[derive(Default)]
@@ -48,6 +50,7 @@ struct WalOperations {
     sync_failures: AtomicU64,
     appended_events: AtomicU64,
     synced_on_append_events: AtomicU64,
+    last_error_ms: AtomicI64,
     append_latency: LatencyHistogram,
     sync_latency: LatencyHistogram,
 }
@@ -67,8 +70,21 @@ pub struct WalMetrics {
     pub sync_failures: u64,
     pub appended_events: u64,
     pub synced_on_append_events: u64,
+    pub last_error_at: Option<DateTime<Utc>>,
     pub append_latency: Option<LatencySnapshot>,
     pub sync_latency: Option<LatencySnapshot>,
+}
+
+impl WalOperations {
+    fn record_write_error(&self) {
+        self.write_failures.fetch_add(1, Ordering::Relaxed);
+        self.record_error_time();
+    }
+
+    fn record_error_time(&self) {
+        self.last_error_ms
+            .fetch_max(Utc::now().timestamp_millis(), Ordering::Relaxed);
+    }
 }
 
 struct WalInner {
@@ -122,6 +138,7 @@ impl WalInner {
                 self.operations
                     .sync_failures
                     .fetch_add(1, Ordering::Relaxed);
+                self.operations.record_error_time();
                 self.status = WalStatus::Failed;
                 Err(error)
             }
@@ -349,9 +366,7 @@ impl WalManager {
             Ok((level, last))
         })();
         if result.is_err() {
-            self.operations
-                .write_failures
-                .fetch_add(1, Ordering::Relaxed);
+            self.operations.record_write_error();
         }
         result
     }
@@ -473,9 +488,7 @@ impl WalManager {
                 .fetch_add(1, Ordering::Relaxed);
             this.append_sync(&mut inner, &encoded, record_seq, true)
                 .inspect_err(|_| {
-                    this.operations
-                        .write_failures
-                        .fetch_add(1, Ordering::Relaxed);
+                    this.operations.record_write_error();
                     inner.status = WalStatus::Failed;
                 })?;
             inner.next_sequence = record_seq + 1;
@@ -537,6 +550,10 @@ impl WalManager {
                 .operations
                 .synced_on_append_events
                 .load(Ordering::Relaxed),
+            last_error_at: match self.operations.last_error_ms.load(Ordering::Relaxed) {
+                0 => None,
+                millis => DateTime::from_timestamp_millis(millis),
+            },
             append_latency: self.operations.append_latency.snapshot(),
             sync_latency: self.operations.sync_latency.snapshot(),
         };
@@ -655,14 +672,16 @@ fn measure_space(
     }
     let warning = u128::from(wal_bytes) * 100
         >= u128::from(config.total_quota_bytes) * u128::from(config.space_warning_pct);
+    let disk_free = disk_free_bytes(&config.dir)?;
     Ok(WalSpaceUsage {
         wal_bytes,
         quota_bytes: config.total_quota_bytes,
-        disk_free_bytes: disk_free_bytes(&config.dir)?,
+        disk_free_bytes: disk_free,
         segments,
         current_segment_bytes,
         available_quota_bytes: config.total_quota_bytes.saturating_sub(wal_bytes),
         quota_warning: warning,
+        disk_space_low: disk_free < config.min_free_disk_bytes,
     })
 }
 
@@ -962,6 +981,28 @@ mod tests {
         // 显式 flush → Synced
         assert_eq!(wal.flush().await.unwrap(), Durability::Synced);
         wal.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn records_real_sync_failure_and_blocks_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wal, _) = WalManager::open(small_config(dir.path())).unwrap();
+        wal.inner
+            .lock()
+            .unwrap()
+            .writer
+            .as_mut()
+            .unwrap()
+            .fail_next_buffer_flush();
+        assert!(wal.flush().await.is_err());
+        assert!(wal.append(&sample_event()).await.is_err());
+        let metrics = wal.metrics().unwrap();
+        assert_eq!(metrics.status, WalStatus::Failed);
+        assert_eq!(metrics.sync_attempts, 1);
+        assert_eq!(metrics.sync_failures, 1);
+        assert_eq!(metrics.write_failures, 1);
+        assert_eq!(metrics.appended_events, 0);
+        assert!(metrics.last_error_at.is_some());
     }
 
     #[tokio::test]

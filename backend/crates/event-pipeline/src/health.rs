@@ -1,7 +1,8 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::backpressure::{BackpressureConfig, WatermarkMetrics, WatermarkState};
@@ -24,9 +25,15 @@ pub struct PipelineState {
     /// 带滞回的水位状态（M6）。
     pub watermark: WatermarkState,
     pub(crate) ingress_latency: LatencyHistogram,
+    last_error_ms: AtomicI64,
 }
 
 impl PipelineState {
+    pub(crate) fn record_error(&self) {
+        self.last_error_ms
+            .fetch_max(Utc::now().timestamp_millis(), Ordering::Relaxed);
+    }
+
     pub fn utilization(&self, capacity: usize) -> f64 {
         if capacity == 0 {
             return 0.0;
@@ -57,6 +64,10 @@ impl PipelineState {
             watermark: watermark.as_str().to_string(),
             backpressure: self.watermark.metrics(),
             ingress_latency: self.ingress_latency.snapshot(),
+            last_error_at: match self.last_error_ms.load(Ordering::Relaxed) {
+                0 => None,
+                millis => DateTime::from_timestamp_millis(millis),
+            },
         }
     }
 }
@@ -83,6 +94,8 @@ pub struct PipelineHealth {
     pub backpressure: WatermarkMetrics,
     #[serde(default)]
     pub ingress_latency: Option<LatencySnapshot>,
+    #[serde(default)]
+    pub last_error_at: Option<DateTime<Utc>>,
 }
 
 #[cfg(test)]

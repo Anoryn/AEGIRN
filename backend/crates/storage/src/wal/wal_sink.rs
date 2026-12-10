@@ -159,8 +159,12 @@ impl BatchSink {
                 "incomplete WAL replay sequence".into(),
             ));
         }
-        let batches = report.replay_events.chunks(self.writer.batch_size());
-        let sequences = report.replay_sequences.chunks(self.writer.batch_size());
+        let confirmed = self.wal.acked_sequence();
+        let offset = report
+            .replay_sequences
+            .partition_point(|sequence| *sequence <= confirmed);
+        let batches = report.replay_events[offset..].chunks(self.writer.batch_size());
+        let sequences = report.replay_sequences[offset..].chunks(self.writer.batch_size());
         for (events, sequences) in batches.zip(sequences) {
             let result = async {
                 self.writer.write_batch(&self.db, events).await?;
@@ -334,6 +338,8 @@ mod tests {
         batch.replay(&report).await.unwrap();
         assert_eq!(batch.metrics().event_replay, 2);
         assert_eq!(batch.metrics().event_replay_failed, 0);
+        batch.replay(&report).await.unwrap();
+        assert_eq!(batch.metrics().event_replay, 2);
         assert_eq!(wal.metrics().unwrap().unacked_events, 0);
         assert_eq!(writer.metrics().event_persisted, 2);
         assert!(batch.metrics().event_processing_latency.is_none());

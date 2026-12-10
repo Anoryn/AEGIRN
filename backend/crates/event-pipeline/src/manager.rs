@@ -185,6 +185,7 @@ async fn consumer_loop(
             }
             Ok(ConsumeOutcome::Failure) | Err(_) => {
                 consecutive_failures += 1;
+                state.record_error();
                 state
                     .consumer_errors
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -288,7 +289,9 @@ mod tests {
     #[tokio::test]
     async fn shutdown_drains_accepted_events_with_producers_alive() {
         let count = Arc::new(AtomicUsize::new(0));
-        let sink = Arc::new(CountingSink { count: count.clone() });
+        let sink = Arc::new(CountingSink {
+            count: count.clone(),
+        });
         let mut manager = PipelineManager::new(PipelineConfig::default(), sink).unwrap();
         let producer = manager.start().await.unwrap().producer;
         for _ in 0..100 {
