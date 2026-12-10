@@ -17,6 +17,7 @@ import {
 } from '@ant-design/icons';
 import Overview from '../features/dashboard/Overview';
 import NotImplemented from '../components/NotImplemented';
+import PipelineDashboard from '../features/pipeline/PipelineDashboard';
 
 const { Header, Sider, Content } = Layout;
 
@@ -134,6 +135,7 @@ export default function App() {
     if (selected === 'overview') {
       return <Overview />;
     }
+    if (selected === 'system-health') return <PipelineDashboard />;
     return <NotImplemented title={LABELS[selected] ?? selected} />;
   }, [selected]);
 

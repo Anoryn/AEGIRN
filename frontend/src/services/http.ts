@@ -47,3 +47,19 @@ export async function apiGet<T>(path: string): Promise<T> {
 
   return body as T;
 }
+
+export async function apiGetSignal<T>(path: string, signal: AbortSignal): Promise<T> {
+  const token = await resolveToken();
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(`${API_BASE}${path}`, { headers, signal });
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      typeof body.code === 'string' ? body.code : 'E_HTTP',
+      typeof body.message === 'string' ? body.message : `HTTP ${response.status}`,
+    );
+  }
+  return body as T;
+}

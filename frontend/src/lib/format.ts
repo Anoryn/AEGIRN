@@ -1,0 +1,91 @@
+import dayjs from 'dayjs';
+import type { RuntimeStatus } from '../types/api';
+
+/** 严重程度显示口径。数值来自 usp_event_model::Severity，前端不做重排。 */
+const SEVERITY_LABELS: Record<number, { label: string; color: string }> = {
+  0: { label: '信息', color: 'default' },
+  1: { label: '低', color: 'blue' },
+  2: { label: '中', color: 'gold' },
+  3: { label: '高', color: 'orange' },
+  4: { label: '严重', color: 'red' },
+};
+
+export function severityMeta(severity: number): { label: string; color: string } {
+  return SEVERITY_LABELS[severity] ?? { label: `未知(${severity})`, color: 'default' };
+}
+
+const STATUS_LABELS: Record<RuntimeStatus, { label: string; color: string }> = {
+  healthy: { label: '正常', color: 'green' },
+  degraded: { label: '降级', color: 'gold' },
+  failed: { label: '故障', color: 'red' },
+  recovering: { label: '恢复中', color: 'blue' },
+  stopping: { label: '停止中', color: 'default' },
+};
+
+export function statusMeta(status: RuntimeStatus | null | undefined) {
+  if (!status) return { label: '暂无样本', color: 'default' };
+  return STATUS_LABELS[status] ?? { label: status, color: 'default' };
+}
+
+/** 统一使用本地时区展示时间，精确到秒；无效值明确标注。 */
+export function formatTime(value: string | null | undefined): string {
+  if (!value) return '—';
+  const parsed = dayjs(value);
+  return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm:ss') : '时间无效';
+}
+
+export function formatClock(value: string | null | undefined): string {
+  if (!value) return '—';
+  const parsed = dayjs(value);
+  return parsed.isValid() ? parsed.format('HH:mm:ss') : '时间无效';
+}
+
+export function formatCount(value: number | null | undefined): string {
+  return value == null ? '暂无样本' : String(value);
+}
+
+export function formatRate(value: number | null | undefined): string {
+  return value == null ? '暂无样本' : value.toFixed(1);
+}
+
+export function formatPercent(value: number | null | undefined, digits = 1): string {
+  return value == null ? '暂无样本' : `${value.toFixed(digits)}%`;
+}
+
+export function formatBytes(value: number | null | undefined): string {
+  if (value == null) return '暂无样本';
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
+  return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+export function formatMicros(value: number | null | undefined): string {
+  if (value == null) return '暂无样本';
+  if (value < 1000) return `${value} µs`;
+  return `${(value / 1000).toFixed(2)} ms`;
+}
+
+export function shortId(value: string | null | undefined): string {
+  return value ? value.slice(0, 8) : '—';
+}
+
+/** 后端错误码到可读说明的映射；未知码直接展示，避免掩盖问题。 */
+const ERROR_HINTS: Record<string, string> = {
+  E_DATABASE: '事件数据库不可用',
+  E_QUERY_TIMEOUT: '查询超时，请缩小时间范围',
+  E_QUERY_BUSY: '查询并发已满，请稍后重试',
+  E_INVALID_INPUT: '查询参数不合法',
+  E_EVENT_NOT_FOUND: '事件不存在或已被清理',
+  E_MONITOR_UNAVAILABLE: '监控快照不可用，后台采样可能未启动',
+  E_UNAUTHORIZED: '接口令牌无效或缺失',
+  E_FORBIDDEN: '当前角色缺少该接口权限',
+  E_HTTP: '服务返回了非预期响应',
+};
+
+export function describeError(status: number | undefined, code: string, message: string): string {
+  const hint = ERROR_HINTS[code];
+  const layout = status ? `HTTP ${status}` : '请求失败';
+  const detail = hint ? `${code}（${hint}）` : code;
+  return `${detail} · ${layout} · ${message}`;
+}
