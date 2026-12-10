@@ -3,7 +3,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::{FromRow, MySql, QueryBuilder};
 use usp_app_common::{USPError, USPResult};
-use usp_event_model::{EventType, Severity};
+use usp_event_model::{EventType, ProcessAction, Severity};
 use uuid::Uuid;
 
 use crate::database::Database;
@@ -28,6 +28,10 @@ pub struct EventWindow {
     pub device_id: Option<Uuid>,
     pub process_instance_id: Option<Uuid>,
     pub event_id: Option<Uuid>,
+    /// 按 payload 中的 PID 过滤（阶段 3 / M1：进程事件可验证查询）。
+    pub payload_pid: Option<u32>,
+    /// 按 payload 中的进程动作过滤（`start` / `exit`）。
+    pub process_action: Option<ProcessAction>,
     pub order: EventOrder,
     pub limit: u16,
     pub after: Option<(DateTime<Utc>, Uuid)>,
@@ -79,7 +83,7 @@ pub(super) const EVENT_COLUMNS: &str = "event_id, CAST(device_id AS CHAR CHARACT
 
 /// 按事件类型挑选单个标识字段作为摘要。命令行、脱敏参数与证据字段不进入列表投影。
 const EVENT_SUMMARY_COLUMN: &str = " CAST(SUBSTRING(CASE event_type \
-     WHEN 'process' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.image_path')) \
+     WHEN 'process' THEN COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.image_path')), ''), JSON_UNQUOTE(JSON_EXTRACT(payload, '$.process_name'))) \
      WHEN 'file' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.path')) \
      WHEN 'network' THEN CONCAT(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_addr')), ':', JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_port'))) \
      WHEN 'dns' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name')) \
@@ -148,6 +152,20 @@ impl EventRepository {
         }
         if let Some(event) = filters.event_id {
             query.push(" AND event_id = ").push_bind(event.to_string());
+        }
+        // PID 与动作位于 payload 中：限定在时间窗口内扫描，不额外建立 JSON 索引。
+        if let Some(pid) = filters.payload_pid {
+            query
+                .push(" AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')) = ")
+                .push_bind(pid.to_string());
+        }
+        if let Some(action) = filters.process_action.as_ref() {
+            query
+                .push(" AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.action')) = ")
+                .push_bind(match action {
+                    ProcessAction::Start => "start",
+                    ProcessAction::Exit => "exit",
+                });
         }
         let (comparison, order) = match filters.order {
             EventOrder::Asc => (">", " ORDER BY event_time ASC, event_id ASC LIMIT "),

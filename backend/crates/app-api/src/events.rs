@@ -4,7 +4,7 @@ use axum::extract::{rejection::QueryRejection, Query, State};
 use axum::Json;
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use usp_event_model::{EventType, Severity};
+use usp_event_model::{EventType, ProcessAction, Severity};
 use usp_storage::repositories::{EventOrder, EventSummary, EventWindow};
 use usp_storage::{Database, EventRepository};
 use uuid::Uuid;
@@ -26,6 +26,10 @@ pub(crate) struct ListParams {
     device_id: Option<Uuid>,
     process_instance_id: Option<Uuid>,
     event_id: Option<Uuid>,
+    /// 进程 PID（payload.pid）。
+    pid: Option<u32>,
+    /// 进程动作：`start` / `exit`。
+    action: Option<String>,
     page_size: Option<u16>,
     order: Option<EventOrder>,
     cursor: Option<String>,
@@ -91,6 +95,19 @@ impl ListParams {
                 .ok_or_else(|| ApiFailure::invalid("invalid time window"))?,
         };
         let limit = self.page_size.unwrap_or(50);
+        let process_action = match self.action.as_deref() {
+            None => None,
+            Some("start") => Some(ProcessAction::Start),
+            Some("exit") => Some(ProcessAction::Exit),
+            Some(_) => {
+                return Err(ApiFailure::invalid("action must be 'start' or 'exit'"));
+            }
+        };
+        if let Some(pid) = self.pid {
+            if pid == 0 || pid == u32::MAX {
+                return Err(ApiFailure::invalid("pid must be a real process id"));
+            }
+        }
         let order = self
             .order
             .or_else(|| cursor.as_ref().map(|cursor| cursor.order))
@@ -126,6 +143,8 @@ impl ListParams {
             device_id: self.device_id,
             process_instance_id: self.process_instance_id,
             event_id: self.event_id,
+            payload_pid: self.pid,
+            process_action,
             limit,
             order,
             after: cursor.map(|cursor| (cursor.time, cursor.id)),
@@ -329,6 +348,11 @@ pub(crate) mod tests {
             "start=2026-12-05T00:00:00.0000001Z&end=2026-12-06T00:00:00Z",
             "event_type=process%20%27%3B%20arbitrary",
             "keyword=unindexed",
+            "action=explode",
+            "action=START",
+            "pid=0",
+            "pid=4294967295",
+            "pid=not-a-number",
         ] {
             let (status, body) = request(&router, &format!("/api/v1/events?{query}"), true).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
@@ -417,6 +441,69 @@ pub(crate) mod tests {
         db.close().await;
         let (status, _) = request(&router, &base, true).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// 阶段 3 / M1：按 PID 与动作检索真实进程事件（需要 MySQL）。
+    #[tokio::test]
+    async fn mysql_pid_and_action_filters_select_the_right_process_events() {
+        let Some(db) = database().await else { return };
+        let time = test_time();
+        let device = DeviceId::new();
+        let mut events = Vec::new();
+        for (index, (pid, action)) in [(4242u32, "start"), (4242, "exit"), (4343, "start")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut event = UnifiedEvent::new(
+                device,
+                EventType::Process,
+                time + TimeDelta::microseconds(index as i64),
+                "etw.kernel_process",
+                Severity::Info,
+                json!({
+                    "action": action,
+                    "pid": pid,
+                    "parent_pid": 4,
+                    "image_path": format!("C:////Windows////System32////{pid}.exe"),
+                    "process_name": format!("{pid}.exe"),
+                    "completeness": ["command_line"]
+                }),
+            );
+            event.process_instance_id = Some(InstanceId::new());
+            events.push(event);
+        }
+        BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &events)
+            .await
+            .unwrap();
+        let start =
+            (time - TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let end =
+            (time + TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let base = format!("/api/v1/events?start={start}&end={end}&event_type=process&device_id={device}&order=asc");
+        let router = crate::routes::build_router(state(Some(db.clone())));
+
+        let (status, page) = request(&router, &format!("{base}&pid=4242"), true).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "same pid must return both start and exit");
+        assert_eq!(rows[0]["summary"], "C:////Windows////System32////4242.exe");
+
+        let (status, page) = request(&router, &format!("{base}&pid=4242&action=exit"), true).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["summary"], "C:////Windows////System32////4242.exe");
+
+        let (status, page) = request(&router, &format!("{base}&action=start"), true).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+
+        let (status, page) = request(&router, &format!("{base}&pid=9999"), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["items"], json!([]));
+        db.close().await;
     }
 
     #[tokio::test]

@@ -63,11 +63,23 @@ pub(crate) async fn detail(
     }))
 }
 
+/// 完整性标记上限，防止异常载荷放大响应体。
+const MAX_COMPLETENESS_TOKENS: usize = 16;
+
+/// 完整性标记只允许"小写字段名"形态，杜绝把任意字符串写进响应。
+fn is_completeness_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 32
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+}
+
 /// Copy only bounded scalar fields whose types and meanings are known.
 fn redact(event_type: &str, payload: &Value) -> Map<String, Value> {
     let (numeric, enums): (&[&str], &[(&str, &[&str])]) = match event_type {
         "process" => (
-            &["pid", "parent_pid", "signature_status"],
+            &["pid", "parent_pid", "signature_status", "session_id"],
             &[("action", &["start", "exit"])],
         ),
         "file" => (
@@ -109,6 +121,23 @@ fn redact(event_type: &str, payload: &Value) -> Map<String, Value> {
     for &key in numeric {
         if let Some(value) = payload.get(key).and_then(Value::as_u64) {
             fields.insert(key.to_owned(), Value::from(value));
+        }
+    }
+    // 进程事件：退出码可能为负数，单独按 64 位有符号整数暴露。
+    if event_type == "process" {
+        if let Some(exit_status) = payload.get("exit_status").and_then(Value::as_i64) {
+            fields.insert("exit_status".to_owned(), Value::from(exit_status));
+        }
+        if let Some(completeness) = payload.get("completeness").and_then(Value::as_array) {
+            let tokens: Vec<Value> = completeness
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|token| is_completeness_token(token))
+                .take(MAX_COMPLETENESS_TOKENS)
+                .map(Value::from)
+                .collect();
+            // 空数组本身也是有效信息：表示字段完整。
+            fields.insert("completeness".to_owned(), Value::Array(tokens));
         }
     }
     for &(key, allowed) in enums {
@@ -188,5 +217,56 @@ mod tests {
         let (status, body) = request(&router, &path(2), true).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["code"], "E_EVENT_NOT_FOUND");
+    }
+
+    /// 阶段 3 / M1：详情必须能展示事件来源与字段完整性，且不泄露敏感内容。
+    #[tokio::test]
+    async fn mysql_detail_exposes_completeness_and_exit_status_only() {
+        let Some(db) = database().await else { return };
+        let router = build_router(state(Some(db.clone())));
+        let time = test_time();
+        let event = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Process,
+            time,
+            "etw.kernel_process",
+            Severity::Info,
+            json!({
+                "action": "exit",
+                "pid": 4321,
+                "parent_pid": 4,
+                "image_path": "C:\\Windows\\System32\\sample.exe",
+                "process_name": "sample.exe",
+                "command_line": "sample.exe /c secret-token",
+                "session_id": 1,
+                "exit_status": -1073741510i64,
+                "completeness": ["command_line", "user_sid", "INVALID-TOKEN"],
+                "collector": {"provider": "Microsoft-Windows-Kernel-Process"}
+            }),
+        );
+        BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[event.clone()])
+            .await
+            .unwrap();
+        let path = format!(
+            "/api/v1/events/{}?event_time={}",
+            event.event_id,
+            url_encode(&time.to_rfc3339())
+        );
+        let (status, body) = request(&router, &path, true).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["source"], "etw.kernel_process");
+        assert_eq!(body["payload"]["exit_status"], -1073741510i64);
+        assert_eq!(body["payload"]["session_id"], 1);
+        // 非法标记被过滤，合法标记保留。
+        assert_eq!(
+            body["payload"]["completeness"],
+            json!(["command_line", "user_sid"])
+        );
+        assert!(
+            !serde_json::to_string(&body).unwrap().contains("secret-token"),
+            "详情不得泄露命令行: {body}"
+        );
     }
 }
