@@ -98,7 +98,7 @@ USP_CONSOLE_MODE=1 ./target/debug/usp-service.exe
 ## 尚未验证 / 需用户环境执行
 
 1. **批量写入性能与 WAL 恢复**：阶段 2 实现流水线后进行。
-2. **Windows 服务安装/启动**：`sc create USPCoreService binPath=...` 需管理员权限，本环境未执行。
+2. **Windows 服务安装/启动**：**已验证通过（2026-12-10）**。用户在管理员 PowerShell 中依次执行 `configure-service-env.ps1` 与 `install-service.ps1`，服务注册成功并设为 Automatic。实测：服务状态 Running、`status=healthy`、`database_ok=true`、三个模块均 healthy、运行时长持续增长。抓包与主动阻断均为 False（符合 ADR R1/R3）。安装脚本见 `scripts/`，已修复 PS 5.1 编码解析问题（纯 ASCII 版本）。
 3. **Tauri GUI 实际窗口渲染**：已完成编译构建，未启动图形界面。
 4. **前端与运行服务的端到端联调**：需同时启动核心服务与 `npm run dev`，并设置 `VITE_USP_API_TOKEN`。
 
