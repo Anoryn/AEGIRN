@@ -104,7 +104,36 @@
 
 ## 4. F3（中）：提交换行混合与仓缺失换行规范
 
-（见后续提交）
+### 4.1 原始问题
+
+仓库无 `.gitattributes`；`ae9c192`、`92b7726`、`da1574b` 三个提交把整文件从 LF 转为 CRLF，导致整文件重写（例如 `App.tsx` 实际改动 4 行却显示 171+/169-）。
+
+### 4.2 根因
+
+- 仓库从未声明换行策略，`core.autocrlf=false`，历史文件为 LF。
+- 修改脚本以文本模式重写文件，在 Windows 上把 `\n` 扩张为 `\r\n`，于是“改几行”变成“整文件变更”。
+- 该问题在 F2 修复过程中再次发生：`5e4406c` 中 `monitoring.rs`、`batch_writer.rs`、`wal_sink.rs` 亦被整文件转为 CRLF（修复脚本所致）。按“不得改写历史”的规则，该提交保持原样，由本次规范化一并归正。
+
+### 4.3 修复
+
+| 文件 | 变更 |
+| --- | --- |
+| `.gitattributes` | 新增：`* text=auto eol=lf`，常见二进制扩展名标记为 binary |
+| 12 个受控文件 | 由 CRLF 归正为 LF（仅换行字节，无内容改动） |
+
+归正清单：`app-api/src/events.rs`、`app-api/tests/m9_pipeline_query.rs`、`app/src/monitoring.rs`、`storage/src/batch_writer.rs`、`storage/src/repositories/event_repo.rs`、`storage/src/wal/wal_sink.rs`、`docs/phase2-acceptance.md`、`docs/phase2-m9-implementation.md`、`frontend/src/app/App.tsx`、`features/events/EventExplorer.test.tsx`、`features/pipeline/PipelineDashboard.test.tsx`、`services/http.test.ts`。
+
+### 4.4 验收
+
+| 检查 | 结果 |
+| --- | --- |
+| 受控文本文件残留 CRLF | 0（脚本扫描 `.rs/.ts/.tsx/.css/.html/.json/.sql/.md/.toml`） |
+| `git diff --check` | 无空白错误 |
+| `cargo check --workspace --all-targets` | 通过 |
+| `npm run build` | 通过 |
+| 内容差异 | 逐字节比较仅换行不同（`\r\n`→`\n`），无逻辑改动 |
+
+后续提交要求：编辑脚本必须以二进制或 `newline='\n'` 方式写文件；新增文件提交前用同一脚本复核。
 
 ## 5. F4（中）：单个永久非法事件阻塞确认与重放
 
