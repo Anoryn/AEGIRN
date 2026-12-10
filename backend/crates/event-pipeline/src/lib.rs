@@ -4,11 +4,15 @@
 //! 关键原则：进入内存队列 ≠ 已持久化，队列只是削峰手段。
 
 pub mod config;
+pub mod filter;
 pub mod health;
 pub mod manager;
 pub mod queue;
 
 pub use config::PipelineConfig;
+pub use filter::{
+    FilterAction, FilterConfig, FilterEngine, FilterOutcome, FilterRule, FilterStatsSnapshot,
+};
 pub use health::{PipelineHealth, PipelineState};
 pub use manager::{PipelineManager, PipelineResult};
 pub use queue::{ConsumeOutcome, EventConsumer, EventProducer, EventSink, QueueFullPolicy};
