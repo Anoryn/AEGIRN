@@ -44,3 +44,37 @@ let database_ok = match state.database.as_ref() {
 
 - `cargo test -p usp-app-api`：19 通过 / 0 失败（含真实 MySQL 用例）。
 - Commit：`fix(m9): resolve F5 audit finding`（见第 4 节记录）。
+
+## 2. F7：遗留未使用查询接口
+
+### 2.1 原始问题
+
+`EventRepository::insert_batch/list/count` 已无调用方（仅测试注释引用），其中 `insert_batch` 使用普通 `INSERT`（非幂等），与 `BatchWriter` 的 `INSERT IGNORE` 语义相反。
+
+### 2.2 根因
+
+M5 引入 `BatchWriter` 后，M1 时期的仓储写入/列表方法未同步删除；`insert_batch` 保留了非幂等实现，存在被误用后破坏幂等重放的风险。
+
+### 2.3 修复
+
+删除以下已无引用的符号（全仓检索确认无调用方）：
+
+| 符号 | 处理 |
+| --- | --- |
+| `EventQuery`（含 `page()`） | 删除 |
+| `EventRow` | 删除 |
+| `EventRepository::insert_batch` | 删除 |
+| `EventRepository::list` | 删除 |
+| `EventRepository::count` | 删除 |
+| `repositories/mod.rs` 对应导出 | 同步移除 |
+| 三个相关测试（`query_page_clamps_values` 等） | 删除，替换为 `batch_and_summary_limits_are_defined` |
+
+保留并继续使用：`detail`、`page`（键集分页）、`EventSummary`、`EventDetailRow`、`EventOrder`、`EventWindow`。
+
+修复后事件写入的唯一路径是 `BatchWriter::write_batch`（`INSERT IGNORE` + 事务 + 退避），不存在第二条非幂等写入通道。
+
+### 2.4 测试与影响
+
+- `cargo check -p usp-storage -p usp-app-api --all-targets`：通过（无未使用导入告警）。
+- `cargo test -p usp-storage -p usp-app-api`：存储 58 通过、API 19 通过、集成 1 通过。
+- API 与前端无变化：被删符号从未出现在任何 HTTP 响应或前端类型中。

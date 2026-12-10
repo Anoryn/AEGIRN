@@ -4,6 +4,6 @@ mod event_repo;
 mod ingest_stat_repo;
 mod process_repo;
 
-pub use event_repo::{EventDetailRow, EventOrder, EventQuery, EventRepository, EventRow, EventSummary, EventWindow};
+pub use event_repo::{EventDetailRow, EventOrder, EventRepository, EventSummary, EventWindow};
 pub use ingest_stat_repo::{IngestStat, IngestStatRepository};
 pub use process_repo::{ProcessRecord, ProcessRepository};
