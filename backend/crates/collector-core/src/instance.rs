@@ -12,13 +12,15 @@ use std::collections::{HashMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use usp_app_common::{DeviceId, InstanceId};
+use usp_app_common::{CorrelationId, DeviceId, InstanceId};
 use uuid::Uuid;
 
 use crate::event::{fields, ProcessEventKind, RawProcessEvent};
 
 /// 实例标识的固定命名空间。变更即代表实例标识语义变更，必须评估历史数据兼容性。
 const INSTANCE_NAMESPACE: Uuid = Uuid::from_u128(0x5f2c_4a55_9d0e_4a3a_9a54_1b7f_2c6f_0d31);
+/// 关联标识的固定命名空间（进程谱系根）。
+const CORRELATION_NAMESPACE: Uuid = Uuid::from_u128(0x1c9a_5f70_3b2d_4e18_9c62_7a41_d0b5_6e83);
 
 /// 创建时间与记录差异的容忍窗口。超出即判定为 PID 复用或事件丢失。
 const CREATE_TIME_TOLERANCE_SEC: i64 = 2;
@@ -33,6 +35,17 @@ pub struct LiveInstance {
     pub image_path: Option<String>,
     pub parent_pid: Option<u32>,
     pub parent_instance_id: Option<InstanceId>,
+    /// 创建时采集到的用户 SID（供退出事件补齐）。
+    pub user_sid: Option<String>,
+    /// 创建时解析到的账户名（供退出事件补齐）。
+    pub user_name: Option<String>,
+    /// 创建时采集到的会话 ID（供退出事件补齐）。
+    pub session_id: Option<u32>,
+    /// 关联标识：同一进程谱系（父链）共享一个值。
+    ///
+    /// 链根进程的关联标识由其实例标识确定性派生；子进程继承父进程的关联标识。
+    /// 这样"进程树"内的事件天然归入同一 investigate 链，且不发明跨谱系语义。
+    pub correlation: CorrelationId,
 }
 
 /// 创建事件的解析结果。
@@ -152,10 +165,19 @@ impl InstanceTracker {
             }
         }
 
-        let parent_instance_id = raw
+        let parent = raw
             .parent_pid
             .filter(|parent| *parent != 0 && *parent != raw.pid)
-            .and_then(|parent| self.live.get(&parent).map(|live| live.instance_id));
+            .and_then(|parent| self.live.get(&parent))
+            .map(|live| (live.instance_id, live.correlation));
+        let parent_instance_id = parent.map(|(instance, _)| instance);
+
+        let correlation = parent.map(|(_, correlation)| correlation).unwrap_or_else(|| {
+            CorrelationId::from_uuid(Uuid::new_v5(
+                &CORRELATION_NAMESPACE,
+                format!("usp/process-chain/{}/{instance_id}", self.device_id).as_bytes(),
+            ))
+        });
 
         let instance = LiveInstance {
             instance_id,
@@ -165,6 +187,10 @@ impl InstanceTracker {
             image_path: raw.image_path.clone(),
             parent_pid: raw.parent_pid,
             parent_instance_id,
+            user_sid: raw.user_sid.clone(),
+            user_name: raw.user_name.clone(),
+            session_id: raw.session_id,
+            correlation,
         };
 
         self.live.insert(raw.pid, instance.clone());
@@ -403,6 +429,29 @@ mod tests {
         assert_eq!(child.instance.parent_pid, Some(1000));
         let orphan = tracker.on_start(&raw_start(1002, Some(4321), created + chrono::Duration::milliseconds(6)));
         assert_eq!(orphan.instance.parent_instance_id, None);
+    }
+
+    #[test]
+    fn correlation_is_shared_across_the_process_chain() {
+        let mut tracker = InstanceTracker::new(DeviceId::new(), 16);
+        let created = RawProcessEvent::truncate_to_micros(Utc::now());
+        let root = tracker.on_start(&raw_start(3000, None, created));
+        let child = tracker.on_start(&raw_start(3001, Some(3000), created + chrono::Duration::milliseconds(1)));
+        let grandchild = tracker.on_start(&raw_start(3002, Some(3001), created + chrono::Duration::milliseconds(2)));
+        assert_eq!(root.instance.correlation, child.instance.correlation);
+        assert_eq!(child.instance.correlation, grandchild.instance.correlation);
+        // 根进程的关联标识由实例标识确定性派生。
+        let replay = InstanceTracker::derive_instance_id(tracker.device_id, 3000, root.instance.created_at);
+        assert_eq!(replay, root.instance.instance_id);
+    }
+
+    #[test]
+    fn independent_processes_get_distinct_correlations() {
+        let mut tracker = InstanceTracker::new(DeviceId::new(), 16);
+        let created = RawProcessEvent::truncate_to_micros(Utc::now());
+        let first = tracker.on_start(&raw_start(4000, None, created));
+        let second = tracker.on_start(&raw_start(4001, None, created + chrono::Duration::milliseconds(1)));
+        assert_ne!(first.instance.correlation, second.instance.correlation);
     }
 
     #[test]

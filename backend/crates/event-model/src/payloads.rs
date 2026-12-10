@@ -4,20 +4,60 @@
 //! 所有可能包含敏感信息的字段（如命令行）在写入日志前必须脱敏。
 
 use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Utc};
 
 /// `process` 事件载荷。注意：PID 仅为辅助属性，关联必须使用事件外层的实例标识。
+///
+/// 阶段 3 / M1 追加的字段全部为可选：不改变既有 JSON 语义，旧数据反序列化保持兼容。
+/// 无法采集的字段必须以 `None`/空值出现，并在 `completeness` 中列出，禁止用占位值伪装。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ProcessPayload {
     pub action: ProcessAction,
     pub pid: u32,
     pub parent_pid: Option<u32>,
+    /// 可执行文件绝对路径。退出事件无法取得时为 `""`，并在 `completeness` 标记。
     pub image_path: String,
     pub command_line: Option<String>,
     pub user_name: Option<String>,
     pub signature_status: u8,
     pub signer: Option<String>,
     pub sha256: Option<String>,
+    /// 进程名（映像文件名的最后一段）。
+    #[serde(default)]
+    pub process_name: Option<String>,
+    /// 用户安全标识（字符串形式，如 `S-1-5-18`）。
+    #[serde(default)]
+    pub user_sid: Option<String>,
+    /// 会话 ID。
+    #[serde(default)]
+    pub session_id: Option<u32>,
+    /// 退出码/退出状态（仅退出事件）。
+    #[serde(default)]
+    pub exit_status: Option<i64>,
+    /// 缺失字段的稳定标识集合。为空表示该事件所需字段全部取到。
+    #[serde(default)]
+    pub completeness: Vec<String>,
+    /// 采集器元数据（提供程序、事件 ID/版本、记录时间、原始映像名）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<ProcessCollectorMetadata>,
+}
+
+/// 采集器元数据。用于审计"事件从哪个提供程序、哪条记录标准化而来"。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ProcessCollectorMetadata {
+    /// 提供程序名称。
+    pub provider: String,
+    /// 提供程序事件 ID。
+    pub provider_event_id: u16,
+    /// 提供程序事件版本。
+    pub provider_event_version: u8,
+    /// ETW 记录时间（与事件发生时间可能不同，例如会话启动时的 rundown）。
+    pub recorded_at: DateTime<Utc>,
+    /// 提供程序原始映像名（未解析）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_name_raw: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,11 +182,39 @@ mod tests {
             signature_status: 1,
             signer: Some("Microsoft Windows".to_string()),
             sha256: None,
+            process_name: Some("svchost.exe".to_string()),
+            user_sid: None,
+            session_id: Some(0),
+            exit_status: None,
+            completeness: Vec::new(),
+            collector: None,
         };
         let json = serde_json::to_string(&payload).unwrap();
         let decoded: ProcessPayload = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.pid, 4242);
         assert_eq!(decoded.action, ProcessAction::Start);
+        assert_eq!(decoded.process_name.as_deref(), Some("svchost.exe"));
+    }
+
+    /// 旧版载荷（无新增字段）必须仍可反序列化。
+    #[test]
+    fn legacy_process_payload_still_deserializes() {
+        let legacy = serde_json::json!({
+            "action": "start",
+            "pid": 4242,
+            "parent_pid": 4,
+            "image_path": "C:////Windows////System32////svchost.exe",
+            "command_line": null,
+            "user_name": "SYSTEM",
+            "signature_status": 1,
+            "signer": null,
+            "sha256": null
+        });
+        let decoded: ProcessPayload = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.pid, 4242);
+        assert!(decoded.process_name.is_none());
+        assert!(decoded.completeness.is_empty());
+        assert!(decoded.collector.is_none());
     }
 
     #[test]

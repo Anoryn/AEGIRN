@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 usp-app-common.workspace = true
+usp-event-model.workspace = true
+usp-event-pipeline.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

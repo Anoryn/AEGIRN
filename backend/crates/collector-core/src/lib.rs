@@ -7,7 +7,9 @@
 //! - [`event`]：原始事件模型与缺失标记；
 //! - [`instance`]：进程实例追踪（PID 复用安全）；
 //! - [`bridge`]：回调线程与异步分发之间的有界队列；
-//! - [`sink`]：下游边界（M1-C 提供流水线实现）；
+//! - [`normalize`]：标准化为 `UnifiedEvent`（复用 `ProcessPayload`）；
+//! - [`pipeline_sink`]：投递到既有事件流水线；
+//! - [`sink`]：下游边界；
 //! - [`metrics`]：可观测计数；
 //! - [`config`]：可配置参数与校验。
 
@@ -16,6 +18,8 @@ pub mod config;
 pub mod event;
 pub mod instance;
 pub mod metrics;
+pub mod normalize;
+pub mod pipeline_sink;
 pub mod sink;
 
 pub use bridge::{channel, BridgeOffer, EventBridge};
@@ -28,4 +32,6 @@ pub use instance::{
     ExitOutcome, InstanceTracker, LiveInstance, StartOutcome, TrackerStatsSnapshot,
 };
 pub use metrics::{CollectorMetrics, CollectorMetricsSnapshot};
+pub use normalize::ProcessEventNormalizer;
+pub use pipeline_sink::{map_outcome, PipelineEventSink};
 pub use sink::{ResolvedEvent, ResolvedEventSink, SubmitOutcome};
