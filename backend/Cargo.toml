@@ -56,7 +56,7 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
 sqlx = { version = "0.8", features = ["runtime-tokio", "mysql", "macros", "chrono", "uuid", "json"] }
@@ -69,4 +69,16 @@ tower-http = { version = "0.6", features = ["timeout", "trace", "cors"] }
 rand = "0.8"
 base64 = "0.22"
 constant_time_eq = "0.3"
-windows-sys = { version = "0.101", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Memory"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Security_Cryptography",
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    # 阶段 3 / M1：ETW 实时会话、TDH 解码、进程路径解析与令牌权限检查。
+    "Win32_System_Time",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_Globalization",
+] }
