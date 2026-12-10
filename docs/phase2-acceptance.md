@@ -63,17 +63,29 @@
 - 产物在 `backend/target/criterion`（66 个采样文件），抽样数值与报告一致；
 - 跨机器阈值、掉电与设备缓存未验证，不能作为容量承诺。
 
+## 5.1 收尾修复（F5/F6/F7）与 F11 设计
+
+| 项目 | 结果 | 提交 |
+| --- | --- | --- |
+| F5 `database_ok` 依赖监控快照 | 已修复：改为真实 `SELECT 1` 探测，新增真实 MySQL 用例 | `9b4fc0b` |
+| F7 遗留非幂等 `insert_batch` | 已修复：删除 `insert_batch/list/count`、`EventQuery`、`EventRow` 及导出 | `028733f` |
+| F6 错误码不统一 | 已修复：统一 `ErrorCode` 表、`E_UNAUTHORIZED`/`E_FORBIDDEN`、`x-request-id`、408 与 `/metrics` 统一结构 | `a7c59d4` |
+| F11 死信清理与补写 | 仅设计：状态机、数据模型、API、权限、幂等与清理策略、风险矩阵、实施计划 | `e501a41` |
+| M9 服务部署 | **未执行**：会话无管理员权限；二进制、备份/回滚与验收矩阵已就绪 | `48dde25` |
+
+回归（修复后）：后端 `cargo test --workspace` 全新空库 **167 通过 / 0 失败**（MySQL 8.4.11）；前端构建通过、`npm test` **29 通过 / 2 跳过**；隔离实例联调 2 项通过；服务关闭态错误展示 2 项通过。
+
 ## 6. 遗留风险登记
 
 | 编号 | 风险 | 级别 | 状态 |
 | --- | --- | --- | --- |
 | F1–F4 | 见上表 | — | 已修复并有回归测试 |
-| F5 | `/api/v1/health` 的 `database_ok` 依赖监控快照 | 低 | 未修复 |
-| F6 | 错误码与文档不一致（`E_AUTH`/`E_PERMISSION`、`/metrics` 503 结构） | 低 | 文档已标注，代码未统一 |
-| F7 | 未使用的非幂等 `EventRepository::insert_batch` | 低 | 未清理 |
+| F5 | `database_ok` 依赖监控快照 | 低 | 已修复（`9b4fc0b`） |
+| F6 | 错误码与文档不一致 | 低 | 已修复（`a7c59d4`） |
+| F7 | 未使用的非幂等 `insert_batch` | 低 | 已修复（`028733f`） |
 | F8 | 数据库测试在缺少环境变量时静默跳过 | 提示 | 未改 `#[ignore]` |
 | F9 | 掉电、设备写缓存、`sync_binlog` 未验证 | 未知 | 未验证 |
-| F11 | 死信文件含明文载荷，无自动清理 | 中低 | F4 引入，仅 64 MiB 轮转 |
+| F11 | 死信文件含明文载荷，无自动清理 | 中低 | 已设计（`e501a41`），未开发；明文载荷与无操作者身份为待决项 |
 
 ## 7. 阶段 3 进入条件
 
@@ -104,9 +116,9 @@
 
 ## 9. 待用户决策
 
-1. 是否现在重新安装/重启 Windows 服务以启用 M9 接口（部署动作，需管理员权限）。
-2. 是否授权修复 F5、F7 并统一 F6 的错误码。
-3. 是否为 F11 增加死信清理任务与人工补写流程（建议随阶段 3 采集一同设计）。
+1. **M9 服务部署**：需要在管理员会话执行（当前会话 `IsAdmin=False`）；方案与命令见 `docs/phase2-m9-deployment.md`，已接受 1–2 分钟停机窗口。
+2. **F11 进入开发的前置批准**：`0003_dead_letter` 迁移、三项新能力（`ReadDeadLetters`/`ReplayDeadLetters`/`PurgeDeadLetters`）、保留期（建议 90 天）与容量上限（100 万行 / 2 GiB）。
+3. **操作者身份**：共享令牌无法归属到人，F11 审计只能到“关联 ID”级别；是否在后续阶段引入主体令牌。
 
 ## 10. Git 记录（本轮）
 
@@ -116,6 +128,12 @@
 | `5e4406c` | fix(m9): resolve F2 audit finding |
 | `796c53c` | fix(m9): resolve F3 audit finding |
 | `5c404d1` | fix(m9): resolve F4 audit finding |
-| 本次文档提交 | docs(acceptance): re-evaluate phase 2 acceptance after remediation |
+| `2f27b6d` | docs(acceptance): re-evaluate phase 2 acceptance after remediation |
+| `9b4fc0b` | fix(m9): resolve F5 audit finding |
+| `028733f` | fix(m9): resolve F7 audit finding |
+| `a7c59d4` | fix(api): unify F6 error codes |
+| `48dde25` | docs(m9): document deployment and rollback |
+| `e501a41` | docs(pipeline): design dead-letter recovery workflow |
+| 本次文档提交 | docs(acceptance): close F5/F6/F7 and record deployment state |
 
 未执行 `git push`。修复前的历史提交未被改写；`5e4406c` 中混入的换行转换已在 `796c53c` 归一，历史保持不变。
