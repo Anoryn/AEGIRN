@@ -13,6 +13,7 @@ usp-config.workspace = true
 usp-diagnostics.workspace = true
 usp-storage.workspace = true
 usp-event-model.workspace = true
+usp-event-pipeline.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower.workspace = true

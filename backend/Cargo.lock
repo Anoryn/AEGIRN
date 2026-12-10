@@ -2019,6 +2019,7 @@ dependencies = [
  "usp-config",
  "usp-diagnostics",
  "usp-event-model",
+ "usp-event-pipeline",
  "usp-storage",
 ]
 
