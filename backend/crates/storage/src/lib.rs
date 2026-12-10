@@ -7,8 +7,10 @@ pub mod batch_writer;
 pub mod database;
 pub mod migrate;
 pub mod repositories;
+pub mod wal;
 
 pub use batch_writer::{BatchWriteResult, BatchWriter, BatchWriterConfig};
 pub use database::Database;
 pub use migrate::run_migrations;
 pub use repositories::{EventRepository, IngestStatRepository, ProcessRepository};
+pub use wal::{FlushPolicy, WalConfig, WalError, WalStatus};
