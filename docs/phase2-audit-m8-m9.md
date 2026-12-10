@@ -195,6 +195,18 @@ M9 结论：**功能层面完成，交付层面部分完成**——HEAD 上前�
 - 现有两个角色均具备 `ReadEvents`/`ReadHealth`，403 分支无法用真实角色触发，仅有单元级“默认拒绝”断言。
 - 断电、设备写缓存、`sync_binlog` 未验证（M8 文档已披露，本次未改变）。
 
+### F10（低）残留的 M9 验证用 MySQL 实例仍在运行
+
+- 现象：`mysqld.exe` PID 30388 / 16476（Session 1，创建于 16:53，非 Windows 服务）仍在监听 `127.0.0.1:9583`，datadir 为 `backend/target/m9-verification/mysql/data`，同目录保留 `pid.txt`、`url.txt`、`runtime.log`。
+- 来源：为 M9 联调搭建的一次性实例，未在收尾时关闭；不属于已安装的 MySQL 服务（Session 0 的 PID 5860/6996 未被触碰）。
+- 影响：占用端口与 InnoDB 文件句柄；若在运行中清理 `target/` 会得到难以解释的错误；后续审计容易误连到这份旧数据。
+- 本次处置：**未终止、未删除**（遵守只读审计规则），仅记录。建议由用户确认后执行：
+  ```powershell
+  & "C:\Program Files\MySQL\MySQL Server 8.4\bin\mysqladmin.exe" -h 127.0.0.1 -P 9583 -u root shutdown
+  ```
+  确认进程退出后再删除 `backend/target/m9-verification`。
+- 建议：后续把“验证实例必须成对启动/关闭”写入验证脚本的 finally 段，避免遗留。
+
 ## 8. 结论
 
 | 判定项 | 结论 |
