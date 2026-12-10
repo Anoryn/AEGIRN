@@ -197,37 +197,45 @@ impl WalManager {
         Ok((manager, report))
     }
 
-    /// 追加事件。按刷盘策略执行；返回持久化边界。
+    /// 追加事件。按刷盘策略执行；返回（持久化边界, 分配的全局 sequence）。
+    /// 调用方必须在 MySQL 提交成功后用该 sequence 调用 ack。
     /// 配额/磁盘不足时返回明确错误，不虚报成功。
-    pub async fn append(&self, event: &UnifiedEvent) -> USPResult<Durability> {
+    pub async fn append(&self, event: &UnifiedEvent) -> USPResult<(Durability, u64)> {
         let encoded = {
             let mut inner = self.inner.lock().map_err(|_| poisoned())?;
             check_space(&inner)?;
             let seq = inner.next_sequence;
             inner.next_sequence += 1;
-            encode_event_record(event, seq, inner.config.max_record_payload)?
+            (
+                encode_event_record(event, seq, inner.config.max_record_payload)?,
+                seq,
+            )
         };
-        self.append_encoded_blocking(encoded).await
+        let level = self.append_encoded_blocking(encoded.0).await?;
+        Ok((level, encoded.1))
     }
 
-    /// 批量追加。整批处理；任一写入失败则返回错误（已写入部分依赖恢复机制处理）。
-    pub async fn append_batch(&self, events: &[UnifiedEvent]) -> USPResult<Durability> {
+    /// 批量追加。整批处理；返回（持久化边界, 批内最后一个 sequence）。
+    pub async fn append_batch(&self, events: &[UnifiedEvent]) -> USPResult<(Durability, u64)> {
         let encoded = {
             let mut inner = self.inner.lock().map_err(|_| poisoned())?;
             check_space(&inner)?;
             let mut buf = Vec::with_capacity(events.len() * 256);
+            let mut last_seq = 0;
             for event in events {
                 let seq = inner.next_sequence;
                 inner.next_sequence += 1;
+                last_seq = seq;
                 buf.extend_from_slice(&encode_event_record(
                     event,
                     seq,
                     inner.config.max_record_payload,
                 )?);
             }
-            buf
+            (buf, last_seq)
         };
-        self.append_encoded_blocking(encoded).await
+        let level = self.append_encoded_blocking(encoded.0).await?;
+        Ok((level, encoded.1))
     }
 
     async fn append_encoded_blocking(&self, encoded: Vec<u8>) -> USPResult<Durability> {
@@ -524,7 +532,7 @@ mod tests {
         let (wal, report) = WalManager::open(cfg.clone()).unwrap();
         assert_eq!(report.status, WalStatus::Healthy);
         // Batch 策略下 append 只到 Buffered，显式 flush 推进到 Synced
-        assert_eq!(wal.append(&sample_event()).await.unwrap(), Durability::Buffered);
+        assert_eq!(wal.append(&sample_event()).await.unwrap().0, Durability::Buffered);
         assert_eq!(wal.flush().await.unwrap(), Durability::Synced);
         let seq = 1u64;
         wal.ack(seq).await.unwrap();
@@ -554,7 +562,7 @@ mod tests {
 
         // 每条事件约 250 字节；发送 20 条应触发多次轮转
         for _ in 0..20 {
-            wal.append(&sample_event()).await.unwrap();
+            let _ = wal.append(&sample_event()).await.unwrap();
         }
         let usage = wal.space_usage().unwrap();
         assert!(usage.segments >= 2, "rotation must create new segments, got {}", usage.segments);
@@ -581,7 +589,7 @@ mod tests {
 
         // 写满至少两个段
         for _ in 0..20 {
-            wal.append(&sample_event()).await.unwrap();
+            let _ = wal.append(&sample_event()).await.unwrap();
         }
 
         // 全部确认前：不允许回收
@@ -643,7 +651,7 @@ mod tests {
         std::fs::create_dir_all(&cfg.dir).unwrap();
         let (wal, _) = WalManager::open(cfg.clone()).unwrap();
         for _ in 0..8 {
-            wal.append(&sample_event()).await.unwrap();
+            let _ = wal.append(&sample_event()).await.unwrap();
         }
         wal.ack(5).await.unwrap();
         wal.shutdown().await.unwrap();
@@ -676,7 +684,7 @@ mod tests {
                 for i in 0..25 {
                     let mut e = sample_event();
                     e.payload = serde_json::json!({"producer": p, "i": i});
-                    w.append(&e).await.unwrap();
+                    let _ = w.append(&e).await.unwrap();
                 }
             }));
         }
@@ -695,7 +703,7 @@ mod tests {
         let cfg = small_config(dir.path());
         std::fs::create_dir_all(&cfg.dir).unwrap();
         let (wal, _) = WalManager::open(cfg).unwrap();
-        wal.append(&sample_event()).await.unwrap();
+        let _ = wal.append(&sample_event()).await.unwrap();
         wal.shutdown().await.unwrap();
         wal.shutdown().await.unwrap(); // 幂等
         assert!(matches!(
@@ -721,7 +729,7 @@ mod tests {
         let (wal, _) = WalManager::open(cfg).unwrap();
 
         // 5 条 < 100 条阈值 → 仍为 Buffered（未触发批量刷盘）
-        let level = wal.append(&sample_event()).await.unwrap();
+        let (level, _) = wal.append(&sample_event()).await.unwrap();
         assert_eq!(level, Durability::Buffered, "batch policy defers sync");
         // 显式 flush → Synced
         assert_eq!(wal.flush().await.unwrap(), Durability::Synced);
@@ -737,7 +745,7 @@ mod tests {
         let mut e = sample_event();
         e.severity = Severity::Critical;
         e.payload = serde_json::json!({"check": "integrity"});
-        wal.append(&e).await.unwrap();
+        let _ = wal.append(&e).await.unwrap();
         wal.ack(1).await.unwrap();
         wal.shutdown().await.unwrap();
 

@@ -7,9 +7,11 @@
 
 pub mod model;
 pub mod payloads;
+pub mod sink;
 
 pub use model::{EventBatch, EventType, Severity, UnifiedEvent, SCHEMA_VERSION};
 pub use payloads::{
     AlertPayload, ApiPayload, AuditPayload, DnsPayload, FilePayload, NetworkPayload,
     ProcessPayload, SecurityPayload, SystemPayload,
 };
+pub use sink::{ConsumeOutcome, EventSink};

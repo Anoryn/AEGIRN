@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 usp-app-common.workspace = true
 serde.workspace = true
+async-trait.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true

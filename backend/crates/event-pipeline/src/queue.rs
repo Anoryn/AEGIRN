@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use tokio::sync::mpsc::Sender;
-use usp_app_common::USPResult;
 use usp_event_model::UnifiedEvent;
 
 use crate::backpressure::{
@@ -9,12 +8,9 @@ use crate::backpressure::{
 };
 use crate::health::PipelineState;
 
-/// 消费者处理结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConsumeOutcome {
-    Success,
-    Failure,
-}
+/// 消费者处理结果与消费者 trait 已下沉至 event-model（供 storage 等层实现同一接口）。
+/// 此处 re-export 保持既有路径 `crate::queue::ConsumeOutcome` / `EventSink` 兼容。
+pub use usp_event_model::{ConsumeOutcome, EventSink};
 
 /// 队列满载策略。高层级事件在满载时受保护。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,15 +187,6 @@ impl EventProducer {
 
     pub fn audit(&self) -> Arc<DropAudit> {
         self.audit.clone()
-    }
-}
-
-/// 事件消费者 trait。实现者负责处理事件。
-#[async_trait::async_trait]
-pub trait EventSink: Send + Sync + 'static {
-    async fn consume(&self, event: UnifiedEvent) -> USPResult<ConsumeOutcome>;
-    fn name(&self) -> &'static str {
-        "unnamed-consumer"
     }
 }
 
@@ -397,7 +384,7 @@ mod tests {
 
         #[async_trait::async_trait]
         impl EventSink for SlowSink {
-            async fn consume(&self, _e: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+            async fn consume(&self, _e: UnifiedEvent) -> usp_app_common::USPResult<ConsumeOutcome> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 Ok(ConsumeOutcome::Success)
             }

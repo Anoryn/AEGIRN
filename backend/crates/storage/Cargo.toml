@@ -18,6 +18,7 @@ tracing.workspace = true
 tokio.workspace = true
 crc32fast.workspace = true
 fs2.workspace = true
+async-trait.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
