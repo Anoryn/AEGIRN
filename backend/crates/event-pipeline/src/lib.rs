@@ -1,2 +1,14 @@
-//! Skeleton crate: event-pipeline.
-//! Implementation will be delivered in the corresponding Phase 1 module.
+//! 统一事件流水线核心（阶段 2 / M1）。
+//!
+//! 提供有界队列、多生产者/多消费者、生命周期管理与健康快照。
+//! 关键原则：进入内存队列 ≠ 已持久化，队列只是削峰手段。
+
+pub mod config;
+pub mod health;
+pub mod manager;
+pub mod queue;
+
+pub use config::PipelineConfig;
+pub use health::{PipelineHealth, PipelineState};
+pub use manager::{PipelineManager, PipelineResult};
+pub use queue::{ConsumeOutcome, EventConsumer, EventProducer, EventSink, QueueFullPolicy};
