@@ -40,6 +40,7 @@ pub(crate) struct ListParams {
     start: Option<DateTime<Utc>>,
     end: Option<DateTime<Utc>>,
     event_type: Option<EventType>,
+    #[serde(default, deserialize_with = "de_severity")]
     severity: Option<Severity>,
     device_id: Option<Uuid>,
     process_instance_id: Option<Uuid>,
@@ -47,6 +48,31 @@ pub(crate) struct ListParams {
     page_size: Option<u16>,
     order: Option<EventOrder>,
     cursor: Option<String>,
+}
+
+/// 事件响应中的严重程度是数值，筛选参数同时接受数值与名称，避免同一字段两种口径。
+fn de_severity<'de, D>(deserializer: D) -> Result<Option<Severity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(text) => parse_severity(&text).map(Some).ok_or_else(|| {
+            D::Error::custom("severity must be one of 0-4 or info/low/medium/high/critical")
+        }),
+    }
+}
+
+fn parse_severity(text: &str) -> Option<Severity> {
+    match text {
+        "0" | "info" => Some(Severity::Info),
+        "1" | "low" => Some(Severity::Low),
+        "2" | "medium" => Some(Severity::Medium),
+        "3" | "high" => Some(Severity::High),
+        "4" | "critical" => Some(Severity::Critical),
+        _ => None,
+    }
 }
 
 #[derive(Serialize)]
@@ -414,6 +440,23 @@ pub(crate) mod tests {
         db.close().await;
         let (status, _) = request(&router, &base, true).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn severity_filter_accepts_levels_and_names() {
+        let router = crate::routes::build_router(state(None));
+        for value in ["0", "1", "2", "3", "4", "info", "low", "medium", "high", "critical"] {
+            let (status, body) =
+                request(&router, &format!("/api/v1/events?severity={value}"), true).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}: {body}");
+            assert_eq!(body["code"], "E_DATABASE");
+        }
+        for value in ["5", "severe", "HIGH"] {
+            let (status, body) =
+                request(&router, &format!("/api/v1/events?severity={value}"), true).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+            assert_eq!(body["code"], "E_INVALID_INPUT");
+        }
     }
 
     #[tokio::test]
