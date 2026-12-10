@@ -318,6 +318,11 @@ mod tests {
         let db = Database::connect(&url, 2, Duration::from_secs(5))
             .await
             .unwrap();
+        // 该用例直接启动运行时监控，不经过 bootstrap，因此必须自行建表，
+        // 否则在全新数据库上会因缺少 security_event 而超时失败。
+        usp_storage::run_migrations(&db)
+            .await
+            .expect("test schema migrations");
         let (monitor, mut snapshots) = RuntimeMonitor::start(&config, Some(db.clone()))
             .await
             .unwrap();

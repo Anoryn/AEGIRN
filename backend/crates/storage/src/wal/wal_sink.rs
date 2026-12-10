@@ -203,7 +203,6 @@ mod tests {
     use crate::batch_writer::BatchWriterConfig;
     use crate::wal::config::{FlushPolicy, WalConfig};
     use chrono::Utc;
-    use std::time::Duration;
     use usp_app_common::DeviceId;
     use usp_event_model::{EventType, Severity};
 
@@ -266,11 +265,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let cfg = wal_config(dir.path());
-        let db = Arc::new(
-            Database::connect(&url, 5, Duration::from_secs(5))
-                .await
-                .expect("db connect"),
-        );
+        let db = Arc::new(crate::test_support::connect(&url, 5).await);
         let (wal, _) = open(&cfg);
         let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
         let (sink, last_seq) = build_pipeline_sink(db.clone(), writer, wal.clone());
@@ -291,11 +286,7 @@ mod tests {
         db.close().await;
 
         // 第二轮（模拟重启）：确认高水位保留，无重放
-        let db2 = Arc::new(
-            Database::connect(&url, 5, Duration::from_secs(5))
-                .await
-                .unwrap(),
-        );
+        let db2 = Arc::new(crate::test_support::connect(&url, 5).await);
         let (wal2, report) = open(&cfg);
         assert_eq!(report.acked_sequence, expected_acked);
         assert_eq!(report.replay_events.len(), 0, "acked events not replayed");
@@ -328,11 +319,7 @@ mod tests {
             .unwrap();
         wal.shutdown().await.unwrap();
         let (wal, report) = open(&cfg);
-        let db = Arc::new(
-            Database::connect(&url, 2, Duration::from_secs(5))
-                .await
-                .unwrap(),
-        );
+        let db = Arc::new(crate::test_support::connect(&url, 2).await);
         let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
         let batch = Arc::new(BatchSink::new(db.clone(), writer.clone(), wal.clone()));
         batch.replay(&report).await.unwrap();

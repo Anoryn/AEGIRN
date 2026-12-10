@@ -336,11 +336,7 @@ mod tests {
 
     async fn mysql() -> Option<Database> {
         let url = std::env::var("USP_M9_DATABASE_URL").ok()?;
-        let db = Database::connect(&url, 4, std::time::Duration::from_secs(5))
-            .await
-            .expect("database connection");
-        crate::run_migrations(&db).await.expect("migrations");
-        Some(db)
+        Some(crate::test_support::connect(&url, 4).await)
     }
 
     /// 查询索引必须匹配实际访问路径，否则分页会退化为全表扫描。

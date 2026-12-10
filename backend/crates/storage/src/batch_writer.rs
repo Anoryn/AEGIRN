@@ -309,9 +309,7 @@ mod tests {
         let Ok(url) = std::env::var("USP_DATABASE_URL") else {
             return;
         };
-        let db = Database::connect(&url, 1, Duration::from_secs(5))
-            .await
-            .unwrap();
+        let db = crate::test_support::connect(&url, 1).await;
         let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
         let mut event = UnifiedEvent::new(
             DeviceId::new(),

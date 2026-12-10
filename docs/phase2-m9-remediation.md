@@ -1,0 +1,111 @@
+# 阶段 2 · M9 审计发现修复记录（F1–F4）
+
+修复日期：2026-12-10
+依据：`docs/phase2-audit-m8-m9.md` 的原始缺陷描述（F1–F4）
+基线：`main` @ `2bf84fe`
+
+## 1. 模块 A：清理 M9 遗留 MySQL 验证实例
+
+### 1.1 识别（清理前）
+
+| 项目 | 观察值 |
+| --- | --- |
+| 监听 | `127.0.0.1:9583`（`Get-NetTCPConnection` 确认） |
+| 进程 | `mysqld.exe` PID 16476（持有端口）；引导进程 PID 30388（`pid.txt` 记录） |
+| 会话 | Session 1（控制台进程，非 Windows 服务） |
+| 可执行文件 | `C:\Program Files\MySQL\MySQL Server 8.4\bin\mysqld.exe` |
+| 启动参数 | `--no-defaults --datadir=D:\Unified Security Platform\backend\target\m9-verification\mysql\data --log-error=…\runtime.log --bind-address=127.0.0.1 --port=9583 --mysqlx=0 --innodb-buffer-pool-size=128M` |
+| datadir | `backend/target/m9-verification/mysql/data`（与授权清理目标一致） |
+| 目录内容 | 仅 `mysql/`，188 个文件，192.4 MiB；含 `data`、`initialization.log`、`pid.txt`、`runtime.log`、`url.txt` |
+| 其它 MySQL | 服务型 `mysqld.exe` PID 5860/6996（Session 0）仍在运行，未触碰 |
+
+身份核对结论：该实例端口、datadir、启动参数与本任务授权的验证实例完全一致，且以 `--no-defaults` 独立启动，不属于任何已安装服务。
+
+### 1.2 关闭（正常流程）
+
+1. 首次尝试 `mysqladmin -u root shutdown`（无密码）→ `Access denied`，按规则不猜测密码，转为使用实例自身记录在 `mysql/url.txt` 的 root 凭据。
+2. 凭据写入 `%TEMP%\usp-m9-shutdown.cnf`（权限 600，含 `[client] host/port/user/password`），通过 `mysqladmin --defaults-extra-file=… shutdown` 关闭，**密码未出现在命令行、日志或仓库**。
+3. 关闭后立即删除该临时凭据文件。
+
+### 1.3 关闭后验证
+
+| 验证项 | 结果 |
+| --- | --- |
+| `127.0.0.1:9583` 连接 | `ECONNREFUSED`（无监听） |
+| `mysqld.exe` 命令行含 `m9-verification` 的进程 | 无 |
+| 服务型 MySQL（5860/6996） | 仍在运行，未受影响 |
+| datadir 文件占用 | 无进程持有；删除成功 |
+
+### 1.4 目录删除
+
+- 删除范围严格限定为 `backend/target/m9-verification`（脚本内断言父目录为 `backend/target`，未使用通配符）。
+- 删除后确认：该目录不存在，`backend/target` 仍存在且保留 `debug`、`release`、`criterion`、`m8-verification` 等其它内容。
+- 未删除 `backend/target` 整体，未触碰 `m8-verification` 等与本任务无关的目录。
+
+结论：模块 A 完成。该操作仅涉及运行环境与 gitignore 范围，未产生仓库变更，故未单独提交空 Commit，记录于本文档。
+
+## 2. F1（阻断项）：前端构建失败
+
+### 2.1 原始问题
+
+`npm run build` 时 `tsc --noEmit` 报 3 处 `TS2591: Cannot find name 'process'`，位于 `src/test/live.integration.test.tsx`。
+
+### 2.2 根因
+
+`frontend/tsconfig.json` 的 `compilerOptions.types` 仅含 `vite/client`，未声明 Node 类型；而该联调测试在模块顶层读取 `process.env.USP_M9_LIVE_API` 与 `process.env.USP_M9_API_TOKEN`。vitest 不做类型检查，因此测试可通过，但构建门槛失败。
+
+### 2.3 修复
+
+| 文件 | 变更 |
+| --- | --- |
+| `frontend/package.json` | 增加开发依赖 `@types/node`（^22） |
+| `frontend/package-lock.json` | 锁定新增依赖 |
+| `frontend/tsconfig.json` | `types` 由 `["vite/client"]` 改为 `["vite/client", "node"]` |
+
+未降低严格度：`strict`、`noUnusedLocals`、`noUnusedParameters` 保持不变；未添加 `// @ts-ignore`、未排除该文件、未关闭 `skipLibCheck` 之外的类型检查。
+
+### 2.4 验收
+
+- `npm run build`（`tsc --noEmit` + `vite build`）通过；主 chunk 体积告警为既有项。
+- `npm test` 28 通过 / 2 跳过（联调用例按环境变量跳过），与修复前一致。
+- Commit：`be64f33` `fix(ui): resolve M9 frontend build failure`
+
+## 3. F2（中）：测试对环境不封闭
+
+### 3.1 原始问题
+
+全新空库首次执行 `cargo test --workspace --no-fail-fast` 时，`usp-app::monitoring::tests::real_pipeline_commits_to_mysql_and_faults_on_unreadable_wal` 失败（`monitoring.rs` 等待快照 `Elapsed`）；建表后复跑通过。另有 `committed_identifier_columns_match_the_event` 断言 `event_retry` 1≠0 的瞬时失败。
+
+### 3.2 根因
+
+- 该运行时监控用例直接 `Database::connect` + `RuntimeMonitor::start`，不经过 `bootstrap`，因此从不建表，依赖库中已存在表结构。
+- 存储层各测试模块各自 `Database::connect` 并调用 `run_migrations`；并行用例在建表期间插入，可能出现“插入与 DDL 竞争”，表现为重试计数偏差或等待超时。
+
+### 3.3 修复
+
+| 文件 | 变更 |
+| --- | --- |
+| `backend/crates/storage/src/lib.rs` | 新增 `#[cfg(test)] mod test_support`：`OnceCell` 保证同一测试进程内迁移只执行一次，并提供 `connect(url, max)` 组合连接 |
+| `backend/crates/storage/src/repositories/event_repo.rs` | 测试 `mysql()` 改用 `test_support::connect` |
+| `backend/crates/storage/src/batch_writer.rs` | 测试改用 `test_support::connect` |
+| `backend/crates/storage/src/wal/wal_sink.rs` | 3 处测试连接改用 `test_support::connect`，移除随之无用的 `Duration` 导入 |
+| `backend/crates/app/src/monitoring.rs` | 该用例连接后显式 `usp_storage::run_migrations` |
+
+只改测试与测试辅助代码，生产路径未变（生产仍由 `bootstrap` 在启动时迁移）。
+
+### 3.4 验收
+
+| 场景 | 结果 |
+| --- | --- |
+| 全新空库（`usp_f2`，MySQL 8.4.11）首次 `cargo test --workspace` | **163 通过 / 0 失败** |
+| 同库第二次运行 | 163 通过 / 0 失败 |
+
+修复前同一场景为 162 通过 / 1 失败。
+
+## 4. F3（中）：提交换行混合与仓缺失换行规范
+
+（见后续提交）
+
+## 5. F4（中）：单个永久非法事件阻塞确认与重放
+
+（见后续提交）
