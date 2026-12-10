@@ -1,20 +1,26 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::broadcast;
-use tracing::info;
+use tokio::sync::{broadcast, Mutex};
+use tokio::task::JoinHandle;
+use tracing::{error, info, warn};
 use usp_app_api::{serve, AppState, ServerHandle};
-use usp_app_common::{USPError, USPResult};
-use usp_app_core::ModuleHealth;
+use usp_app_common::{DeviceId, USPError, USPResult};
+use usp_app_core::{Module, ModuleHealth};
 use usp_auth::{generate_token, TokenVerifier};
+use usp_collector_core::{PipelineEventSink, ProcessEventNormalizer};
+use usp_collector_windows::WindowsProcessCollector;
 use usp_config::{
-    config_path_from_env, ensure_storage_dir, load_from_path, write_default_template, AppConfig,
-    ResolvedPaths,
+    config_path_from_env, ensure_storage_dir, load_from_path, load_or_create_device_id,
+    write_default_template, AppConfig, ResolvedPaths,
 };
 use usp_diagnostics::{init_tracing, HealthAggregator, HealthStatus, TracingGuard};
 use usp_storage::Database;
 
 use crate::monitoring::RuntimeMonitor;
+
+/// 采集器健康刷新周期。采集指标变化快于数据库/流水线采样，单独用一个较轻的节奏。
+const COLLECTOR_HEALTH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 运行时句柄。持有日志 guard 与服务器句柄，保证资源生命周期正确。
 pub struct Runtime {
@@ -24,6 +30,11 @@ pub struct Runtime {
     pub shutdown_tx: broadcast::Sender<()>,
     pub database: Option<Database>,
     pub monitor: RuntimeMonitor,
+    /// 设备标识（`<data_root>/var/device.id`，进程内唯一来源）。
+    pub device_id: DeviceId,
+    /// 进程采集器。`None` 表示未启用或启动失败（服务以降级状态继续运行）。
+    pub collector: Option<Arc<Mutex<WindowsProcessCollector>>>,
+    collector_health: Option<JoinHandle<()>>,
     pub _tracing_guard: TracingGuard,
 }
 
@@ -108,6 +119,9 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         }
     };
 
+    let device_id = load_or_create_device_id(&paths.data_root)?;
+    info!(device_id = %device_id, "device identity resolved");
+
     let (monitor, monitoring) = RuntimeMonitor::start(&config, &paths, database.clone()).await?;
     let mut state = AppState::new(
         verifier,
@@ -118,6 +132,68 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
     );
 
     state.monitoring = Some(monitoring);
+
+    // 进程采集器：只经既有流水线投递。启动失败默认降级（required=false），
+    // 不影响 API、WAL 与持久化；required=true 时由运维显式要求强失败。
+    let mut collector: Option<Arc<Mutex<WindowsProcessCollector>>> = None;
+    let mut collector_health: Option<JoinHandle<()>> = None;
+    if config.collector.enabled {
+        match monitor.producer() {
+            Some(producer) => {
+                let sink = Arc::new(PipelineEventSink::new(
+                    producer,
+                    ProcessEventNormalizer::new(device_id),
+                ));
+                let mut instance = WindowsProcessCollector::new(config.collector.clone(), sink);
+                health.update(ModuleHealth::new("collector-windows", HealthStatus::Starting))?;
+                match instance.start_with_device(device_id).await {
+                    Ok(()) => {
+                        health.update(instance.health().await)?;
+                        let shared = Arc::new(Mutex::new(instance));
+                        collector_health = Some(spawn_collector_health(
+                            shared.clone(),
+                            health.clone(),
+                        ));
+                        collector = Some(shared);
+                        info!("process collector started by the service lifecycle");
+                    }
+                    Err(error) => {
+                        warn!(
+                            code = error.code(),
+                            "process collector failed to start; service continues degraded"
+                        );
+                        health.update(
+                            ModuleHealth::new("collector-windows", HealthStatus::Unhealthy)
+                                .with_message(format!("start failed: {}: {}", error.code(), error)),
+                        )?;
+                        if config.collector.required {
+                            monitor.shutdown().await;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            None => {
+                warn!("event pipeline unavailable; process collector not started");
+                health.update(
+                    ModuleHealth::new("collector-windows", HealthStatus::Degraded)
+                        .with_message("event pipeline unavailable"),
+                )?;
+                if config.collector.required {
+                    monitor.shutdown().await;
+                    return Err(USPError::Pipeline(
+                        "event pipeline unavailable while collector.required=true".to_string(),
+                    ));
+                }
+            }
+        }
+    } else {
+        health.update(
+            ModuleHealth::new("collector-windows", HealthStatus::Stopped)
+                .with_message("collector disabled by configuration"),
+        )?;
+    }
+
     let server = match serve(config.server.clone(), state).await {
         Ok(server) => server,
         Err(error) => {
@@ -136,24 +212,67 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         shutdown_tx,
         database,
         monitor,
+        device_id,
+        collector,
+        collector_health,
         _tracing_guard: tracing_guard,
     })
 }
 
 impl Runtime {
-    /// 优雅关闭：停止 HTTP 服务并关闭数据库连接池。
-    pub async fn shutdown(self) {
+    /// 优雅关闭：先停止采集（关闭 ETW 会话并排空桥接队列），再排空流水线，最后关闭 API 与数据库。
+    pub async fn shutdown(mut self) {
         tracing::info!(port = self.config.server.port, "stopping local API server");
         if let Ok(report) = self.health.report() {
             tracing::info!(status = ?report.status, "final health status");
+        }
+        if let Some(task) = self.collector_health.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(collector) = self.collector.take() {
+            let mut guard = collector.lock().await;
+            if let Err(error) = guard.stop_collector().await {
+                error!(code = error.code(), "process collector failed to stop cleanly");
+            }
+            let health = guard.health().await;
+            if let Err(error) = self.health.update(health) {
+                warn!(code = error.code(), "collector health update failed during shutdown");
+            }
         }
         self.monitor.shutdown().await;
         self.server.task.abort();
         if let Some(db) = self.database.as_ref() {
             db.close().await;
         }
-        info!("USP core service stopped gracefully");
+        info!(
+            device_id = %self.device_id,
+            "USP core service stopped gracefully"
+        );
     }
+}
+
+/// 采集器健康刷新任务。只读取状态，不改变采集行为。
+fn spawn_collector_health(
+    collector: Arc<Mutex<WindowsProcessCollector>>,
+    health: Arc<HealthAggregator>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(COLLECTOR_HEALTH_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        timer.tick().await;
+        loop {
+            timer.tick().await;
+            let snapshot = {
+                let guard = collector.lock().await;
+                guard.health().await
+            };
+            if let Err(error) = health.update(snapshot) {
+                warn!(code = error.code(), "collector health refresh failed");
+                break;
+            }
+        }
+    })
 }
 
 #[cfg(test)]

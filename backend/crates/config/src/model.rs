@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use usp_app_common::{USPError, USPResult};
+use usp_collector_core::ProcessCollectorConfig;
 
 /// 应用总配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,6 +13,8 @@ pub struct AppConfig {
     pub metrics: MetricsConfig,
     /// 数据目录配置。缺省时按平台默认目录解析，详见 `paths` 模块。
     pub paths: PathsConfig,
+    /// Windows 进程采集器配置（阶段 3 / M1）。缺省即为默认值，不影响既有部署配置。
+    pub collector: ProcessCollectorConfig,
 }
 
 impl Default for AppConfig {
@@ -23,6 +26,7 @@ impl Default for AppConfig {
             logging: LoggingConfig::default(),
             metrics: MetricsConfig::default(),
             paths: PathsConfig::default(),
+            collector: ProcessCollectorConfig::default(),
         }
     }
 }
@@ -36,6 +40,7 @@ impl AppConfig {
         self.logging.validate()?;
         self.metrics.validate()?;
         self.paths.validate()?;
+        self.collector.validate()?;
         Ok(())
     }
 }
@@ -312,6 +317,25 @@ mod tests {
         std::env::set_var("USP_TEST_DB_URL_UNIQUE_0001", "mysql://example");
         assert_eq!(cfg.database_url().unwrap(), "mysql://example");
         std::env::remove_var("USP_TEST_DB_URL_UNIQUE_0001");
+    }
+
+    #[test]
+    fn collector_defaults_are_part_of_the_app_config() {
+        let cfg = AppConfig::default();
+        assert!(cfg.collector.enabled);
+        assert_eq!(cfg.collector.session_name, "USP-ProcessCollector");
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap()["collector"]["bridge_capacity"],
+            8_192
+        );
+    }
+
+    #[test]
+    fn invalid_collector_config_fails_app_validation() {
+        let mut cfg = AppConfig::default();
+        cfg.collector.bridge_capacity = 1;
+        let error = cfg.validate().unwrap_err();
+        assert_eq!(error.code(), "E_CONFIG");
     }
 
     #[test]

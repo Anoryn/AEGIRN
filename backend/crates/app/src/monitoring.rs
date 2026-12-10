@@ -181,6 +181,18 @@ impl RuntimeMonitor {
         ))
     }
 
+    /// 流水线生产者句柄（阶段 3 / M1：采集器的唯一出站通道）。
+    ///
+    /// 返回 `None` 表示流水线未启动（WAL 不可用等降级场景）：此时采集器不得启动，
+    /// 否则事件无处投递。拿到句柄的一方只能通过 `EventProducer::send` 投递，
+    /// 不得绕开流水线直接写库、写 WAL 或写仓储。
+    pub fn producer(&self) -> Option<EventProducer> {
+        self.sources
+            .intake
+            .as_ref()
+            .map(|intake| intake.producer.clone())
+    }
+
     pub async fn shutdown(mut self) {
         self.sources.stopping.store(true, Relaxed);
         self.sampler.abort();

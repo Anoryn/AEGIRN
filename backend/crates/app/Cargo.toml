@@ -19,6 +19,9 @@ usp-config.workspace = true
 usp-diagnostics.workspace = true
 usp-storage.workspace = true
 usp-event-pipeline.workspace = true
+usp-event-model.workspace = true
+usp-collector-core.workspace = true
+usp-collector-windows.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
@@ -29,7 +32,6 @@ windows-service = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
-usp-event-model.workspace = true
 criterion = "0.5.1"
 async-trait.workspace = true
 

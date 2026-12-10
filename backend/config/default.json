@@ -29,5 +29,15 @@
   },
   "paths": {
     "data_root": null
+  },
+  "collector": {
+    "enabled": true,
+    "required": false,
+    "session_name": "USP-ProcessCollector",
+    "bridge_capacity": 8192,
+    "max_tracked_instances": 100000,
+    "resolve_image_path": true,
+    "resolve_identity": true,
+    "shutdown_timeout_ms": 5000
   }
 }
