@@ -4,6 +4,7 @@
 //! 关键原则：进入内存队列 ≠ 已持久化，队列只是削峰手段。
 
 pub mod config;
+pub mod dedup;
 pub mod filter;
 pub mod health;
 pub mod manager;
@@ -11,6 +12,9 @@ pub mod normalize;
 pub mod queue;
 
 pub use config::PipelineConfig;
+pub use dedup::{
+    DedupConfig, DedupEngine, DedupOutcome, DedupPolicy, DedupStatsSnapshot,
+};
 pub use filter::{
     FilterAction, FilterConfig, FilterEngine, FilterOutcome, FilterRule, FilterStatsSnapshot,
 };
