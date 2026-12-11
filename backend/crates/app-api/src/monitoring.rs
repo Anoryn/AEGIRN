@@ -6,8 +6,8 @@ use serde::Serialize;
 use tokio::sync::watch;
 use usp_event_pipeline::backpressure::DropTotals;
 use usp_event_pipeline::processing::ProcessingMetrics;
-use usp_event_pipeline::PipelineHealth;
-use usp_storage::wal::{PersistenceMetrics, WalMetrics, WalStatus};
+use usp_event_pipeline::{IsolationHealth, PipelineHealth, SchedulerMetrics};
+use usp_storage::wal::{BatchSinkMetrics, PersistenceMetrics, WalMetrics, WalStatus};
 use usp_storage::{BatchMetrics, DatabaseMetrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -24,7 +24,17 @@ pub enum RuntimeStatus {
 pub struct PipelineMetrics {
     pub sampled_at: DateTime<Utc>,
     pub event_received_per_second: Option<f64>,
+    /// 四条采集器 lane 的聚合视图（向后兼容：旧客户端只读这个字段）。
     pub queue: Option<PipelineHealth>,
+    /// 每条采集器 lane 的独立快照（M4-D）。聚合值不得替代它做单点故障判定。
+    #[serde(default)]
+    pub isolation: Option<IsolationHealth>,
+    /// 持久化调度器计数器（批次、等待、失败）。
+    #[serde(default)]
+    pub scheduler: Option<SchedulerMetrics>,
+    /// 批量持久化适配器计数器（写入/重复/死信/失败）。
+    #[serde(default)]
+    pub batch: Option<BatchSinkMetrics>,
     pub drops: Option<DropTotals>,
     pub processing: Option<ProcessingMetrics>,
     pub wal: Option<WalMetrics>,
@@ -33,11 +43,35 @@ pub struct PipelineMetrics {
     pub persistence: Option<PersistenceMetrics>,
 }
 
+/// 单个采集器的健康状态：与持久化健康分开呈现，避免"总队列正常"掩盖单点问题。
+#[derive(Clone, Debug, Serialize)]
+pub struct CollectorHealth {
+    /// process / file / network / dns
+    pub lane: String,
+    pub status: RuntimeStatus,
+    pub depth: usize,
+    pub capacity: usize,
+    pub utilization_pct: f64,
+    pub watermark: String,
+    pub dropped: u64,
+    pub protection_failures: u64,
+    /// 该采集器涉及的提交失败次数（0 表示落盘侧无异常）。
+    pub persist_failures: u64,
+    /// 该采集器"入队 → 落盘"延迟的 p99（毫秒）。
+    pub persist_p99_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PipelineHealthSnapshot {
     pub status: RuntimeStatus,
     pub sampled_at: DateTime<Utc>,
     pub queue: Option<RuntimeStatus>,
+    /// 每个采集器的独立状态（M4-D）。空表示流水线未启用隔离队列。
+    #[serde(default)]
+    pub collectors: Vec<CollectorHealth>,
+    /// 调度器健康：未启动 / 正常 / 有失败。
+    #[serde(default)]
+    pub scheduler: Option<RuntimeStatus>,
     pub backpressure: Option<RuntimeStatus>,
     pub wal: Option<RuntimeStatus>,
     pub mysql: Option<RuntimeStatus>,
@@ -80,6 +114,58 @@ impl PipelineHealthSnapshot {
         if pipeline_unavailable && !stopping && !recovering {
             faults.push("pipeline_unavailable");
         }
+
+        // 逐采集器健康（M4-D）：与持久化健康分开，聚合水位正常也不掩盖单条 lane 的问题。
+        let mut collectors: Vec<CollectorHealth> = Vec::new();
+        if let Some(isolation) = metrics.isolation.as_ref() {
+            for lane in &isolation.lanes {
+                let lane_persist = metrics
+                    .scheduler
+                    .as_ref()
+                    .and_then(|scheduler| {
+                        scheduler.lanes.iter().find(|entry| entry.lane == lane.lane)
+                    });
+                let persist_failures = lane_persist.map(|entry| entry.persist_failures).unwrap_or(0);
+                let persist_p99_ms = lane_persist
+                    .and_then(|entry| entry.persist_latency.as_ref())
+                    .map(|latency| latency.p99_us / 1_000);
+                let status = if lane.protection_failures > 0 {
+                    faults.push("collector_protection_failed");
+                    Failed
+                } else if lane.has_loss() || persist_failures > 0 {
+                    reasons.push("collector_event_loss");
+                    Degraded
+                } else if lane.watermark != "normal" {
+                    reasons.push("collector_backpressure");
+                    Degraded
+                } else {
+                    Healthy
+                };
+                collectors.push(CollectorHealth {
+                    lane: lane.lane.clone(),
+                    status,
+                    depth: lane.depth,
+                    capacity: lane.capacity,
+                    utilization_pct: lane.utilization_pct,
+                    watermark: lane.watermark.clone(),
+                    dropped: lane.dropped,
+                    protection_failures: lane.protection_failures,
+                    persist_failures,
+                    persist_p99_ms,
+                });
+            }
+        }
+        let scheduler = metrics.scheduler.as_ref().map(|scheduler| {
+            if scheduler.persist_failures > 0 || scheduler.pending_batches > 0 {
+                reasons.push("persistence_scheduler_failures");
+                Degraded
+            } else if !scheduler.running {
+                reasons.push("persistence_scheduler_stopped");
+                Degraded
+            } else {
+                Healthy
+            }
+        });
         let wal = if wal_open_failed {
             faults.push("wal_open_failed");
             Some(Failed)
@@ -167,6 +253,8 @@ impl PipelineHealthSnapshot {
             status,
             sampled_at: metrics.sampled_at,
             queue,
+            collectors,
+            scheduler,
             backpressure,
             wal,
             mysql,
@@ -258,10 +346,136 @@ pub type MonitoringReceiver = watch::Receiver<Option<Arc<MonitoringSnapshot>>>;
 mod tests {
     use super::*;
 
+    use usp_event_pipeline::backpressure::WatermarkMetrics;
+    use usp_event_pipeline::{IsolationHealth, LaneHealth};
+
+    fn lane(name: &str, depth: usize, capacity: usize, watermark: &str, dropped: u64) -> LaneHealth {
+        LaneHealth {
+            lane: name.to_string(),
+            depth,
+            capacity,
+            weight: 2,
+            utilization_pct: depth as f64 * 100.0 / capacity as f64,
+            watermark: watermark.to_string(),
+            received: depth as u64 + dropped,
+            enqueued: depth as u64,
+            dropped,
+            protection_failures: 0,
+            backpressure: WatermarkMetrics::default(),
+        }
+    }
+
+    fn isolation(lanes: Vec<LaneHealth>) -> IsolationHealth {
+        IsolationHealth {
+            total_depth: lanes.iter().map(|lane| lane.depth).sum(),
+            total_capacity: lanes.iter().map(|lane| lane.capacity).sum(),
+            lanes,
+        }
+    }
+
+    fn metrics_with(isolation: Option<IsolationHealth>) -> PipelineMetrics {
+        PipelineMetrics {
+            sampled_at: Utc::now(),
+            isolation,
+            scheduler: None,
+            batch: None,
+            event_received_per_second: None,
+            queue: None,
+            drops: None,
+            processing: None,
+            wal: None,
+            database: DatabaseMetrics::unavailable(),
+            batch_writer: None,
+            persistence: None,
+        }
+    }
+
+    #[test]
+    fn each_collector_has_its_own_health_entry() {
+        // 文件 lane 打满、其余 lane 空闲：聚合利用率看似正常，但逐 lane 必须暴露出来。
+        let metrics = metrics_with(Some(isolation(vec![
+            lane("process", 0, 16_384, "normal", 0),
+            lane("file", 32_000, 32_768, "critical", 120),
+            lane("network", 10, 16_384, "normal", 0),
+            lane("dns", 0, 8_192, "normal", 0),
+        ])));
+        let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
+        assert_eq!(health.collectors.len(), 4);
+        let file = health
+            .collectors
+            .iter()
+            .find(|entry| entry.lane == "file")
+            .unwrap();
+        let process = health
+            .collectors
+            .iter()
+            .find(|entry| entry.lane == "process")
+            .unwrap();
+        assert_eq!(process.status, RuntimeStatus::Healthy);
+        assert_ne!(file.status, RuntimeStatus::Healthy);
+        assert!(file.dropped > 0);
+        assert!(health
+            .degradation_reasons
+            .contains(&"collector_event_loss"));
+    }
+
+    #[test]
+    fn missing_isolation_data_keeps_the_legacy_shape() {
+        let metrics = metrics_with(None);
+        let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
+        assert!(health.collectors.is_empty());
+        assert_eq!(health.scheduler, None);
+    }
+
+    #[test]
+    fn collector_protection_failure_is_a_critical_fault() {
+        let mut file = lane("file", 32_768, 32_768, "critical", 0);
+        file.protection_failures = 3;
+        let metrics = metrics_with(Some(isolation(vec![file])));
+        let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
+        assert_eq!(health.status, RuntimeStatus::Failed);
+        assert!(health
+            .critical_faults
+            .contains(&"collector_protection_failed"));
+        assert_eq!(health.collectors[0].status, RuntimeStatus::Failed);
+    }
+
+    #[test]
+    fn scheduler_failures_degrade_but_do_not_mask_collectors() {
+        use usp_event_pipeline::SchedulerMetrics;
+        let mut metrics = metrics_with(Some(isolation(vec![lane("file", 0, 32_768, "normal", 0)])));
+        metrics.scheduler = Some(SchedulerMetrics {
+            running: true,
+            batches: 10,
+            events_picked: 5_000,
+            events_staged: 5_000,
+            events_persisted: 4_990,
+            events_filtered: 0,
+            events_quarantined: 0,
+            persist_failures: 2,
+            last_batch_size: 500,
+            average_batch_size: Some(499.0),
+            last_wait_ms: 3,
+            batch_wait: None,
+            persist_latency: None,
+            pending_batches: 0,
+            lanes: Vec::new(),
+        });
+        let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
+        assert_eq!(health.scheduler, Some(RuntimeStatus::Degraded));
+        assert!(health
+            .degradation_reasons
+            .contains(&"persistence_scheduler_failures"));
+        assert_eq!(health.collectors.len(), 1, "collector view survives");
+    }
+
     #[test]
     fn health_precedence_and_unavailable_fields() {
         let mut metrics = PipelineMetrics {
             sampled_at: Utc::now(),
+            isolation: None,
+            scheduler: None,
+            batch: None,
             event_received_per_second: None,
             queue: None,
             drops: None,

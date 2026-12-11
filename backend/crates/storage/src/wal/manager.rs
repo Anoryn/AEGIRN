@@ -53,6 +53,8 @@ struct WalOperations {
     last_error_ms: AtomicI64,
     append_latency: LatencyHistogram,
     sync_latency: LatencyHistogram,
+    /// M4-D：Ack 记录写入 + 前缀推进的耗时。
+    ack_latency: LatencyHistogram,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +75,8 @@ pub struct WalMetrics {
     pub last_error_at: Option<DateTime<Utc>>,
     pub append_latency: Option<LatencySnapshot>,
     pub sync_latency: Option<LatencySnapshot>,
+    /// 前缀 Ack 的耗时（毫秒分位，见 `LatencySnapshot`）。
+    pub ack_latency: Option<LatencySnapshot>,
 }
 
 impl WalOperations {
@@ -458,7 +462,8 @@ impl WalManager {
 
     async fn confirm(&self, sequence: u64, prefix: bool) -> USPResult<Durability> {
         let this = self.clone();
-        spawn_blocking(move || {
+        let started = Instant::now();
+        let result = spawn_blocking(move || {
             let mut inner = this.inner.lock().map_err(|_| poisoned())?;
             inner.require_writable()?;
             if sequence <= inner.acked_sequence {
@@ -499,7 +504,10 @@ impl WalManager {
             Ok(Durability::Synced)
         })
         .await
-        .map_err(|e| USPError::Database(format!("wal ack task failed: {e}")))?
+        .map_err(|e| USPError::Database(format!("wal ack task failed: {e}")))?;
+        // 只统计真实到达 WAL 的确认（含无进展的提早返回，它们是幂等重试）。
+        self.operations.ack_latency.record(started.elapsed());
+        result
     }
 
     pub fn acked_sequence(&self) -> u64 {
@@ -556,6 +564,7 @@ impl WalManager {
             },
             append_latency: self.operations.append_latency.snapshot(),
             sync_latency: self.operations.sync_latency.snapshot(),
+            ack_latency: self.operations.ack_latency.snapshot(),
         };
         drop(inner);
         metrics.space = measure_space(&config, current_path.as_deref()).ok();
