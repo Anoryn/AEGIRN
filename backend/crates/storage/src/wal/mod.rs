@@ -22,3 +22,4 @@ pub use manager::{WalManager, WalMetrics, WalSpaceUsage};
 pub use recovery::RecoveryReport;
 pub use segment::Durability;
 pub use wal_sink::{build_pipeline_sink, BatchSink, PersistenceMetrics, WalSink};
+pub use wal_sink::{BatchSinkMetrics, WalBatchSink, WalOnlyBatchSink};

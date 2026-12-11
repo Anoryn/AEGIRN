@@ -7,6 +7,7 @@ use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 use usp_app_common::USPResult;
 use usp_event_model::{ConsumeOutcome, EventSink, UnifiedEvent};
 
+use crate::persistence::EventPreprocessor;
 use crate::{
     DedupConfig, DedupEngine, DedupOutcome, FilterConfig, FilterEngine, FilterOutcome,
     NormalizeConfig, Normalizer,
@@ -16,7 +17,8 @@ pub struct ProcessingSink {
     pub filter: FilterEngine,
     pub normalizer: Normalizer,
     pub dedup: DedupEngine,
-    next: Arc<dyn EventSink>,
+    /// 下游接收器。`None` 表示只做预处理（M4-C 的调度器自行批量落盘）。
+    next: Option<Arc<dyn EventSink>>,
     filter_latency: LatencyHistogram,
     normalize_latency: LatencyHistogram,
     dedup_latency: LatencyHistogram,
@@ -42,7 +44,25 @@ impl ProcessingSink {
             filter: FilterEngine::new(filter)?,
             normalizer: Normalizer::new(normalize)?,
             dedup: DedupEngine::new(dedup)?,
-            next,
+            next: Some(next),
+            filter_latency: LatencyHistogram::default(),
+            normalize_latency: LatencyHistogram::default(),
+            dedup_latency: LatencyHistogram::default(),
+        })
+    }
+
+    /// 只做预处理，不挂下游接收器。供 M4-C 的调度器使用：调度器把批量事件交给
+    /// `BatchEventSink`，因此这里不再需要一个逐条的 `EventSink`。
+    pub fn staged(
+        filter: FilterConfig,
+        normalize: NormalizeConfig,
+        dedup: DedupConfig,
+    ) -> USPResult<Self> {
+        Ok(Self {
+            filter: FilterEngine::new(filter)?,
+            normalizer: Normalizer::new(normalize)?,
+            dedup: DedupEngine::new(dedup)?,
+            next: None,
             filter_latency: LatencyHistogram::default(),
             normalize_latency: LatencyHistogram::default(),
             dedup_latency: LatencyHistogram::default(),
@@ -89,7 +109,40 @@ impl EventSink for ProcessingSink {
         if matches!(dedup, DedupOutcome::Duplicate { .. }) {
             return Ok(ConsumeOutcome::Success);
         }
-        self.next.consume_received(event, received_at).await
+        match self.next.as_ref() {
+            Some(next) => next.consume_received(event, received_at).await,
+            None => Ok(ConsumeOutcome::Success),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl EventPreprocessor for ProcessingSink {
+    /// 过滤 → 规范化 → 去重。返回 `None` 表示有意过滤或重复，不进入持久化。
+    async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+        let start = Instant::now();
+        let filter = self.filter.evaluate(&event).await;
+        self.filter_latency.record(start.elapsed());
+        if matches!(filter, FilterOutcome::Denied { .. }) {
+            return Ok(None);
+        }
+
+        let start = Instant::now();
+        let normalized = self.normalizer.normalize(event);
+        self.normalize_latency.record(start.elapsed());
+        let event = normalized?.event;
+
+        let start = Instant::now();
+        let dedup = self.dedup.check(&event).await;
+        self.dedup_latency.record(start.elapsed());
+        if matches!(dedup, DedupOutcome::Duplicate { .. }) {
+            return Ok(None);
+        }
+        Ok(Some(event))
+    }
+
+    fn name(&self) -> &'static str {
+        "processing"
     }
 }
 

@@ -16,7 +16,9 @@ use serde::Serialize;
 use tracing::{error, info, warn};
 use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 use usp_app_common::{USPError, USPResult};
-use usp_event_model::{ConsumeOutcome, EventSink, UnifiedEvent};
+use usp_event_model::{
+    BatchEventSink, BatchPersistOutcome, ConsumeOutcome, EventSink, StagedBatch, UnifiedEvent,
+};
 
 use crate::batch_writer::BatchWriter;
 use crate::database::Database;
@@ -268,6 +270,277 @@ pub fn build_pipeline_sink(
     (sink, last_seq)
 }
 
+/// 批量持久化适配器的统计（M4-C）。
+///
+/// 只统计"落盘侧"的事实，与 `PersistenceMetrics`（单事件路径）分开，
+/// 避免两条链路的计数器互相污染。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct BatchSinkMetrics {
+    /// 实际写入 MySQL 的新行数。
+    pub persisted: u64,
+    /// 因幂等（重复 event_id）被忽略的行数。
+    pub duplicates: u64,
+    /// 因不可重试错误被隔离到死信的事件数。
+    pub quarantined: u64,
+    /// 返回 `Err` 的提交/确认次数（含可重试错误）。
+    pub failures: u64,
+}
+
+#[derive(Default)]
+struct BatchCounters {
+    persisted: AtomicU64,
+    duplicates: AtomicU64,
+    quarantined: AtomicU64,
+    failures: AtomicU64,
+}
+
+impl BatchCounters {
+    fn record(&self, outcome: &BatchPersistOutcome) {
+        self.persisted
+            .fetch_add(outcome.persisted, Ordering::Relaxed);
+        self.duplicates
+            .fetch_add(outcome.duplicates, Ordering::Relaxed);
+        self.quarantined
+            .fetch_add(outcome.quarantined, Ordering::Relaxed);
+    }
+
+    fn fail(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> BatchSinkMetrics {
+        BatchSinkMetrics {
+            persisted: self.persisted.load(Ordering::Relaxed),
+            duplicates: self.duplicates.load(Ordering::Relaxed),
+            quarantined: self.quarantined.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// 一次 `append_batch` + 序号区间推算。stage 失败必须原样上抛：
+/// 事件未进入 WAL 就是未持久化，任何吞错都会让调度器误以为可以提交。
+async fn stage_batch(wal: &WalManager, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+    if events.is_empty() {
+        return Err(USPError::InvalidInput(
+            "cannot stage an empty batch".to_string(),
+        ));
+    }
+    let (_, last_sequence) = wal.append_batch(events).await?;
+    Ok(StagedBatch {
+        // `append_batch` 在写锁内按序分配，因此区间必定连续。
+        first_sequence: last_sequence + 1 - events.len() as u64,
+        last_sequence,
+        events: events.len(),
+    })
+}
+
+/// `commit` 前的批次自校验：重试路径可能传入与 stage 不一致的事件切片，
+/// 一旦数量不符就必须拒绝，否则 ack 会越过未写入的事件。
+fn check_staged(staged: &StagedBatch, events: &[UnifiedEvent]) -> USPResult<()> {
+    if events.is_empty() || staged.events != events.len() {
+        return Err(USPError::InvalidInput(format!(
+            "staged batch holds {} events, commit received {}",
+            staged.events,
+            events.len()
+        )));
+    }
+    Ok(())
+}
+
+/// 有数据库的批量持久化适配器（M4-C）。
+///
+/// `stage` 只写 WAL（一次 append），`commit` 只做 MySQL 事务 + 前缀 Ack。
+/// `commit` 绝不重新 append：重试路径会重复调用它，重复 append 会污染 WAL sequence。
+pub struct WalBatchSink {
+    wal: Arc<WalManager>,
+    db: Arc<Database>,
+    writer: Arc<BatchWriter>,
+    dead_letter: DeadLetter,
+    counters: BatchCounters,
+}
+
+impl WalBatchSink {
+    pub fn new(db: Arc<Database>, writer: Arc<BatchWriter>, wal: Arc<WalManager>) -> Self {
+        let dead_letter = wal.dead_letter();
+        Self {
+            wal,
+            db,
+            writer,
+            dead_letter,
+            counters: BatchCounters::default(),
+        }
+    }
+
+    pub fn metrics(&self) -> BatchSinkMetrics {
+        self.counters.snapshot()
+    }
+
+    /// 把不可写入的事件落盘到死信。这里**不**逐条确认序号：
+    /// 前缀 Ack 在整批处理完后统一推进，逐条确认会掩盖后面的失败。
+    async fn quarantine_event(
+        &self,
+        event: &UnifiedEvent,
+        sequence: u64,
+        error: &USPError,
+    ) -> USPResult<()> {
+        let path = self
+            .dead_letter
+            .append(event, Some(sequence), error.code(), &error.to_string())?;
+        self.counters
+            .quarantined
+            .fetch_add(1, Ordering::Relaxed);
+        warn!(
+            event_id = %event.event_id,
+            sequence,
+            code = error.code(),
+            path = %path.display(),
+            "event quarantined to dead letter before batch ack"
+        );
+        Ok(())
+    }
+
+    /// 前缀 Ack。失败时事件已入 WAL（可重放），但事务已提交——
+    /// 不能当作成功返回，否则调度器会丢掉"未确认"这一事实。
+    async fn ack_prefix(&self, staged: &StagedBatch) -> USPResult<()> {
+        match self.wal.ack_prefix(staged.last_sequence).await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.counters.fail();
+                error!(
+                    code = error.code(),
+                    last_sequence = staged.last_sequence,
+                    "wal ack_prefix failed after mysql commit; events remain replayable"
+                );
+                Err(error)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl BatchEventSink for WalBatchSink {
+    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+        stage_batch(&self.wal, events).await
+    }
+
+    async fn commit(
+        &self,
+        staged: &StagedBatch,
+        events: &[UnifiedEvent],
+    ) -> USPResult<BatchPersistOutcome> {
+        check_staged(staged, events)?;
+
+        let outcome = match self.writer.write_batch(&self.db, events).await {
+            Ok(result) => BatchPersistOutcome {
+                persisted: result.inserted,
+                duplicates: result.duplicates,
+                quarantined: 0,
+            },
+            // 不可重试：批次内含永久非法事件。逐条降级，只隔离真正写不进去的那几条，
+            // 其余照常落库，最后统一推进前缀（否则该序号会永久阻塞确认前缀）。
+            Err(error) if !error.is_retryable() => {
+                let mut persisted = 0u64;
+                let mut duplicates = 0u64;
+                let mut quarantined = 0u64;
+                for (index, event) in events.iter().enumerate() {
+                    match self
+                        .writer
+                        .write_batch(&self.db, std::slice::from_ref(event))
+                        .await
+                    {
+                        Ok(result) => {
+                            persisted += result.inserted;
+                            duplicates += result.duplicates;
+                        }
+                        Err(single) if !single.is_retryable() => {
+                            let sequence = staged.first_sequence + index as u64;
+                            self.quarantine_event(event, sequence, &single).await?;
+                            quarantined += 1;
+                        }
+                        // 降级过程中遇到可重试错误：整批不确认，事件仍在 WAL。
+                        Err(single) => {
+                            self.counters.fail();
+                            return Err(single);
+                        }
+                    }
+                }
+                BatchPersistOutcome {
+                    persisted,
+                    duplicates,
+                    quarantined,
+                }
+            }
+            // 可重试：存储不可用。不 ack，事件留在 WAL 等重试/重放。
+            Err(error) => {
+                self.counters.fail();
+                return Err(error);
+            }
+        };
+
+        self.ack_prefix(staged).await?;
+        self.counters.record(&outcome);
+        info!(
+            events = events.len(),
+            persisted = outcome.persisted,
+            duplicates = outcome.duplicates,
+            quarantined = outcome.quarantined,
+            first_sequence = staged.first_sequence,
+            last_sequence = staged.last_sequence,
+            "batch committed"
+        );
+        Ok(outcome)
+    }
+
+    fn name(&self) -> &'static str {
+        "wal-batch-sink"
+    }
+}
+
+/// 无数据库的降级模式：只写 WAL，从不确认。
+///
+/// 语义与 `WalSink::new(wal)` 一致：事件留在 WAL，重启后重放。
+/// 用于数据库不可用时的"先保证不丢事件"，`persisted` 恒为 0。
+pub struct WalOnlyBatchSink {
+    wal: Arc<WalManager>,
+    counters: BatchCounters,
+}
+
+impl WalOnlyBatchSink {
+    pub fn new(wal: Arc<WalManager>) -> Self {
+        Self {
+            wal,
+            counters: BatchCounters::default(),
+        }
+    }
+
+    pub fn metrics(&self) -> BatchSinkMetrics {
+        self.counters.snapshot()
+    }
+}
+
+#[async_trait]
+impl BatchEventSink for WalOnlyBatchSink {
+    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+        stage_batch(&self.wal, events).await
+    }
+
+    async fn commit(
+        &self,
+        staged: &StagedBatch,
+        events: &[UnifiedEvent],
+    ) -> USPResult<BatchPersistOutcome> {
+        check_staged(staged, events)?;
+        // 不 ack：没有数据库提交，就没有可确认的事实。
+        self.counters.record(&BatchPersistOutcome::default());
+        Ok(BatchPersistOutcome::default())
+    }
+
+    fn name(&self) -> &'static str {
+        "wal-only-batch-sink"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +779,131 @@ mod tests {
 
         wal.shutdown().await.unwrap();
         db.close().await;
+    }
+
+    /// M4-C：stage 只 append 一次，返回连续序号区间；相邻批次首尾相接。
+    #[tokio::test]
+    async fn batch_stage_assigns_contiguous_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = wal_config(dir.path());
+        let (wal, _) = open(&cfg);
+        let sink = WalOnlyBatchSink::new(wal.clone());
+        assert_eq!(sink.name(), "wal-only-batch-sink");
+
+        let first_batch: Vec<UnifiedEvent> = (0..5u64).map(sample_event).collect();
+        let staged = sink.stage(&first_batch).await.unwrap();
+        assert_eq!(staged.events, 5);
+        assert_eq!(
+            staged.last_sequence - staged.first_sequence,
+            4,
+            "5 consecutive events must occupy 5 sequences"
+        );
+
+        let second_batch: Vec<UnifiedEvent> = (5..8u64).map(sample_event).collect();
+        let next = sink.stage(&second_batch).await.unwrap();
+        assert_eq!(
+            next.first_sequence,
+            staged.last_sequence + 1,
+            "next batch must start right after the previous one"
+        );
+        assert_eq!(next.events, 3);
+
+        // 无数据库模式：从不确认，事件留给重启重放。
+        assert_eq!(wal.acked_sequence(), 0);
+        let outcome = sink.commit(&next, &second_batch).await.unwrap();
+        assert_eq!(outcome, BatchPersistOutcome::default());
+        assert_eq!(outcome.persisted, 0);
+        assert_eq!(wal.acked_sequence(), 0, "wal-only sink never acks");
+        assert_eq!(wal.metrics().unwrap().unacked_events, 8);
+
+        // 空批次不可 stage（否则会推出非法序号区间）。
+        assert!(sink.stage(&[]).await.is_err());
+
+        wal.shutdown().await.unwrap();
+    }
+
+    /// M4-C：stage 不确认；commit 提交后推进前缀；重试 commit 不得再次 append。
+    #[tokio::test]
+    async fn wal_batch_sink_commits_then_acks_prefix() {
+        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+            eprintln!("SKIP: USP_DATABASE_URL not set");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = wal_config(dir.path());
+        let db = Arc::new(crate::test_support::connect(&url, 5).await);
+        let (wal, _) = open(&cfg);
+        let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
+        let sink = WalBatchSink::new(db.clone(), writer.clone(), wal.clone());
+
+        let events: Vec<UnifiedEvent> = (0..3u64).map(sample_event).collect();
+        let staged = sink.stage(&events).await.unwrap();
+        assert_eq!(wal.acked_sequence(), 0, "stage must not ack");
+
+        let outcome = sink.commit(&staged, &events).await.unwrap();
+        assert_eq!(outcome.persisted, 3);
+        assert_eq!(outcome.duplicates, 0);
+        assert_eq!(outcome.quarantined, 0);
+        assert_eq!(
+            wal.acked_sequence(),
+            staged.last_sequence,
+            "prefix ack advances to the last committed sequence"
+        );
+        let appended = wal.metrics().unwrap().appended_events;
+
+        // 模拟重试：同一 StagedBatch + 同一批事件再提交一次。
+        let retry = sink.commit(&staged, &events).await.unwrap();
+        assert_eq!(retry.persisted, 0, "retry must dedupe, not re-insert");
+        assert_eq!(retry.duplicates, 3);
+        assert_eq!(
+            wal.metrics().unwrap().appended_events,
+            appended,
+            "commit must never append to the WAL again"
+        );
+        assert_eq!(wal.acked_sequence(), staged.last_sequence);
+
+        let metrics = sink.metrics();
+        assert_eq!(metrics.persisted, 3);
+        assert_eq!(metrics.duplicates, 3);
+        assert_eq!(metrics.quarantined, 0);
+        assert_eq!(metrics.failures, 0);
+
+        wal.shutdown().await.unwrap();
+        db.close().await;
+    }
+
+    /// M4-C：stage 4 条却用 3 条 commit 必须拒绝，且不得推进确认前缀。
+    #[tokio::test]
+    async fn batch_commit_rejects_mismatched_event_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = wal_config(dir.path());
+        let (wal, _) = open(&cfg);
+        let four: Vec<UnifiedEvent> = (0..4u64).map(sample_event).collect();
+        let three: Vec<UnifiedEvent> = (4..7u64).map(sample_event).collect();
+
+        let wal_only = WalOnlyBatchSink::new(wal.clone());
+        let staged = wal_only.stage(&four).await.unwrap();
+        assert!(wal_only.commit(&staged, &three).await.is_err());
+        assert_eq!(wal.acked_sequence(), 0);
+
+        if let Ok(url) = std::env::var("USP_DATABASE_URL") {
+            let db = Arc::new(crate::test_support::connect(&url, 2).await);
+            let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
+            let sink = WalBatchSink::new(db.clone(), writer, wal.clone());
+            let staged = sink.stage(&four).await.unwrap();
+            let appended = wal.metrics().unwrap().appended_events;
+            assert!(sink.commit(&staged, &three).await.is_err());
+            assert_eq!(wal.acked_sequence(), 0, "rejected batch must not ack");
+            assert_eq!(
+                wal.metrics().unwrap().appended_events,
+                appended,
+                "rejected batch must not append"
+            );
+            db.close().await;
+        } else {
+            eprintln!("SKIP (db part): USP_DATABASE_URL not set");
+        }
+
+        wal.shutdown().await.unwrap();
     }
 }

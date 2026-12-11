@@ -5,6 +5,7 @@
 //! - 进程关联使用 `process_instance_id`，PID 仅存在于 payload 中作辅助属性；
 //! - `schema_version` 用于未来版本兼容。
 
+pub mod batch;
 pub mod model;
 pub mod payloads;
 pub mod sink;
@@ -15,4 +16,5 @@ pub use payloads::{
     FileCollectorMetadata, FileOperation, FilePayload, NetworkCollectorMetadata, NetworkPayload,
     ProcessAction, ProcessCollectorMetadata, ProcessPayload, SecurityPayload, SystemPayload,
 };
+pub use batch::{BatchEventSink, BatchPersistOutcome, StagedBatch};
 pub use sink::{ConsumeOutcome, EventSink};

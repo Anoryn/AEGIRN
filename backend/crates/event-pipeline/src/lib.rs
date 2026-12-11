@@ -8,13 +8,16 @@ pub mod config;
 pub mod dedup;
 pub mod filter;
 pub mod health;
+pub mod intake;
 pub mod isolation;
 pub mod manager;
 pub mod normalize;
+pub mod persistence;
 pub mod processing;
 pub mod queue;
 
 pub use config::PipelineConfig;
+pub use intake::Intake;
 pub use isolation::{
     CollectorLane, IsolationConfig, IsolationHealth, LaneConfig, LaneHealth, LaneProducer, LaneSet,
     SchedulerConfig,
@@ -28,4 +31,8 @@ pub use filter::{
 pub use health::{PipelineHealth, PipelineState};
 pub use manager::{PipelineManager, PipelineResult};
 pub use normalize::{NormalizeConfig, Normalized, Normalizer, SeverityMapping};
+pub use persistence::{
+    BatchEventSink, BatchPersistOutcome, EventPreprocessor, IsolatedPipeline, SchedulerMetrics,
+    StagedBatch,
+};
 pub use queue::{ConsumeOutcome, EventConsumer, EventProducer, EventSink, QueueFullPolicy};

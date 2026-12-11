@@ -2376,6 +2376,7 @@ dependencies = [
  "tracing",
  "usp-app-common",
  "usp-collector-core",
+ "usp-event-pipeline",
  "uuid",
 ]
 
