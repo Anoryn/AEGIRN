@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use usp_app_common::{USPError, USPResult};
-use usp_collector_core::{FileCollectorConfig, ProcessCollectorConfig};
+use usp_collector_core::{
+    DnsCollectorConfig, FileCollectorConfig, NetworkCollectorConfig, ProcessCollectorConfig,
+};
 
 /// 应用总配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +19,10 @@ pub struct AppConfig {
     pub collector: ProcessCollectorConfig,
     /// Windows 文件系统事件采集器配置（阶段 3 / M2）。缺省即为默认值。
     pub file_collector: FileCollectorConfig,
+    /// Windows 网络连接采集器配置（阶段 3 / M3-A）。缺省即为默认值（默认关闭）。
+    pub network_collector: NetworkCollectorConfig,
+    /// Windows DNS 查询采集器配置（阶段 3 / M3-B）。缺省即为默认值（默认关闭）。
+    pub dns_collector: DnsCollectorConfig,
 }
 
 impl Default for AppConfig {
@@ -30,6 +36,8 @@ impl Default for AppConfig {
             paths: PathsConfig::default(),
             collector: ProcessCollectorConfig::default(),
             file_collector: FileCollectorConfig::default(),
+            network_collector: NetworkCollectorConfig::default(),
+            dns_collector: DnsCollectorConfig::default(),
         }
     }
 }
@@ -45,6 +53,8 @@ impl AppConfig {
         self.paths.validate()?;
         self.collector.validate()?;
         self.file_collector.validate()?;
+        self.network_collector.validate()?;
+        self.dns_collector.validate()?;
         Ok(())
     }
 }

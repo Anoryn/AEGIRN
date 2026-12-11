@@ -18,6 +18,10 @@
 
 pub mod bridge;
 pub mod config;
+pub mod dns_event;
+pub mod dns_metrics;
+pub mod dns_normalize;
+pub mod dns_sink;
 pub mod event;
 pub mod file_event;
 pub mod file_metrics;
@@ -27,14 +31,30 @@ pub mod file_resolver;
 pub mod file_sink;
 pub mod instance;
 pub mod metrics;
+pub mod network_event;
+pub mod network_metrics;
+pub mod network_normalize;
+pub mod network_sink;
 pub mod normalize;
 pub mod pipeline_sink;
 pub mod sink;
 
 pub use bridge::{channel, Bridge, BridgeOffer, EventBridge, FileEventBridge};
 pub use config::{
-    FileCollectorConfig, ProcessCollectorConfig, DEFAULT_FILE_SESSION_NAME, DEFAULT_SESSION_NAME,
+    DnsCollectorConfig, FileCollectorConfig, NetworkCollectorConfig, ProcessCollectorConfig,
+    DEFAULT_DNS_SESSION_NAME, DEFAULT_FILE_SESSION_NAME, DEFAULT_NETWORK_SESSION_NAME,
+    DEFAULT_SESSION_NAME,
 };
+pub use dns_event::{
+    dns_fields, is_nxdomain, normalize_query_name, query_type_name, redact_query_name, QueryPhase,
+    QueryState, RawDnsEvent, ETW_DNS_PROVIDER, ETW_DNS_SOURCE, EVENT_DNS_NETWORK_QUERY_COMPLETE,
+    EVENT_DNS_NETWORK_QUERY_START, EVENT_DNS_QUERY_COMPLETE, EVENT_DNS_QUERY_START,
+};
+pub use dns_metrics::{DnsCollectorMetrics, DnsMetricsSnapshot};
+pub use dns_normalize::{
+    DnsEventNormalizer, DnsEventSink, DnsQueryPairer, PairedQuery, ResolvedDnsEvent,
+};
+pub use dns_sink::DnsPipelineEventSink;
 pub use event::{
     fields, file_name_of, ProcessEventKind, RawProcessEvent, ETW_PROCESS_PROVIDER,
     ETW_PROCESS_SOURCE,
@@ -53,6 +73,15 @@ pub use instance::{
     TrackerStatsSnapshot,
 };
 pub use metrics::{CollectorMetrics, CollectorMetricsSnapshot};
+pub use network_event::{
+    network_fields, NetworkDirection, NetworkProtocol, RawNetworkEvent, ETW_NETWORK_PROVIDER,
+    ETW_NETWORK_SOURCE,
+};
+pub use network_metrics::{NetworkCollectorMetrics, NetworkMetricsSnapshot};
+pub use network_normalize::{
+    NetworkEventNormalizer, NetworkProcessAttribution, ResolvedNetworkEvent,
+};
+pub use network_sink::{NetworkEventSink, NetworkPipelineEventSink};
 pub use normalize::ProcessEventNormalizer;
 pub use pipeline_sink::{map_outcome, PipelineEventSink};
 pub use sink::{ResolvedEvent, ResolvedEventSink, SubmitOutcome};

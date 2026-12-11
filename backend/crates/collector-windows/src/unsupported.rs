@@ -10,11 +10,15 @@ use usp_app_common::{DeviceId, USPError, USPResult};
 use usp_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
 use usp_collector_core::{
     CollectorMetrics, CollectorMetricsSnapshot, FileCollectorConfig, FileCollectorMetrics,
-    FileMetricsSnapshot, InstanceTracker, ProcessCollectorConfig, ResolvedEventSink,
+    DnsCollectorConfig, DnsCollectorMetrics, DnsEventSink, DnsMetricsSnapshot, FileMetricsSnapshot,
+    InstanceTracker, NetworkCollectorConfig, NetworkCollectorMetrics, NetworkEventSink,
+    NetworkMetricsSnapshot, ProcessCollectorConfig, ResolvedEventSink,
     ResolvedFileEventSink,
 };
 
-use crate::{CollectorState, CollectorStatus, FileCollectorStatus};
+use crate::{
+    CollectorState, CollectorStatus, DnsCollectorStatus, FileCollectorStatus, NetworkCollectorStatus,
+};
 
 pub struct WindowsProcessCollector {
     config: ProcessCollectorConfig,
@@ -158,5 +162,106 @@ impl Module for WindowsFileCollector {
     async fn health(&self) -> ModuleHealth {
         ModuleHealth::new(self.name(), HealthStatus::Unhealthy)
             .with_message("windows file collector is unavailable on this platform")
+    }
+}
+
+/// 非 Windows 平台网络采集器占位：明确不可用，不产生模拟事件。
+pub struct WindowsNetworkCollector {
+    config: NetworkCollectorConfig,
+    _sink: Arc<dyn NetworkEventSink>,
+}
+
+impl WindowsNetworkCollector {
+    pub fn new(
+        config: NetworkCollectorConfig,
+        sink: Arc<dyn NetworkEventSink>,
+        _tracker: Option<Arc<std::sync::Mutex<InstanceTracker>>>,
+    ) -> Self {
+        Self {
+            config,
+            _sink: sink,
+        }
+    }
+    pub fn config(&self) -> &NetworkCollectorConfig {
+        &self.config
+    }
+    pub fn metrics(&self) -> Arc<NetworkCollectorMetrics> {
+        Arc::new(NetworkCollectorMetrics::default())
+    }
+    pub fn status(&self) -> NetworkCollectorStatus {
+        NetworkCollectorStatus::new(self.config.session_name.clone())
+    }
+    pub async fn start_with_device(&mut self, _device: DeviceId) -> USPResult<()> {
+        Err(USPError::NotImplemented("windows_network_collector"))
+    }
+    pub async fn stop_collector(&mut self) -> USPResult<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Module for WindowsNetworkCollector {
+    fn name(&self) -> &'static str {
+        "collector-network"
+    }
+    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()> {
+        self.start_with_device(ctx.device_id).await
+    }
+    async fn stop(&mut self) -> USPResult<()> {
+        self.stop_collector().await
+    }
+    async fn health(&self) -> ModuleHealth {
+        ModuleHealth::new(self.name(), HealthStatus::Unhealthy)
+            .with_message("windows network collector is unavailable on this platform")
+    }
+}
+
+/// 非 Windows 平台 DNS 采集器占位：明确不可用，不产生模拟事件。
+pub struct WindowsDnsCollector {
+    config: DnsCollectorConfig,
+    _sink: Arc<dyn DnsEventSink>,
+}
+
+impl WindowsDnsCollector {
+    pub fn new(config: DnsCollectorConfig, sink: Arc<dyn DnsEventSink>) -> Self {
+        Self {
+            config,
+            _sink: sink,
+        }
+    }
+    pub fn with_tracker(self, _tracker: Option<Arc<std::sync::Mutex<InstanceTracker>>>) -> Self {
+        self
+    }
+    pub fn config(&self) -> &DnsCollectorConfig {
+        &self.config
+    }
+    pub fn metrics(&self) -> Arc<DnsCollectorMetrics> {
+        Arc::new(DnsCollectorMetrics::default())
+    }
+    pub fn status(&self) -> DnsCollectorStatus {
+        DnsCollectorStatus::new(self.config.session_name.clone())
+    }
+    pub async fn start_with_device(&mut self, _device: DeviceId) -> USPResult<()> {
+        Err(USPError::NotImplemented("windows_dns_collector"))
+    }
+    pub async fn stop_collector(&mut self) -> USPResult<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Module for WindowsDnsCollector {
+    fn name(&self) -> &'static str {
+        "collector-dns"
+    }
+    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()> {
+        self.start_with_device(ctx.device_id).await
+    }
+    async fn stop(&mut self) -> USPResult<()> {
+        self.stop_collector().await
+    }
+    async fn health(&self) -> ModuleHealth {
+        ModuleHealth::new(self.name(), HealthStatus::Unhealthy)
+            .with_message("windows dns collector is unavailable on this platform")
     }
 }

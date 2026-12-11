@@ -3,8 +3,8 @@
 //! 这些结构用于采集器构造 payload 与查询端反序列化，实际存储为 JSON。
 //! 所有可能包含敏感信息的字段（如命令行）在写入日志前必须脱敏。
 
-use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 /// `process` 事件载荷。注意：PID 仅为辅助属性，关联必须使用事件外层的实例标识。
 ///
@@ -203,17 +203,69 @@ pub struct NetworkPayload {
     pub bytes_sent: u64,
     pub bytes_recv: u64,
     pub state: String,
+    /// 缺失字段的稳定标识集合。空表示所需元数据全部取得。
+    #[serde(default)]
+    pub completeness: Vec<String>,
+    /// 产生该连接的进程 ID（提供程序直接给出，未做归因修正）。
+    ///
+    /// 独立于 `process_instance_id`：PID 可能为 0/4（System/Idle）无法归因，
+    /// 但 PID 本身仍是真实采集值，因此单独保留，供按 PID 查询使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// 采集器元数据；旧数据保持兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<NetworkCollectorMetadata>,
+}
+
+/// 网络事件采集器元数据。仅记录元数据来源，不包含任何网络负载。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct NetworkCollectorMetadata {
+    pub provider: String,
+    pub event_id: u16,
+    pub event_version: u8,
+    pub conn_id: Option<String>,
+    pub attribution: String,
 }
 
 /// `dns` 事件载荷。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct DnsPayload {
+    /// 查询名。**原样保留**：大小写、末尾点、非 ASCII 不做任何改写。
     pub query_name: String,
+    /// 查询类型（`A` / `AAAA` / ... ；未知类型为十进制数字文本）。
     pub query_type: String,
+    /// 应答地址。缺失或为空时为空数组，绝不用占位地址顶替。
     pub answer_ips: Vec<String>,
     pub response_code: u16,
     pub duration_ms: u64,
+    /// 查询结果四态：`success` / `no_records` / `failure` / `timeout`（阶段 3 / M3）。
+    #[serde(default)]
+    pub query_status: String,
+    /// 缺失字段的稳定标识集合。空表示所需字段全部取得。
+    #[serde(default)]
+    pub completeness: Vec<String>,
+    /// 采集器元数据；旧数据保持兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<DnsCollectorMetadata>,
+    /// 真正发起查询的进程 PID（缺失时为 `None`，不伪造）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// DNS 查询采集器元数据。仅记录元数据来源，不包含任何应答内容。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DnsCollectorMetadata {
+    pub provider: String,
+    pub event_id: u16,
+    pub event_version: u8,
+    /// 提供程序返回的原始状态码（`QueryStatus` / `Status`），缺失为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u32>,
+    /// 进程关联状态：`live_instance` / `recent_exit` / `unmatched` / `mismatch`。
+    pub attribution: String,
 }
 
 /// `system` 事件载荷。
@@ -327,6 +379,9 @@ mod tests {
             bytes_sent: 100,
             bytes_recv: 200,
             state: "established".to_string(),
+            completeness: Vec::new(),
+            pid: Some(4242),
+            collector: None,
         })
         .unwrap();
         assert!(!json.contains("payload_data"));

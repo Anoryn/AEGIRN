@@ -19,6 +19,10 @@ pub mod constants;
 #[cfg(windows)]
 mod collector;
 #[cfg(windows)]
+mod dns_collector;
+#[cfg(windows)]
+mod dns_decode;
+#[cfg(windows)]
 mod etw;
 #[cfg(windows)]
 mod file_collector;
@@ -26,6 +30,10 @@ mod file_collector;
 mod file_decode;
 #[cfg(windows)]
 mod identity;
+#[cfg(windows)]
+mod network_collector;
+#[cfg(windows)]
+mod network_decode;
 #[cfg(windows)]
 mod paths;
 #[cfg(windows)]
@@ -41,13 +49,17 @@ mod unsupported;
 #[cfg(windows)]
 pub use collector::WindowsProcessCollector;
 #[cfg(windows)]
+pub use dns_collector::{DnsCollectorStatus, WindowsDnsCollector};
+#[cfg(windows)]
 pub use etw::session_exists_named;
 #[cfg(windows)]
 pub use file_collector::WindowsFileCollector;
+#[cfg(windows)]
+pub use network_collector::WindowsNetworkCollector;
 #[cfg(not(windows))]
-pub use unsupported::{WindowsFileCollector, WindowsProcessCollector};
+pub use unsupported::{WindowsFileCollector, WindowsNetworkCollector, WindowsProcessCollector};
 
-use usp_collector_core::{CollectorMetricsSnapshot, FileMetricsSnapshot};
+use usp_collector_core::{CollectorMetricsSnapshot, FileMetricsSnapshot, NetworkMetricsSnapshot};
 
 /// 按名字检查 ETW 会话是否存在。非 Windows 平台恒为 `false`。
 #[cfg(not(windows))]
@@ -124,6 +136,36 @@ pub struct FileCollectorStatus {
     pub process_tracking: bool,
     pub last_error: Option<String>,
     pub metrics: FileMetricsSnapshot,
+}
+
+/// 网络采集器对外状态快照。
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkCollectorStatus {
+    pub state: CollectorState,
+    pub session_name: String,
+    pub session_started_at: Option<DateTime<Utc>>,
+    pub session_active: bool,
+    pub provider_enabled: bool,
+    pub include_send_recv: bool,
+    pub process_tracking: bool,
+    pub last_error: Option<String>,
+    pub metrics: NetworkMetricsSnapshot,
+}
+
+impl NetworkCollectorStatus {
+    pub fn new(session_name: impl Into<String>) -> Self {
+        Self {
+            state: CollectorState::Stopped,
+            session_name: session_name.into(),
+            session_started_at: None,
+            session_active: false,
+            provider_enabled: false,
+            include_send_recv: false,
+            process_tracking: false,
+            last_error: None,
+            metrics: NetworkMetricsSnapshot::default(),
+        }
+    }
 }
 
 impl FileCollectorStatus {

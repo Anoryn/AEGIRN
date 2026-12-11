@@ -140,7 +140,8 @@ impl FileCollectorConfig {
         // 两个采集器不得共用会话名：同名会话会被后启动者抢占。
         if self.session_name == DEFAULT_SESSION_NAME {
             return Err(USPError::Config(
-                "file_collector.session_name must differ from the process collector session".to_string(),
+                "file_collector.session_name must differ from the process collector session"
+                    .to_string(),
             ));
         }
         if !(64..=8_388_608).contains(&self.bridge_capacity) {
@@ -167,9 +168,236 @@ impl FileCollectorConfig {
     }
 }
 
+/// Windows 网络事件采集器配置（阶段 3 / M3-A）。
+pub const DEFAULT_NETWORK_SESSION_NAME: &str = "USP-NetworkCollector";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkCollectorConfig {
+    pub enabled: bool,
+    pub required: bool,
+    pub session_name: String,
+    /// TCP SEND/RECV 默认关闭；UDP 数据报不受此开关影响。
+    pub include_send_recv: bool,
+    pub bridge_capacity: usize,
+    pub resolve_process_instance: bool,
+    pub shutdown_timeout_ms: u64,
+}
+
+impl Default for NetworkCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            required: false,
+            session_name: DEFAULT_NETWORK_SESSION_NAME.to_string(),
+            include_send_recv: false,
+            bridge_capacity: 8_192,
+            resolve_process_instance: true,
+            shutdown_timeout_ms: 3_000,
+        }
+    }
+}
+
+impl NetworkCollectorConfig {
+    pub fn validate(&self) -> USPResult<()> {
+        if self.session_name.trim().is_empty() {
+            return Err(USPError::Config(
+                "network_collector.session_name must not be empty".to_string(),
+            ));
+        }
+        if self.session_name.len() > 200 {
+            return Err(USPError::Config(
+                "network_collector.session_name must be shorter than 200 bytes".to_string(),
+            ));
+        }
+        if self.session_name == DEFAULT_SESSION_NAME
+            || self.session_name == DEFAULT_FILE_SESSION_NAME
+        {
+            return Err(USPError::Config(
+                "network_collector.session_name must differ from process/file collector sessions"
+                    .to_string(),
+            ));
+        }
+        if !(64..=8_388_608).contains(&self.bridge_capacity) {
+            return Err(USPError::Config(
+                "network_collector.bridge_capacity must be in 64..=8388608".to_string(),
+            ));
+        }
+        if !(100..=120_000).contains(&self.shutdown_timeout_ms) {
+            return Err(USPError::Config(
+                "network_collector.shutdown_timeout_ms must be in 100..=120000".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// DNS 采集器 ETW 会话默认名称。
+pub const DEFAULT_DNS_SESSION_NAME: &str = "USP-DnsCollector";
+
+/// Windows DNS 查询采集器配置（阶段 3 / M3-B）。
+///
+/// 默认**关闭**：DNS 查询名属于敏感元数据，是否采集由部署方显式决定。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DnsCollectorConfig {
+    /// 是否启用 DNS 查询采集。
+    pub enabled: bool,
+    /// 启动失败是否阻断整个服务。默认 `false`：采集失败降级。
+    pub required: bool,
+    /// ETW 实时会话名称。变更会让旧会话成为孤儿，必须同时清理。
+    pub session_name: String,
+    /// 回调与分发任务之间的有界队列容量（原始事件数）。
+    pub bridge_capacity: usize,
+    /// 查询开始/结束的配对窗口（毫秒）。超时仍产出 `timeout` 事件，不丢事实。
+    pub pair_timeout_ms: u64,
+    /// 是否按 PID 关联进程实例（复用 M1 的进程实例追踪表）。
+    pub resolve_process_instance: bool,
+    /// 停止时等待分发任务排空队列的最长时间（毫秒）。
+    pub shutdown_timeout_ms: u64,
+}
+
+impl Default for DnsCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            required: false,
+            session_name: DEFAULT_DNS_SESSION_NAME.to_string(),
+            bridge_capacity: 4_096,
+            pair_timeout_ms: 5_000,
+            resolve_process_instance: true,
+            shutdown_timeout_ms: 3_000,
+        }
+    }
+}
+
+impl DnsCollectorConfig {
+    pub fn validate(&self) -> USPResult<()> {
+        if self.session_name.trim().is_empty() {
+            return Err(USPError::Config(
+                "dns_collector.session_name must not be empty".to_string(),
+            ));
+        }
+        if self.session_name.len() > 200 {
+            return Err(USPError::Config(
+                "dns_collector.session_name must be shorter than 200 bytes".to_string(),
+            ));
+        }
+        if [
+            DEFAULT_SESSION_NAME,
+            DEFAULT_FILE_SESSION_NAME,
+            DEFAULT_NETWORK_SESSION_NAME,
+        ]
+        .contains(&self.session_name.as_str())
+        {
+            return Err(USPError::Config(
+                "dns_collector.session_name must differ from the process/file/network collector sessions"
+                    .to_string(),
+            ));
+        }
+        if !(1..=1_000_000).contains(&self.bridge_capacity) {
+            return Err(USPError::Config(
+                "dns_collector.bridge_capacity must be in 1..=1000000".to_string(),
+            ));
+        }
+        if !(100..=60_000).contains(&self.pair_timeout_ms) {
+            return Err(USPError::Config(
+                "dns_collector.pair_timeout_ms must be in 100..=60000".to_string(),
+            ));
+        }
+        if !(100..=120_000).contains(&self.shutdown_timeout_ms) {
+            return Err(USPError::Config(
+                "dns_collector.shutdown_timeout_ms must be in 100..=120000".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dns_config_tests {
+    use super::*;
+
+    #[test]
+    fn dns_collector_defaults_are_valid_and_disabled() {
+        let config = DnsCollectorConfig::default();
+        config.validate().unwrap();
+        assert!(!config.enabled, "DNS 查询名属敏感元数据，默认关闭");
+        assert!(!config.required);
+        assert_eq!(config.session_name, DEFAULT_DNS_SESSION_NAME);
+        assert_eq!(config.bridge_capacity, 4_096);
+        assert_eq!(config.pair_timeout_ms, 5_000);
+        assert_eq!(config.shutdown_timeout_ms, 3_000);
+        assert!(config.resolve_process_instance);
+    }
+
+    #[test]
+    fn dns_collector_rejects_invalid_limits_and_shared_sessions() {
+        let mut config = DnsCollectorConfig::default();
+        config.session_name = " ".into();
+        assert!(config.validate().is_err());
+
+        for shared in [
+            DEFAULT_SESSION_NAME,
+            DEFAULT_FILE_SESSION_NAME,
+            DEFAULT_NETWORK_SESSION_NAME,
+        ] {
+            let mut config = DnsCollectorConfig::default();
+            config.session_name = shared.to_string();
+            assert!(config.validate().is_err(), "{shared} 不得复用");
+        }
+
+        let mut config = DnsCollectorConfig::default();
+        config.bridge_capacity = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = DnsCollectorConfig::default();
+        config.bridge_capacity = 1_000_001;
+        assert!(config.validate().is_err());
+
+        let mut config = DnsCollectorConfig::default();
+        config.pair_timeout_ms = 99;
+        assert!(config.validate().is_err());
+
+        let mut config = DnsCollectorConfig::default();
+        config.pair_timeout_ms = 60_001;
+        assert!(config.validate().is_err());
+
+        let mut config = DnsCollectorConfig::default();
+        config.shutdown_timeout_ms = 1;
+        assert!(config.validate().is_err());
+    }
+}
+
 #[cfg(test)]
 mod file_config_tests {
     use super::*;
+
+    #[test]
+    fn network_collector_defaults_are_valid_and_disabled() {
+        let config = NetworkCollectorConfig::default();
+        config.validate().unwrap();
+        assert!(!config.enabled);
+        assert!(!config.include_send_recv);
+        assert_eq!(config.bridge_capacity, 8192);
+        assert_eq!(config.shutdown_timeout_ms, 3000);
+    }
+
+    #[test]
+    fn network_collector_rejects_invalid_limits() {
+        let mut config = NetworkCollectorConfig::default();
+        config.session_name = " ".into();
+        assert!(config.validate().is_err());
+        config = NetworkCollectorConfig::default();
+        config.bridge_capacity = 8;
+        assert!(config.validate().is_err());
+        config = NetworkCollectorConfig::default();
+        config.shutdown_timeout_ms = 1;
+        assert!(config.validate().is_err());
+        config = NetworkCollectorConfig::default();
+        config.session_name = DEFAULT_FILE_SESSION_NAME.into();
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn file_collector_defaults_are_valid_and_conservative() {

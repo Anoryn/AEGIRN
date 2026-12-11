@@ -6,6 +6,12 @@ pub const KERNEL_PROCESS_PROVIDER: u128 = 0x22fb_2cd6_0e7b_422b_a0c7_2fad_1fd0_e
 /// `Microsoft-Windows-Kernel-File` 提供程序 GUID。
 pub const KERNEL_FILE_PROVIDER: u128 = 0xEDD0_8927_9CC4_4E65_B970_C256_0FB5_C289;
 
+/// `Microsoft-Windows-Kernel-Network` 提供程序 GUID。
+pub const KERNEL_NETWORK_PROVIDER: u128 = 0x7dd4_2a49_5329_4832_8dfd_43d9_7915_3a88;
+
+/// IPv4 + IPv6 关键字（本机实测 0x30 足够）。
+pub const NETWORK_KEYWORDS: u64 = 0x30;
+
 /// 进程关键字（`WINEVENT_KEYWORD_PROCESS`）。
 pub const PROCESS_KEYWORD: u64 = 0x10;
 

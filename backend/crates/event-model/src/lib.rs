@@ -11,8 +11,8 @@ pub mod sink;
 
 pub use model::{EventBatch, EventType, Severity, UnifiedEvent, SCHEMA_VERSION};
 pub use payloads::{
-    AlertPayload, ApiPayload, AuditPayload, DnsPayload, FileCollectorMetadata, FileOperation,
-    FilePayload, NetworkPayload, ProcessAction, ProcessCollectorMetadata, ProcessPayload,
-    SecurityPayload, SystemPayload,
+    AlertPayload, ApiPayload, AuditPayload, DnsCollectorMetadata, DnsPayload,
+    FileCollectorMetadata, FileOperation, FilePayload, NetworkCollectorMetadata, NetworkPayload,
+    ProcessAction, ProcessCollectorMetadata, ProcessPayload, SecurityPayload, SystemPayload,
 };
 pub use sink::{ConsumeOutcome, EventSink};
