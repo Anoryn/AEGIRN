@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use usp_app_common::USPResult;
-use usp_event_pipeline::EventProducer;
+use usp_event_pipeline::{EventProducer, Intake};
 
 use crate::dns_normalize::{DnsEventNormalizer, DnsEventSink, ResolvedDnsEvent};
 use crate::pipeline_sink::map_outcome;
@@ -14,16 +14,26 @@ use crate::sink::SubmitOutcome;
 
 /// 把 DNS 查询事件投递到既有流水线。
 pub struct DnsPipelineEventSink {
-    producer: EventProducer,
+    /// 出站句柄：共享队列（兼容路径）或采集器独立 lane（M4-B）。
+    intake: Intake,
     normalizer: DnsEventNormalizer,
 }
 
 impl DnsPipelineEventSink {
     pub fn new(producer: EventProducer, normalizer: DnsEventNormalizer) -> Self {
         Self {
-            producer,
+            intake: Intake::Shared(producer),
             normalizer,
         }
+    }
+
+    /// 用采集器独立队列构造（阶段 3 / M4-B 的生产路径）。
+    pub fn with_intake(intake: Intake, normalizer: DnsEventNormalizer) -> Self {
+        Self { intake, normalizer }
+    }
+
+    pub fn intake(&self) -> &Intake {
+        &self.intake
     }
 
     pub fn normalizer(&self) -> &DnsEventNormalizer {
@@ -35,7 +45,7 @@ impl DnsPipelineEventSink {
 impl DnsEventSink for DnsPipelineEventSink {
     async fn submit(&self, event: ResolvedDnsEvent) -> USPResult<SubmitOutcome> {
         let unified = self.normalizer.normalize(&event)?;
-        Ok(map_outcome(self.producer.send(unified).await))
+        Ok(map_outcome(self.intake.send(unified).await))
     }
 
     fn name(&self) -> &'static str {

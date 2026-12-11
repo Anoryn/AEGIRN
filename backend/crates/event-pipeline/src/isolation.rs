@@ -422,14 +422,23 @@ impl LaneSet {
         self.notify.clone()
     }
 
-    /// 取出接收端（只能取一次）。返回 (lane, 权重, 接收端)，顺序固定。
+    /// 取出接收端（只能取一次）。返回 (lane, 权重, 队列状态, 接收端)，顺序固定。
     /// 可见性限于本 crate：只有 M4-C 的持久化调度器可以消费 lane。
+    ///
+    /// 状态随接收端一起交出：出队方必须递减 `queue_len`，否则深度指标只增不减。
     #[allow(dead_code)]
-    pub(crate) fn take_receivers(&mut self) -> Vec<(CollectorLane, u32, Receiver<QueuedEvent>)> {
+    pub(crate) fn take_receivers(
+        &mut self,
+    ) -> Vec<(CollectorLane, u32, Arc<PipelineState>, Receiver<QueuedEvent>)> {
         let mut taken = Vec::with_capacity(self.lanes.len());
         for runtime in &mut self.lanes {
             if let Some(rx) = runtime.rx.take() {
-                taken.push((runtime.lane, runtime.weight, rx));
+                taken.push((
+                    runtime.lane,
+                    runtime.weight,
+                    runtime.state.clone(),
+                    rx,
+                ));
             }
         }
         taken
@@ -479,6 +488,30 @@ impl LaneSet {
             total_capacity: lanes.iter().map(|lane| lane.capacity).sum(),
             lanes,
         }
+    }
+
+    /// 采样视图所需的只读句柄：lane 标识、容量、权重与独立状态。
+    pub(crate) fn view_parts(
+        &self,
+    ) -> Vec<(
+        CollectorLane,
+        usize,
+        u32,
+        Arc<PipelineState>,
+        Arc<DropAudit>,
+    )> {
+        self.lanes
+            .iter()
+            .map(|runtime| {
+                (
+                    runtime.lane,
+                    runtime.capacity,
+                    runtime.weight,
+                    runtime.state.clone(),
+                    runtime.audit.clone(),
+                )
+            })
+            .collect()
     }
 
     /// 丢弃审计（按 lane 独立）。
@@ -688,9 +721,9 @@ mod tests {
         assert!(lanes.depths().iter().all(|depth| *depth == 0));
 
         producer.send(event(EventType::File, 1)).await;
-        let (lane, weight, rx) = receivers
+        let (lane, weight, _state, rx) = receivers
             .iter_mut()
-            .find(|(lane, _, _)| *lane == CollectorLane::File)
+            .find(|(entry, _, _, _)| *entry == CollectorLane::File)
             .unwrap();
         assert_eq!(*lane, CollectorLane::File);
         assert_eq!(*weight, 1);

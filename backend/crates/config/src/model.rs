@@ -3,6 +3,7 @@ use usp_app_common::{USPError, USPResult};
 use usp_collector_core::{
     DnsCollectorConfig, FileCollectorConfig, NetworkCollectorConfig, ProcessCollectorConfig,
 };
+use usp_event_pipeline::IsolationConfig;
 
 /// 应用总配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +24,9 @@ pub struct AppConfig {
     pub network_collector: NetworkCollectorConfig,
     /// Windows DNS 查询采集器配置（阶段 3 / M3-B）。缺省即为默认值（默认关闭）。
     pub dns_collector: DnsCollectorConfig,
+    /// 采集器独立队列与持久化调度配置（阶段 3 / M4）。缺省即为默认值，
+    /// 旧配置文件中没有该字段时按默认值运行，不需要迁移。
+    pub isolation: IsolationConfig,
 }
 
 impl Default for AppConfig {
@@ -38,6 +42,7 @@ impl Default for AppConfig {
             file_collector: FileCollectorConfig::default(),
             network_collector: NetworkCollectorConfig::default(),
             dns_collector: DnsCollectorConfig::default(),
+            isolation: IsolationConfig::default(),
         }
     }
 }
@@ -55,6 +60,7 @@ impl AppConfig {
         self.file_collector.validate()?;
         self.network_collector.validate()?;
         self.dns_collector.validate()?;
+        self.isolation.validate()?;
         Ok(())
     }
 }
@@ -374,6 +380,39 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.file_collector.session_name = cfg.collector.session_name.clone();
         assert_eq!(cfg.validate().unwrap_err().code(), "E_CONFIG");
+    }
+
+    #[test]
+    fn isolation_defaults_are_part_of_the_app_config() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.isolation.file.capacity, 32_768);
+        assert_eq!(cfg.isolation.file.weight, 2);
+        assert_eq!(cfg.isolation.process.weight, 3);
+        assert_eq!(cfg.isolation.scheduler.batch_size, 500);
+        assert!(cfg.isolation.total_capacity() < 100_000);
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["isolation"]["network"]["capacity"], 16_384);
+        assert_eq!(json["isolation"]["scheduler"]["max_wait_ms"], 100);
+    }
+
+    #[test]
+    fn invalid_isolation_config_fails_app_validation() {
+        let mut cfg = AppConfig::default();
+        cfg.isolation.file.capacity = 10;
+        assert_eq!(cfg.validate().unwrap_err().code(), "E_CONFIG");
+
+        let mut cfg = AppConfig::default();
+        cfg.isolation.scheduler.batch_size = 0;
+        assert_eq!(cfg.validate().unwrap_err().code(), "E_CONFIG");
+    }
+
+    #[test]
+    fn legacy_config_without_isolation_keeps_working() {
+        // 旧配置文件没有 isolation 字段：必须按默认值加载，不得报错或静默覆盖其他字段。
+        let cfg: AppConfig = serde_json::from_str(r#"{"server":{"port":9090}}"#).unwrap();
+        assert_eq!(cfg.server.port, 9090);
+        assert_eq!(cfg.isolation.dns.capacity, 8_192);
+        cfg.validate().unwrap();
     }
 
     #[test]

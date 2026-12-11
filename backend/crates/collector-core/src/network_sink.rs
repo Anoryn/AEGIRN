@@ -2,23 +2,33 @@
 
 use async_trait::async_trait;
 use usp_app_common::USPResult;
-use usp_event_pipeline::EventProducer;
+use usp_event_pipeline::{EventProducer, Intake};
 
 use crate::network_normalize::{NetworkEventNormalizer, ResolvedNetworkEvent};
 use crate::pipeline_sink::map_outcome;
 use crate::sink::SubmitOutcome;
 
 pub struct NetworkPipelineEventSink {
-    producer: EventProducer,
+    /// 出站句柄：共享队列（兼容路径）或采集器独立 lane（M4-B）。
+    intake: Intake,
     normalizer: NetworkEventNormalizer,
 }
 
 impl NetworkPipelineEventSink {
     pub fn new(producer: EventProducer, normalizer: NetworkEventNormalizer) -> Self {
         Self {
-            producer,
+            intake: Intake::Shared(producer),
             normalizer,
         }
+    }
+
+    /// 用采集器独立队列构造（阶段 3 / M4-B 的生产路径）。
+    pub fn with_intake(intake: Intake, normalizer: NetworkEventNormalizer) -> Self {
+        Self { intake, normalizer }
+    }
+
+    pub fn intake(&self) -> &Intake {
+        &self.intake
     }
 
     pub fn normalizer(&self) -> &NetworkEventNormalizer {
@@ -30,7 +40,7 @@ impl NetworkPipelineEventSink {
 impl NetworkEventSink for NetworkPipelineEventSink {
     async fn submit(&self, event: ResolvedNetworkEvent) -> USPResult<SubmitOutcome> {
         let unified = self.normalizer.build(&event)?;
-        Ok(map_outcome(self.producer.send(unified).await))
+        Ok(map_outcome(self.intake.send(unified).await))
     }
 
     fn name(&self) -> &'static str {

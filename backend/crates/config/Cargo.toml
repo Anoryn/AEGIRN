@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 usp-app-common.workspace = true
 usp-collector-core.workspace = true
+usp-event-pipeline.workspace = true
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true

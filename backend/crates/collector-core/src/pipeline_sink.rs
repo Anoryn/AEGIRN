@@ -7,27 +7,33 @@
 use async_trait::async_trait;
 use usp_app_common::USPResult;
 use usp_event_pipeline::backpressure::SendOutcome;
-use usp_event_pipeline::EventProducer;
+use usp_event_pipeline::{EventProducer, Intake};
 
 use crate::normalize::ProcessEventNormalizer;
 use crate::sink::{ResolvedEvent, ResolvedEventSink, SubmitOutcome};
 
 /// 事件流水线接收器。
 pub struct PipelineEventSink {
-    producer: EventProducer,
+    /// 出站句柄：共享队列（兼容路径）或采集器独立 lane（M4-B）。
+    intake: Intake,
     normalizer: ProcessEventNormalizer,
 }
 
 impl PipelineEventSink {
     pub fn new(producer: EventProducer, normalizer: ProcessEventNormalizer) -> Self {
         Self {
-            producer,
+            intake: Intake::Shared(producer),
             normalizer,
         }
     }
 
-    pub fn producer(&self) -> &EventProducer {
-        &self.producer
+    /// 用采集器独立队列构造（阶段 3 / M4-B 的生产路径）。
+    pub fn with_intake(intake: Intake, normalizer: ProcessEventNormalizer) -> Self {
+        Self { intake, normalizer }
+    }
+
+    pub fn intake(&self) -> &Intake {
+        &self.intake
     }
 
     pub fn normalizer(&self) -> &ProcessEventNormalizer {
@@ -49,7 +55,7 @@ pub fn map_outcome(outcome: SendOutcome) -> SubmitOutcome {
 impl ResolvedEventSink for PipelineEventSink {
     async fn submit(&self, event: ResolvedEvent) -> USPResult<SubmitOutcome> {
         let unified = self.normalizer.build(&event)?;
-        Ok(map_outcome(self.producer.send(unified).await))
+        Ok(map_outcome(self.intake.send(unified).await))
     }
 
     fn name(&self) -> &'static str {

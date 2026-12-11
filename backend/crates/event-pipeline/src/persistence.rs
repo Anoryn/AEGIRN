@@ -115,6 +115,148 @@ struct SchedulerCounters {
     persist: LatencyHistogram,
 }
 
+/// 单条 lane 的快照构造（`LaneSet` 与 `PipelineView` 共用，避免两处口径漂移）。
+fn lane_health_of(
+    lane: CollectorLane,
+    capacity: usize,
+    weight: u32,
+    state: &crate::health::PipelineState,
+) -> crate::isolation::LaneHealth {
+    use crate::isolation::LaneHealth;
+    use crate::queue::{depth_of, utilization_of};
+    LaneHealth {
+        lane: lane.as_str().to_string(),
+        depth: depth_of(state),
+        capacity,
+        weight,
+        utilization_pct: utilization_of(state, capacity),
+        watermark: state.watermark.current().as_str().to_string(),
+        received: state.received.load(Relaxed),
+        enqueued: state.enqueued.load(Relaxed),
+        dropped: state.dropped.load(Relaxed),
+        protection_failures: state.protection_failures.load(Relaxed),
+        backpressure: state.watermark.metrics(),
+    }
+}
+
+fn isolation_health_of(lanes: Vec<crate::isolation::LaneHealth>) -> IsolationHealth {
+    IsolationHealth {
+        total_depth: lanes.iter().map(|lane| lane.depth).sum(),
+        total_capacity: lanes.iter().map(|lane| lane.capacity).sum(),
+        lanes,
+    }
+}
+
+/// 采样视图：只持有 `Arc` 引用，读取不加锁、不阻塞采集与调度。
+#[derive(Clone)]
+pub struct PipelineView {
+    lanes: Vec<(
+        CollectorLane,
+        usize,
+        u32,
+        Arc<crate::health::PipelineState>,
+        Arc<crate::backpressure::DropAudit>,
+    )>,
+    lane_counters: Vec<(CollectorLane, Arc<LaneCounters>)>,
+    counters: Option<Arc<SchedulerCounters>>,
+    running: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for PipelineView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelineView")
+            .field("lanes", &self.lanes.len())
+            .field("scheduler", &self.counters.is_some())
+            .finish()
+    }
+}
+
+impl PipelineView {
+    pub fn health(&self) -> IsolationHealth {
+        isolation_health_of(
+            self.lanes
+                .iter()
+                .map(|(lane, capacity, weight, state, _audit)| {
+                    lane_health_of(*lane, *capacity, *weight, state)
+                })
+                .collect(),
+        )
+    }
+
+    pub fn metrics(&self) -> Option<SchedulerMetrics> {
+        self.counters
+            .as_ref()
+            .map(|counters| counters.snapshot(&self.lane_counters(), self.running.load(Relaxed)))
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.counters.is_some() && self.running.load(Relaxed)
+    }
+
+    /// 四条 lane 的丢弃原因/级别分布合计。`None` 表示没有隔离队列。
+    pub fn drop_totals(&self) -> Option<crate::backpressure::DropTotals> {
+        use std::collections::HashMap;
+        if self.lanes.is_empty() {
+            return None;
+        }
+        let mut by_reason: HashMap<crate::backpressure::DropReason, u64> = HashMap::new();
+        let mut by_severity: HashMap<&'static str, u64> = HashMap::new();
+        for (_, _, _, _, audit) in &self.lanes {
+            let totals = audit.totals();
+            for (reason, count) in totals.by_reason {
+                *by_reason.entry(reason).or_insert(0) += count;
+            }
+            for (severity, count) in totals.by_severity {
+                *by_severity.entry(severity).or_insert(0) += count;
+            }
+        }
+        Some(crate::backpressure::DropTotals {
+            by_reason,
+            by_severity,
+        })
+    }
+
+    fn lane_counters(&self) -> Vec<(CollectorLane, Arc<LaneCounters>)> {
+        self.lane_counters.clone()
+    }
+}
+
+impl SchedulerCounters {
+    fn snapshot(
+        &self,
+        lanes: &[(CollectorLane, Arc<LaneCounters>)],
+        running: bool,
+    ) -> SchedulerMetrics {
+        let batches = self.batches.load(Relaxed);
+        let persisted = self.events_persisted.load(Relaxed);
+        SchedulerMetrics {
+            running,
+            batches,
+            events_picked: self.events_picked.load(Relaxed),
+            events_staged: self.events_staged.load(Relaxed),
+            events_persisted: persisted,
+            events_filtered: self.events_filtered.load(Relaxed),
+            events_quarantined: self.events_quarantined.load(Relaxed),
+            persist_failures: self.persist_failures.load(Relaxed),
+            last_batch_size: self.last_batch_size.load(Relaxed) as usize,
+            average_batch_size: (batches > 0).then(|| persisted as f64 / batches as f64),
+            last_wait_ms: self.last_wait_us.load(Relaxed) / 1_000,
+            batch_wait: self.wait.snapshot(),
+            persist_latency: self.persist.snapshot(),
+            pending_batches: self.pending_batches.load(Relaxed),
+            lanes: lanes
+                .iter()
+                .map(|(lane, counters)| LanePersistMetrics {
+                    lane: lane.as_str().to_string(),
+                    persisted: counters.persisted.load(Relaxed),
+                    persist_failures: counters.failures.load(Relaxed),
+                    persist_latency: counters.latency.snapshot(),
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct LaneCounters {
     persisted: AtomicU64,
@@ -126,6 +268,8 @@ struct LaneReader {
     lane: CollectorLane,
     weight: u32,
     rx: Receiver<QueuedEvent>,
+    /// 与生产者共享的队列状态：出队时递减 `queue_len`，保证深度指标真实。
+    state: Arc<crate::health::PipelineState>,
     counters: Arc<LaneCounters>,
 }
 
@@ -160,7 +304,12 @@ pub struct PersistenceScheduler {
 impl PersistenceScheduler {
     pub(crate) fn new(
         isolation: &IsolationConfig,
-        receivers: Vec<(CollectorLane, u32, Receiver<QueuedEvent>)>,
+        receivers: Vec<(
+            CollectorLane,
+            u32,
+            Arc<crate::health::PipelineState>,
+            Receiver<QueuedEvent>,
+        )>,
         preprocessor: Arc<dyn EventPreprocessor>,
         sink: Arc<dyn BatchEventSink>,
         notify: Arc<Notify>,
@@ -172,11 +321,12 @@ impl PersistenceScheduler {
             ));
         }
         let mut readers = Vec::with_capacity(receivers.len());
-        for (lane, weight, rx) in receivers {
+        for (lane, weight, state, rx) in receivers {
             readers.push(LaneReader {
                 lane,
                 weight,
                 rx,
+                state,
                 counters: Arc::new(LaneCounters::default()),
             });
         }
@@ -319,6 +469,8 @@ impl PersistenceScheduler {
                     }
                     match reader.rx.try_recv() {
                         Ok(queued) => {
+                            // 出队即从深度中扣除（与旧消费者循环的行为一致）。
+                            reader.state.queue_len.fetch_sub(1, Relaxed);
                             batch.push(PendingEvent {
                                 lane: reader.lane,
                                 event: queued.event,
@@ -515,34 +667,20 @@ pub struct PersistenceHandle {
 
 impl PersistenceHandle {
     pub fn metrics(&self) -> SchedulerMetrics {
-        let batches = self.counters.batches.load(Relaxed);
-        let persisted = self.counters.events_persisted.load(Relaxed);
-        SchedulerMetrics {
-            running: self.running.load(Relaxed),
-            batches,
-            events_picked: self.counters.events_picked.load(Relaxed),
-            events_staged: self.counters.events_staged.load(Relaxed),
-            events_persisted: persisted,
-            events_filtered: self.counters.events_filtered.load(Relaxed),
-            events_quarantined: self.counters.events_quarantined.load(Relaxed),
-            persist_failures: self.counters.persist_failures.load(Relaxed),
-            last_batch_size: self.counters.last_batch_size.load(Relaxed) as usize,
-            average_batch_size: (batches > 0).then(|| persisted as f64 / batches as f64),
-            last_wait_ms: self.counters.last_wait_us.load(Relaxed) / 1_000,
-            batch_wait: self.counters.wait.snapshot(),
-            persist_latency: self.counters.persist.snapshot(),
-            pending_batches: self.counters.pending_batches.load(Relaxed),
-            lanes: self
-                .lanes
-                .iter()
-                .map(|(lane, counters)| LanePersistMetrics {
-                    lane: lane.as_str().to_string(),
-                    persisted: counters.persisted.load(Relaxed),
-                    persist_failures: counters.failures.load(Relaxed),
-                    persist_latency: counters.latency.snapshot(),
-                })
-                .collect(),
-        }
+        self.counters.snapshot(&self.lanes, self.running.load(Relaxed))
+    }
+
+    /// 供 `IsolatedPipeline::view` 构造无锁采样视图。
+    fn counters(&self) -> Arc<SchedulerCounters> {
+        self.counters.clone()
+    }
+
+    fn running_flag(&self) -> Arc<AtomicBool> {
+        self.running.clone()
+    }
+
+    fn lane_counters(&self) -> Vec<(CollectorLane, Arc<LaneCounters>)> {
+        self.lanes.clone()
     }
 
     pub fn is_running(&self) -> bool {
@@ -629,6 +767,28 @@ impl IsolatedPipeline {
 
     pub fn health(&self) -> IsolationHealth {
         self.lanes.health()
+    }
+
+    /// 无锁采样视图：`Arc` 克隆，读指标不加锁、不阻塞采集或调度。
+    pub fn view(&self) -> PipelineView {
+        let (counters, running, lane_counters) = match self.handle.as_ref() {
+            Some(handle) => (
+                Some(handle.counters()),
+                handle.running_flag(),
+                handle.lane_counters(),
+            ),
+            None => (
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Vec::new(),
+            ),
+        };
+        PipelineView {
+            lanes: self.lanes.view_parts(),
+            lane_counters,
+            counters,
+            running,
+        }
     }
 
     pub fn metrics(&self) -> Option<SchedulerMetrics> {

@@ -12,6 +12,7 @@ use usp_collector_core::{
     DnsEventNormalizer, DnsPipelineEventSink, FileEventNormalizer, FilePipelineEventSink,
     NetworkEventNormalizer, NetworkPipelineEventSink, PipelineEventSink, ProcessEventNormalizer,
 };
+use usp_event_pipeline::CollectorLane;
 use usp_collector_windows::{
     WindowsDnsCollector, WindowsFileCollector, WindowsNetworkCollector, WindowsProcessCollector,
 };
@@ -152,10 +153,10 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
     let mut collector: Option<Arc<Mutex<WindowsProcessCollector>>> = None;
     let mut collector_health: Option<JoinHandle<()>> = None;
     if config.collector.enabled {
-        match monitor.producer() {
-            Some(producer) => {
-                let sink = Arc::new(PipelineEventSink::new(
-                    producer,
+        match monitor.intake(CollectorLane::Process) {
+            Some(intake) => {
+                let sink = Arc::new(PipelineEventSink::with_intake(
+                    intake,
                     ProcessEventNormalizer::new(device_id),
                 ));
                 let mut instance = WindowsProcessCollector::new(config.collector.clone(), sink);
@@ -213,10 +214,10 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
     let mut file_collector: Option<Arc<Mutex<WindowsFileCollector>>> = None;
     let mut file_collector_health: Option<JoinHandle<()>> = None;
     if config.file_collector.enabled {
-        match monitor.producer() {
-            Some(producer) => {
-                let sink = Arc::new(FilePipelineEventSink::new(
-                    producer,
+        match monitor.intake(CollectorLane::File) {
+            Some(intake) => {
+                let sink = Arc::new(FilePipelineEventSink::with_intake(
+                    intake,
                     FileEventNormalizer::new(device_id),
                 ));
                 let tracker = match collector.as_ref() {
@@ -288,10 +289,10 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
     let mut network_collector: Option<Arc<Mutex<WindowsNetworkCollector>>> = None;
     let mut network_collector_health: Option<JoinHandle<()>> = None;
     if config.network_collector.enabled {
-        match monitor.producer() {
-            Some(producer) => {
-                let sink = Arc::new(NetworkPipelineEventSink::new(
-                    producer,
+        match monitor.intake(CollectorLane::Network) {
+            Some(intake) => {
+                let sink = Arc::new(NetworkPipelineEventSink::with_intake(
+                    intake,
                     NetworkEventNormalizer::new(device_id),
                 ));
                 let tracker = shared_tracker(&collector, "network").await;
@@ -351,10 +352,10 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
     let mut dns_collector: Option<Arc<Mutex<WindowsDnsCollector>>> = None;
     let mut dns_collector_health: Option<JoinHandle<()>> = None;
     if config.dns_collector.enabled {
-        match monitor.producer() {
-            Some(producer) => {
-                let sink = Arc::new(DnsPipelineEventSink::new(
-                    producer,
+        match monitor.intake(CollectorLane::Dns) {
+            Some(intake) => {
+                let sink = Arc::new(DnsPipelineEventSink::with_intake(
+                    intake,
                     DnsEventNormalizer::new(device_id),
                 ));
                 let tracker = shared_tracker(&collector, "dns").await;

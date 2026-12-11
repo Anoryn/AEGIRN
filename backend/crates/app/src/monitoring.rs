@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,10 +14,13 @@ use usp_app_common::USPResult;
 use usp_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
 use usp_event_pipeline::processing::ProcessingSink;
 use usp_event_pipeline::{
-    DedupConfig, DedupPolicy, EventProducer, PipelineConfig, PipelineManager, PipelineState,
+    BatchEventSink, CollectorLane, DedupConfig, DedupPolicy, Intake, IsolatedPipeline,
+    PipelineConfig, PipelineView,
 };
-use usp_storage::wal::{BatchSink, WalManager, WalMetrics, WalSink};
-use usp_storage::{BatchWriter, Database, DatabaseMetrics, FlushPolicy, WalConfig};
+use usp_storage::wal::{
+    BatchSink, BatchSinkMetrics, WalBatchSink, WalManager, WalMetrics, WalOnlyBatchSink,
+};
+use usp_storage::{BatchWriter, BatchWriterConfig, Database, DatabaseMetrics, FlushPolicy, WalConfig};
 
 /// 流水线去重配置。
 ///
@@ -43,14 +46,26 @@ fn processing_dedup_config() -> DedupConfig {
     config
 }
 
-struct Ingestion {
-    config: PipelineConfig,
-    producer: EventProducer,
-    state: Arc<PipelineState>,
+/// 批量持久化的两种形态（有库/无库），只用于读取落盘侧指标。
+#[derive(Clone)]
+enum BatchSinkHandle {
+    Database(Arc<WalBatchSink>),
+    WalOnly(Arc<WalOnlyBatchSink>),
+}
+
+impl BatchSinkHandle {
+    fn metrics(&self) -> BatchSinkMetrics {
+        match self {
+            Self::Database(sink) => sink.metrics(),
+            Self::WalOnly(sink) => sink.metrics(),
+        }
+    }
 }
 
 struct Sources {
-    intake: Option<Ingestion>,
+    /// 无锁采样视图：四条 lane 的深度/丢弃/水位 + 调度器计数器。
+    intake: Option<PipelineView>,
+    batch_sink: Option<BatchSinkHandle>,
     stages: Option<Arc<ProcessingSink>>,
     wal: Option<Arc<WalManager>>,
     database: Option<Arc<Database>>,
@@ -61,7 +76,7 @@ struct Sources {
 }
 
 pub struct RuntimeMonitor {
-    pipeline: Option<PipelineManager>,
+    pipeline: Option<IsolatedPipeline>,
     sources: Arc<Sources>,
     snapshots: watch::Sender<Option<Arc<MonitoringSnapshot>>>,
     sampler: JoinHandle<()>,
@@ -97,41 +112,59 @@ impl RuntimeMonitor {
             }
         };
 
-        let mut pipeline = None;
+        let mut pipeline: Option<IsolatedPipeline> = None;
         let mut intake = None;
+        let mut batch_sink_handle = None;
         let mut stages = None;
         let mut writer = None;
         let mut batch = None;
         if let Some(wal) = wal.as_ref() {
-            let sink = match database.as_ref() {
-                Some(db) => {
-                    let batch_writer = Arc::new(BatchWriter::new(Default::default())?);
-                    let batch_sink = Arc::new(BatchSink::new(
-                        db.clone(),
-                        batch_writer.clone(),
-                        wal.clone(),
-                    ));
-                    writer = Some(batch_writer);
-                    batch = Some(batch_sink.clone());
-                    WalSink::with_next(wal.clone(), Arc::new(AtomicU64::new(0)), batch_sink)
-                }
-                None => WalSink::new(wal.clone()),
+            // MySQL 批量写入器的批次上限与调度器一致：调度器产出的批次必须能被
+            // `write_batch` 接受（它拒绝超过自身 batch_size 的批次）。
+            let writer_config = BatchWriterConfig {
+                batch_size: config.isolation.scheduler.batch_size,
+                ..Default::default()
             };
-            let processing = Arc::new(ProcessingSink::new(
+            let (sink, handle): (Arc<dyn BatchEventSink>, BatchSinkHandle) =
+                match database.as_ref() {
+                    Some(db) => {
+                        let batch_writer = Arc::new(BatchWriter::new(writer_config)?);
+                        let batch_sink = Arc::new(BatchSink::new(
+                            db.clone(),
+                            batch_writer.clone(),
+                            wal.clone(),
+                        ));
+                        writer = Some(batch_writer.clone());
+                        batch = Some(batch_sink.clone());
+                        let wal_batch = Arc::new(WalBatchSink::new(
+                            db.clone(),
+                            batch_writer,
+                            wal.clone(),
+                        ));
+                        (wal_batch.clone(), BatchSinkHandle::Database(wal_batch))
+                    }
+                    None => {
+                        let wal_only = Arc::new(WalOnlyBatchSink::new(wal.clone()));
+                        (wal_only.clone(), BatchSinkHandle::WalOnly(wal_only))
+                    }
+                };
+            let processing = Arc::new(ProcessingSink::staged(
                 Default::default(),
                 Default::default(),
                 processing_dedup_config(),
-                Arc::new(sink),
             )?);
             let pipeline_config = PipelineConfig::default();
-            let mut manager = PipelineManager::new(pipeline_config.clone(), processing.clone())?;
-            let producer = manager.start().await?.producer;
-            intake = Some(Ingestion {
-                config: pipeline_config,
-                producer,
-                state: manager.state(),
-            });
-            pipeline = Some(manager);
+            let preprocessor: Arc<dyn usp_event_pipeline::EventPreprocessor> = processing.clone();
+            let mut isolated = IsolatedPipeline::with_backpressure(
+                config.isolation.clone(),
+                pipeline_config.backpressure.clone(),
+                preprocessor,
+                sink,
+            )?;
+            isolated.start()?;
+            intake = Some(isolated.view());
+            batch_sink_handle = Some(handle);
+            pipeline = Some(isolated);
             stages = Some(processing);
         }
         let recovering = replay_report.as_ref().is_some_and(|report| {
@@ -148,6 +181,7 @@ impl RuntimeMonitor {
         let recovering = recovering && batch.is_some();
         let sources = Arc::new(Sources {
             intake,
+            batch_sink: batch_sink_handle,
             stages,
             wal,
             database,
@@ -207,16 +241,15 @@ impl RuntimeMonitor {
         ))
     }
 
-    /// 流水线生产者句柄（阶段 3 / M1：采集器的唯一出站通道）。
+    /// 采集器出站句柄（阶段 3 / M4-B：每条 lane 一条独立有界队列）。
     ///
     /// 返回 `None` 表示流水线未启动（WAL 不可用等降级场景）：此时采集器不得启动，
-    /// 否则事件无处投递。拿到句柄的一方只能通过 `EventProducer::send` 投递，
+    /// 否则事件无处投递。拿到句柄的一方只能通过 `Intake::send` 投递，
     /// 不得绕开流水线直接写库、写 WAL 或写仓储。
-    pub fn producer(&self) -> Option<EventProducer> {
-        self.sources
-            .intake
+    pub fn intake(&self, lane: CollectorLane) -> Option<Intake> {
+        self.pipeline
             .as_ref()
-            .map(|intake| intake.producer.clone())
+            .map(|pipeline| Intake::Lane(pipeline.producer(lane)))
     }
 
     pub async fn shutdown(mut self) {
@@ -291,21 +324,21 @@ async fn sample(
         };
         let (database, wal) = tokio::join!(pool_probe, wal_probe);
         let now = Instant::now();
-        let queue = sources.intake.as_ref().map(|intake| {
-            intake
-                .state
-                .snapshot(intake.config.queue_capacity, &intake.config.backpressure)
-        });
+        // 隔离快照：四条 lane 的深度/丢弃/水位 + 调度器与批量落盘计数。
+        let isolation = sources.intake.as_ref().map(PipelineView::health);
+        let scheduler = sources.intake.as_ref().and_then(PipelineView::metrics);
+        // `queue` 保持旧字段语义：四条 lane 的聚合，仅供总览。
+        let queue = isolation.as_ref().map(|health| health.aggregate());
         let metrics = PipelineMetrics {
             sampled_at: Utc::now(),
+            isolation,
+            scheduler,
+            batch: sources.batch_sink.as_ref().map(BatchSinkHandle::metrics),
             event_received_per_second: queue
                 .as_ref()
                 .and_then(|queue| window.rate(now, queue.received)),
             queue,
-            drops: sources
-                .intake
-                .as_ref()
-                .map(|intake| intake.producer.audit().totals()),
+            drops: sources.intake.as_ref().and_then(PipelineView::drop_totals),
             processing: sources.stages.as_ref().map(|stages| stages.metrics()),
             wal,
             database,
@@ -320,7 +353,7 @@ async fn sample(
             sources
                 .intake
                 .as_ref()
-                .is_none_or(|intake| intake.producer.is_closed()),
+                .is_none_or(|intake| !intake.is_running()),
         );
         let prior_error = publisher
             .borrow()
@@ -472,10 +505,12 @@ mod tests {
         let (monitor, mut snapshots) = RuntimeMonitor::start(&config, &paths, Some(db.clone()))
             .await
             .unwrap();
-        let producer = monitor.producer().expect("pipeline producer");
+        let intake = monitor
+            .intake(CollectorLane::Process)
+            .expect("process lane intake");
 
-        let sink = Arc::new(PipelineEventSink::new(
-            producer.clone(),
+        let sink = Arc::new(PipelineEventSink::with_intake(
+            intake.clone(),
             ProcessEventNormalizer::new(device),
         ));
         let mut collector = WindowsProcessCollector::new(config.collector.clone(), sink);
@@ -603,8 +638,8 @@ mod tests {
         );
 
         // 5) 重启（同一会话名、同一设备标识）后重新采集。
-        let sink = Arc::new(PipelineEventSink::new(
-            producer,
+        let sink = Arc::new(PipelineEventSink::with_intake(
+            intake,
             ProcessEventNormalizer::new(device),
         ));
         let mut restarted = WindowsProcessCollector::new(config.collector.clone(), sink);
@@ -804,11 +839,13 @@ mod tests {
         let (monitor, mut snapshots) = RuntimeMonitor::start(&config, &paths, Some(db.clone()))
             .await
             .unwrap();
-        let producer = monitor.producer().expect("pipeline producer");
+        let intake = monitor
+            .intake(CollectorLane::Process)
+            .expect("process lane intake");
 
         // 进程采集器提供实例追踪表，文件事件据此归因（不是只记 PID）。
-        let process_sink = Arc::new(PipelineEventSink::new(
-            producer.clone(),
+        let process_sink = Arc::new(PipelineEventSink::with_intake(
+            intake.clone(),
             ProcessEventNormalizer::new(device),
         ));
         let mut process_collector =
@@ -824,8 +861,11 @@ mod tests {
             return;
         }
 
-        let file_sink = Arc::new(FilePipelineEventSink::new(
-            producer.clone(),
+        let file_intake = monitor
+            .intake(CollectorLane::File)
+            .expect("file lane intake");
+        let file_sink = Arc::new(FilePipelineEventSink::with_intake(
+            file_intake,
             FileEventNormalizer::new(device),
         ));
         let mut file_collector = WindowsFileCollector::new(
@@ -1218,8 +1258,8 @@ mod tests {
         );
 
         // 11) 重启（同一会话名、同一设备标识）后重新采集。
-        let file_sink = Arc::new(FilePipelineEventSink::new(
-            producer,
+        let file_sink = Arc::new(FilePipelineEventSink::with_intake(
+            intake,
             FileEventNormalizer::new(device),
         ));
         let mut restarted = WindowsFileCollector::new(
@@ -1414,9 +1454,11 @@ mod tests {
         let (monitor, _snapshots) = RuntimeMonitor::start(&config, &paths, Some(db.clone()))
             .await
             .unwrap();
-        let producer = monitor.producer().expect("pipeline producer");
-        let file_sink = Arc::new(FilePipelineEventSink::new(
-            producer,
+        let intake = monitor
+            .intake(CollectorLane::Process)
+            .expect("process lane intake");
+        let file_sink = Arc::new(FilePipelineEventSink::with_intake(
+            intake,
             FileEventNormalizer::new(device),
         ));
         let mut collector = WindowsFileCollector::new(config.file_collector.clone(), file_sink, None);
@@ -1517,7 +1559,9 @@ mod tests {
             Severity::High,
             serde_json::json!({}),
         );
-        let producer = &monitor.sources.intake.as_ref().unwrap().producer;
+        let producer = monitor
+            .intake(CollectorLane::Process)
+            .expect("process lane intake");
         assert!(producer.send(event).await.is_accepted());
         let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1546,18 +1590,22 @@ mod tests {
                 .event_persisted,
             1
         );
-        assert_eq!(
-            snapshot
-                .metrics
-                .persistence
-                .as_ref()
-                .unwrap()
-                .event_processing_latency
-                .as_ref()
-                .unwrap()
-                .count,
-            1
-        );
+        // M4-C：在线持久化走批量调度器，单事件路径的延迟直方图不再被写入。
+        // 这里断言批量链路的真实事实：调度器落盘 1 条、批量适配器写入 1 行。
+        let scheduler = snapshot.metrics.scheduler.as_ref().unwrap();
+        assert_eq!(scheduler.events_persisted, 1);
+        assert_eq!(scheduler.batches, 1);
+        assert!(scheduler.persist_latency.is_some(), "batch latency recorded");
+        assert_eq!(snapshot.metrics.batch.as_ref().unwrap().persisted, 1);
+        let isolation = snapshot.metrics.isolation.as_ref().unwrap();
+        assert_eq!(isolation.lanes.len(), 4);
+        assert_eq!(isolation.total_depth, 0, "queue drained after persist");
+        let process_lane = scheduler
+            .lanes
+            .iter()
+            .find(|lane| lane.lane == "process")
+            .expect("process lane metrics");
+        assert_eq!(process_lane.persisted, 1);
 
         db.close().await;
         let unavailable = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1614,7 +1662,9 @@ mod tests {
             Severity::High,
             serde_json::json!({}),
         );
-        let producer = &monitor.sources.intake.as_ref().unwrap().producer;
+        let producer = monitor
+            .intake(CollectorLane::Process)
+            .expect("process lane intake");
         assert!(producer.send(event).await.is_accepted());
         let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1870,11 +1920,13 @@ mod tests {
         let (monitor, mut snapshots) = RuntimeMonitor::start(&config, &paths, Some(db.clone()))
             .await
             .unwrap();
-        let producer = monitor.producer().expect("pipeline producer");
+        let intake = monitor
+            .intake(CollectorLane::Process)
+            .expect("process lane intake");
 
         // 进程采集器提供实例追踪表，网络事件据此归因（不是只记 PID）。
-        let process_sink = Arc::new(PipelineEventSink::new(
-            producer.clone(),
+        let process_sink = Arc::new(PipelineEventSink::with_intake(
+            intake.clone(),
             ProcessEventNormalizer::new(device),
         ));
         let mut process_collector =
@@ -1890,8 +1942,11 @@ mod tests {
             return;
         }
 
-        let net_sink = Arc::new(NetworkPipelineEventSink::new(
-            producer,
+        let network_intake = monitor
+            .intake(CollectorLane::Network)
+            .expect("network lane intake");
+        let net_sink = Arc::new(NetworkPipelineEventSink::with_intake(
+            network_intake,
             NetworkEventNormalizer::new(device),
         ));
         let mut network = WindowsNetworkCollector::new(
@@ -2426,9 +2481,11 @@ mod tests {
         let (monitor, _snapshots) = RuntimeMonitor::start(&config, &paths, Some(db.clone()))
             .await
             .unwrap();
-        let producer = monitor.producer().expect("pipeline producer");
-        let net_sink = Arc::new(NetworkPipelineEventSink::new(
-            producer,
+        let network_intake = monitor
+            .intake(CollectorLane::Network)
+            .expect("network lane intake");
+        let net_sink = Arc::new(NetworkPipelineEventSink::with_intake(
+            network_intake,
             NetworkEventNormalizer::new(device),
         ));
         let mut network =
@@ -2683,12 +2740,14 @@ mod tests {
         let (monitor, mut snapshots) = RuntimeMonitor::start(&config, &paths, Some(db.clone()))
             .await
             .unwrap();
-        let producer = monitor.producer().expect("pipeline producer");
+        let intake = monitor
+            .intake(CollectorLane::Process)
+            .expect("process lane intake");
         let started_at = Utc::now() - chrono::Duration::seconds(2);
 
         // 进程采集器提供实例追踪表（DNS 事件的 PID 归因需要它）。
-        let process_sink = Arc::new(PipelineEventSink::new(
-            producer.clone(),
+        let process_sink = Arc::new(PipelineEventSink::with_intake(
+            intake.clone(),
             ProcessEventNormalizer::new(device),
         ));
         let mut process_collector =
@@ -2704,8 +2763,8 @@ mod tests {
             return;
         }
 
-        let dns_sink = Arc::new(DnsPipelineEventSink::new(
-            producer.clone(),
+        let dns_sink = Arc::new(DnsPipelineEventSink::with_intake(
+            intake.clone(),
             DnsEventNormalizer::new(device),
         ));
         let mut dns = WindowsDnsCollector::new(config.dns_collector.clone(), dns_sink)
@@ -2976,8 +3035,8 @@ mod tests {
         );
 
         // 7) 重启同一采集器（同一会话名、同一设备标识）后恢复采集。
-        let dns_sink = Arc::new(DnsPipelineEventSink::new(
-            producer,
+        let dns_sink = Arc::new(DnsPipelineEventSink::with_intake(
+            intake,
             DnsEventNormalizer::new(device),
         ));
         let mut restarted = WindowsDnsCollector::new(config.dns_collector.clone(), dns_sink)

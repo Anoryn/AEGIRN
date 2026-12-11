@@ -32,7 +32,7 @@ pub use health::{PipelineHealth, PipelineState};
 pub use manager::{PipelineManager, PipelineResult};
 pub use normalize::{NormalizeConfig, Normalized, Normalizer, SeverityMapping};
 pub use persistence::{
-    BatchEventSink, BatchPersistOutcome, EventPreprocessor, IsolatedPipeline, SchedulerMetrics,
-    StagedBatch,
+    BatchEventSink, BatchPersistOutcome, EventPreprocessor, IsolatedPipeline, PipelineView,
+    SchedulerMetrics, StagedBatch,
 };
 pub use queue::{ConsumeOutcome, EventConsumer, EventProducer, EventSink, QueueFullPolicy};
