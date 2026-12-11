@@ -174,7 +174,19 @@ impl FileEventNormalizer {
 
     fn payload(&self, resolved: &ResolvedFileEvent, object_id: Option<&str>) -> FilePayload {
         let raw = &resolved.raw;
-        let mut missing: Vec<&'static str> = raw.missing.clone();
+        // 解码期标记的缺失字段可能在分发期被文件对象关联补全（Read/Write/Close 自身
+        // 不带路径）。已被补全的字段不得再声称缺失，否则完整性标记失真。
+        let mut missing: Vec<&'static str> = raw
+            .missing
+            .iter()
+            .copied()
+            .filter(|field| match *field {
+                file_fields::PATH => resolved.path.is_none(),
+                file_fields::RAW_PATH => raw.raw_path.is_none(),
+                file_fields::OBJECT_ID => raw.file_object.is_none(),
+                _ => true,
+            })
+            .collect();
         if resolved.path.is_none() {
             push(&mut missing, file_fields::PATH);
         }
@@ -320,6 +332,26 @@ mod tests {
         assert!(payload.completeness.contains(&"raw_path".to_string()));
         // 文件对象标识仍在，可以据此追溯。
         assert!(payload.object_id.is_some());
+    }
+
+    #[test]
+    fn associated_path_clears_the_decode_time_missing_marker() {
+        // Read/Write 自身不带路径，解码期会标记 path 缺失；分发期由文件对象关联补全后，
+        // 完整性标记不得再声称 path 缺失（raw_path 仍确实缺失，必须保留）。
+        let normalizer = FileEventNormalizer::new(DeviceId::new());
+        let mut event = resolved(FileEventKind::Read, false);
+        event.path = Some(r"C:\Temp\a.txt".to_string());
+        event.raw.missing = vec![file_fields::PATH, file_fields::RAW_PATH];
+        event.raw.provider_event_id = 15;
+        let built = normalizer.build(&event).unwrap();
+        let payload: FilePayload = serde_json::from_value(built.payload).unwrap();
+        assert_eq!(payload.path, r"C:\Temp\a.txt");
+        assert!(
+            !payload.completeness.contains(&"path".to_string()),
+            "路径已由关联补全: {:?}",
+            payload.completeness
+        );
+        assert!(payload.completeness.contains(&"raw_path".to_string()));
     }
 
     #[test]

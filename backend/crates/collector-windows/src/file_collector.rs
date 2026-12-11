@@ -135,7 +135,11 @@ impl WindowsFileCollector {
         }
 
         let (bridge, receiver) = channel::<FileSignal>(self.config.bridge_capacity);
-        let callback = Arc::new(FileCallbackContext::new(self.metrics.clone(), bridge.clone()));
+        let callback = Arc::new(FileCallbackContext::new(
+            self.metrics.clone(),
+            bridge.clone(),
+            self.config.include_read_write,
+        ));
 
         let mut keywords = FILE_KEYWORDS_DEFAULT;
         if self.config.include_read_write {

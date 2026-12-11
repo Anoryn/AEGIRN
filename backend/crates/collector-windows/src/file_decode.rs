@@ -68,18 +68,34 @@ pub(crate) fn carries_path(event_id: u16) -> bool {
 pub struct FileCallbackContext {
     pub metrics: Arc<FileCollectorMetrics>,
     pub bridge: FileEventBridge,
+    /// 是否采集高频 `Read`/`Write`。为 `false` 时在解码入口直接跳过（见 [`is_suppressed`]）。
+    pub include_read_write: bool,
     /// 已记录过属性表的事件 ID 位掩码（诊断每个事件 ID 一次，避免刷日志）。
     schema_seen: AtomicU64,
 }
 
 impl FileCallbackContext {
-    pub fn new(metrics: Arc<FileCollectorMetrics>, bridge: FileEventBridge) -> Self {
+    pub fn new(
+        metrics: Arc<FileCollectorMetrics>,
+        bridge: FileEventBridge,
+        include_read_write: bool,
+    ) -> Self {
         Self {
             metrics,
             bridge,
+            include_read_write,
             schema_seen: AtomicU64::new(0),
         }
     }
+}
+
+/// 高频 `Read`/`Write` 是否应按配置跳过。
+///
+/// 关键字掩码**不能**可靠排除这两类事件：它们同时受 `FILEIO`（0x20）门控，
+/// 而 `FILEIO` 还覆盖 `Cleanup`/`Close` 等必需事件。因此开关落在解码层，
+/// 跳过数计入 `read_write_skipped`（有意过滤，不计为丢失）。
+pub(crate) fn is_suppressed(kind: FileEventKind, include_read_write: bool) -> bool {
+    kind.is_io() && !include_read_write
 }
 
 impl RecordSink for FileCallbackContext {
@@ -116,6 +132,13 @@ unsafe fn decode_record(record: &EVENT_RECORD, context: &FileCallbackContext) {
     let Some(decoded) = classify(event_id) else {
         return;
     };
+    if let Decoded::Event(kind) = decoded {
+        if is_suppressed(kind, context.include_read_write) {
+            // 高频 Read/Write 按配置跳过：不进入队列，只计数（有意过滤，不是丢失）。
+            FileCollectorMetrics::inc(&context.metrics.read_write_skipped);
+            return;
+        }
+    }
 
     let Some(recorded_at) = time::filetime_to_utc(record.EventHeader.TimeStamp as u64)
         .map(RawFileEvent::truncate_to_micros)
@@ -270,6 +293,26 @@ mod tests {
         // 名称表变化若被发布，一次重命名会产生 3 条事件（实测 27 + 11 + 10）。
         for id in [10, 11] {
             assert_eq!(classify(id), Some(Decoded::NameOnly));
+        }
+    }
+
+    #[test]
+    fn read_write_suppression_follows_the_config_switch() {
+        // 默认关闭：Read/Write 必须在解码层被跳过（关键字掩码挡不住它们）。
+        assert!(is_suppressed(FileEventKind::Read, false));
+        assert!(is_suppressed(FileEventKind::Write, false));
+        assert!(!is_suppressed(FileEventKind::Read, true));
+        assert!(!is_suppressed(FileEventKind::Write, true));
+        // 其余事件类型不受开关影响。
+        for kind in [
+            FileEventKind::Create,
+            FileEventKind::Open,
+            FileEventKind::Rename,
+            FileEventKind::Delete,
+            FileEventKind::Close,
+        ] {
+            assert!(!is_suppressed(kind, false), "{kind:?} must never be suppressed");
+            assert!(!is_suppressed(kind, true), "{kind:?} must never be suppressed");
         }
     }
 }

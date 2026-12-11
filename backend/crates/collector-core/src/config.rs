@@ -88,9 +88,14 @@ pub struct FileCollectorConfig {
     pub session_name: String,
     /// 是否采集高频的 `Read`/`Write` 事件。
     ///
-    /// 实测（Windows 11 26100，开发机空闲状态）：整机 Read+Write 约 1 万个事件/秒，
-    /// 是本模块其它事件量级的上千倍。默认关闭以避免默认部署下压垮持久化；
-    /// 需要读写字迹分析时显式开启，并通过 `bridge_capacity` 与流水线背压控制内存。
+    /// 实测（Windows 11 26100，开发机空闲状态）：整机 Read+Write 约 9,000 事件/秒，
+    /// 是本模块其它事件量级的上千倍。默认关闭以避免默认部署下压垮持久化。
+    ///
+    /// **开关落在解码层**：`Microsoft-Windows-Kernel-File` 的 `Read`/`Write`（事件 15/16）
+    /// 同时受 `FILEIO`（0x20）关键字门控，而 `FILEIO` 还覆盖 `Cleanup`/`Close` 等必需事件，
+    /// 因此仅靠关键字掩码无法排除读写。关闭时在解码入口跳过这两类事件并计入
+    /// `read_write_skipped`（有意过滤，不计为丢失），需要读写字迹分析时显式开启，
+    /// 并通过 `bridge_capacity` 与流水线背压控制内存。
     pub include_read_write: bool,
     /// 回调与分发任务之间的有界队列容量（事件数）。
     pub bridge_capacity: usize,

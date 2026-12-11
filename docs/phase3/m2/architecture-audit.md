@@ -160,6 +160,14 @@ KERNEL_FILE_KEYWORD_CREATE_NEW_FILE     0x1000
 （约数百事件/秒），`Read`/`Write` 由 `file_collector.include_read_write` 显式开启。
 **不订阅 `OP_END`**：它没有路径与文件对象，价值低而量极大。
 
+> **实现补充（M2 联调阶段实测修正）**：关键字掩码无法单独排除 `Read`/`Write`。
+> 这两类事件（15/16）同时受 `FILEIO`（0x20）门控，而 `FILEIO` 还覆盖 `Cleanup`（13）/
+> `Close`（14）等必需事件；仅订阅 `FILEIO` 仍会收到整机读写（实测默认掩码下约
+> 9,000 事件/秒）。因此 `include_read_write` 的开关落在**解码层**：为 `false` 时在
+> `decode_record` 入口跳过 15/16 并计入 `read_write_skipped`（有意过滤，不计为丢失），
+> 既不进入桥接队列也不进入流水线。关键字侧仍按需附加 `READ|WRITE`（0x100/0x200）位，
+> 但该位不是本开关的生效机制。
+
 ### 3.4 TDH 解码实现
 
 `tdh.rs` 按 `TdhGetEventInformation` 取得属性名与输入类型，再 `TdhGetProperty` 按名取值，
