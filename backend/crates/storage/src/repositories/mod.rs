@@ -6,6 +6,7 @@ mod process_repo;
 
 pub use event_repo::{
     EventDetailRow, EventOrder, EventRepository, EventSummary, EventWindow, FileEventFilter,
+    NetworkEventFilter, NetworkFilterKind,
 };
 pub use ingest_stat_repo::{IngestStat, IngestStatRepository};
 pub use process_repo::{ProcessRecord, ProcessRepository};

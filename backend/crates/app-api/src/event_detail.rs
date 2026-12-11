@@ -69,6 +69,18 @@ const MAX_COMPLETENESS_TOKENS: usize = 16;
 /// 路径字段的最大字符数。超长路径截断（列表摘要同样截断，口径一致）。
 const MAX_PATH_CHARS: usize = 1024;
 
+/// 网络地址字段的最大字符数（IPv6 最长 45 字符，留出作用域后缀余量）。
+const MAX_ADDRESS_CHARS: usize = 64;
+
+/// DNS 名最大字符数（FQDN 上限 253）。
+const MAX_DNS_NAME_CHARS: usize = 253;
+
+/// DNS 应答地址条数上限，防止异常载荷放大响应体。
+const MAX_ANSWER_IPS: usize = 16;
+
+/// 网络连接状态白名单（与 `NetworkPayload.state` 的稳定口径一致）。
+const NETWORK_STATES: &[&str] = &["connect", "accept", "closed", "observed"];
+
 /// 文件事件允许出现在详情里的文本字段（白名单）。
 const FILE_TEXT_FIELDS: &[&str] = &["path", "raw_path", "old_path", "object_id"];
 
@@ -119,6 +131,35 @@ fn is_completeness_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
 }
 
+/// 枚举型状态标记（DNS 查询状态等）：字母数字与 `_`/`-`，长度受限。
+fn is_status_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 32
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// 只复制长度受限、无空白无控制字符的地址列表（DNS 应答地址）。
+fn copy_addresses(fields: &mut Map<String, Value>, payload: &Value, key: &str) {
+    if let Some(values) = payload.get(key).and_then(Value::as_array) {
+        let addresses: Vec<Value> = values
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= MAX_ADDRESS_CHARS
+                    && value.bytes().all(|byte| byte.is_ascii_graphic())
+            })
+            .take(MAX_ANSWER_IPS)
+            .map(Value::from)
+            .collect();
+        if !addresses.is_empty() {
+            fields.insert(key.to_owned(), Value::Array(addresses));
+        }
+    }
+}
+
 /// Copy only bounded scalar fields whose types and meanings are known.
 fn redact(event_type: &str, payload: &Value) -> Map<String, Value> {
     let (numeric, enums): (&[&str], &[(&str, &[&str])]) = match event_type {
@@ -133,8 +174,9 @@ fn redact(event_type: &str, payload: &Value) -> Map<String, Value> {
         "network" => (
             &["local_port", "remote_port", "bytes_sent", "bytes_recv"],
             &[
-                ("protocol", &["tcp", "udp", "icmp", "icmpv6"]),
+                ("protocol", &["tcp", "udp", "icmp", "icmpv6", "unknown"]),
                 ("direction", &["inbound", "outbound"]),
+                ("state", NETWORK_STATES),
             ],
         ),
         "dns" => (
@@ -184,7 +226,34 @@ fn redact(event_type: &str, payload: &Value) -> Map<String, Value> {
             );
         }
     }
-    if event_type == "process" || event_type == "file" {
+    // 网络连接事件（阶段 3 / M3）：地址属于元数据，可放行；采集器字段只放行
+    // 既有枚举口径的进程归因状态，不透出 provider / event_id / conn_id。
+    if event_type == "network" {
+        for key in ["local_addr", "remote_addr"] {
+            copy_text(&mut fields, payload, key, MAX_ADDRESS_CHARS);
+        }
+        if let Some(collector) = payload.get("collector") {
+            copy_enum(
+                &mut fields,
+                collector.get("attribution").and_then(Value::as_str),
+                PROCESS_ATTRIBUTIONS,
+                "attribution",
+            );
+        }
+    }
+    // DNS 事件（阶段 3 / M3）：查询名与应答地址属于元数据，可放行。
+    if event_type == "dns" {
+        copy_text(&mut fields, payload, "query_name", MAX_DNS_NAME_CHARS);
+        copy_addresses(&mut fields, payload, "answer_ips");
+        if let Some(status) = payload
+            .get("query_status")
+            .and_then(Value::as_str)
+            .filter(|status| is_status_token(status))
+        {
+            fields.insert("query_status".to_owned(), Value::from(status));
+        }
+    }
+    if matches!(event_type, "process" | "file" | "network" | "dns") {
         if let Some(completeness) = payload.get("completeness").and_then(Value::as_array) {
             let tokens: Vec<Value> = completeness
                 .iter()

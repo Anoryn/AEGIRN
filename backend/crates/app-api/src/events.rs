@@ -5,7 +5,9 @@ use axum::Json;
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use usp_event_model::{EventType, FileOperation, ProcessAction, Severity};
-use usp_storage::repositories::{EventOrder, EventSummary, EventWindow, FileEventFilter};
+use usp_storage::repositories::{
+    EventOrder, EventSummary, EventWindow, FileEventFilter, NetworkEventFilter,
+};
 use usp_storage::{Database, EventRepository};
 use uuid::Uuid;
 
@@ -36,6 +38,20 @@ pub(crate) struct ListParams {
     path: Option<String>,
     /// 文件路径前缀匹配（`payload.path`，不区分大小写）。
     path_prefix: Option<String>,
+    /// 传输层协议（`payload.protocol`，不区分大小写）。仅网络事件。
+    protocol: Option<String>,
+    /// 本地地址（`payload.local_addr`，不区分大小写）。仅网络事件。
+    local_address: Option<String>,
+    /// 远端地址（`payload.remote_addr`，不区分大小写）。仅网络事件。
+    remote_address: Option<String>,
+    /// 远端端口（`payload.remote_port`，精确匹配）。仅网络事件。
+    remote_port: Option<u16>,
+    /// DNS 查询名（`payload.query_name`）：等值或后缀匹配。仅 DNS 事件。
+    dns_query_name: Option<String>,
+    /// DNS 查询类型（`payload.query_type`，不区分大小写）。仅 DNS 事件。
+    dns_query_type: Option<String>,
+    /// DNS 查询状态（`payload.query_status`，不区分大小写）。仅 DNS 事件。
+    query_status: Option<String>,
     page_size: Option<u16>,
     order: Option<EventOrder>,
     cursor: Option<String>,
@@ -82,7 +98,7 @@ pub(crate) fn valid_time(time: DateTime<Utc>) -> bool {
 }
 
 impl ListParams {
-    fn bounds(self, now: DateTime<Utc>) -> Result<EventWindow, ApiFailure> {
+    fn bounds(self, now: DateTime<Utc>) -> Result<(EventWindow, NetworkEventFilter), ApiFailure> {
         let cursor = self.cursor.as_deref().map(Cursor::parse).transpose()?;
         let now = now
             .with_nanosecond(now.nanosecond() / 1000 * 1000)
@@ -133,6 +149,28 @@ impl ListParams {
                 ));
             }
         }
+        // 网络连接与 DNS 维度（阶段 3 / M3）：只在对应事件类型下生效。
+        let network = NetworkEventFilter {
+            protocol: self.protocol.clone(),
+            local_address: self.local_address.clone(),
+            remote_address: self.remote_address.clone(),
+            remote_port: self.remote_port,
+            dns_query_name: self.dns_query_name.clone(),
+            dns_query_type: self.dns_query_type.clone(),
+            query_status: self.query_status.clone(),
+        };
+        network.validate().map_err(ApiFailure::invalid)?;
+        let network_kind = network.kind().map_err(ApiFailure::invalid)?;
+        let event_type = match (self.event_type, network_kind) {
+            (Some(existing), Some(required)) if existing != required.event_type() => {
+                return Err(ApiFailure::invalid(
+                    "network filters require event_type=network and dns filters require event_type=dns",
+                ));
+            }
+            (Some(existing), _) => Some(existing),
+            (None, Some(required)) => Some(required.event_type()),
+            (None, None) => None,
+        };
         let order = self
             .order
             .or_else(|| cursor.as_ref().map(|cursor| cursor.order))
@@ -160,21 +198,24 @@ impl ListParams {
                 "cursor does not match the time window or sort order",
             ));
         }
-        Ok(EventWindow {
-            start,
-            end,
-            event_type: self.event_type,
-            severity: self.severity,
-            device_id: self.device_id,
-            process_instance_id: self.process_instance_id,
-            event_id: self.event_id,
-            payload_pid: self.pid,
-            process_action,
-            file,
-            limit,
-            order,
-            after: cursor.map(|cursor| (cursor.time, cursor.id)),
-        })
+        Ok((
+            EventWindow {
+                start,
+                end,
+                event_type,
+                severity: self.severity,
+                device_id: self.device_id,
+                process_instance_id: self.process_instance_id,
+                event_id: self.event_id,
+                payload_pid: self.pid,
+                process_action,
+                file,
+                limit,
+                order,
+                after: cursor.map(|cursor| (cursor.time, cursor.id)),
+            },
+            network,
+        ))
     }
 }
 
@@ -266,8 +307,11 @@ pub(crate) async fn list(
 ) -> Result<Json<EventPage>, ApiFailure> {
     let Query(params) =
         params.map_err(|_| ApiFailure::invalid("invalid event query parameters"))?;
-    let filters = params.bounds(Utc::now())?;
-    let mut items = event_query(&state, |db| EventRepository::page(db, &filters)).await?;
+    let (filters, network) = params.bounds(Utc::now())?;
+    let mut items = event_query(&state, |db| {
+        EventRepository::page_with_network(db, &filters, &network)
+    })
+    .await?;
     let has_more = items.len() > filters.limit.into();
     items.truncate(filters.limit.into());
     let next_cursor = if has_more {
@@ -643,9 +687,149 @@ pub(crate) mod tests {
         db.close().await;
     }
 
+    /// 阶段 3 / M3：按协议、远端地址与 DNS 后缀检索真实网络 / DNS 事件（需要 MySQL）。
     #[tokio::test]
-    async fn severity_filter_accepts_levels_and_names() {
-        let router = crate::routes::build_router(state(None));
+    async fn mysql_network_and_dns_filters_select_the_right_events() {
+        let Some(db) = database().await else { return };
+        let time = test_time();
+        let device = DeviceId::new();
+        let process = InstanceId::new();
+        let network = [("tcp", "2001:DB8::1", 443u16), ("udp", "198.51.100.7", 53)];
+        let dns = ["a.example.com", "_dmarc.example.com", "xdmarc.example.com"];
+        let mut events = Vec::new();
+        for (index, (protocol, remote_addr, remote_port)) in network.iter().enumerate() {
+            let mut event = UnifiedEvent::new(
+                device,
+                EventType::Network,
+                time + TimeDelta::microseconds(index as i64),
+                "etw.network",
+                Severity::Info,
+                json!({
+                    "protocol": protocol,
+                    "local_addr": "10.0.0.5",
+                    "local_port": 50000,
+                    "remote_addr": remote_addr,
+                    "remote_port": remote_port,
+                    "direction": "outbound",
+                    "bytes_sent": 1,
+                    "bytes_recv": 2,
+                    "state": "connect",
+                    "completeness": []
+                }),
+            );
+            event.process_instance_id = Some(process);
+            events.push(event);
+        }
+        for (index, name) in dns.iter().enumerate() {
+            let mut event = UnifiedEvent::new(
+                device,
+                EventType::Dns,
+                time + TimeDelta::microseconds(10 + index as i64),
+                "etw.dns",
+                Severity::Info,
+                json!({
+                    "query_name": name,
+                    "query_type": "a",
+                    "answer_ips": ["203.0.113.9"],
+                    "response_code": 0,
+                    "duration_ms": 3,
+                    "query_status": "success",
+                    "collector": {"provider": "Microsoft-Windows-DNS-Client", "event_id": 3008}
+                }),
+            );
+            event.process_instance_id = Some(process);
+            events.push(event);
+        }
+        let expected: Vec<String> = events.iter().map(|event| event.event_id.to_string()).collect();
+        BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &events)
+            .await
+            .unwrap();
+        let start =
+            (time - TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let end =
+            (time + TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let router = crate::routes::build_router(state(Some(db.clone())));
+        let base = format!("/api/v1/events?start={start}&end={end}&order=asc&device_id={device}");
+
+        // 远端地址 + 协议等值命中，且不区分大小写。
+        let (status, page) = request(
+            &router,
+            &format!(
+                "{base}&protocol=TCP&remote_address={}",
+                url_encode("2001:db8::1")
+            ),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["event_id"], expected[0]);
+        assert_eq!(rows[0]["event_type"], "network");
+
+        // 只传网络参数时自动收窄为 event_type=network，不返回 dns 行。
+        let (status, page) = request(&router, &format!("{base}&remote_port=53"), true).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["event_id"], expected[1]);
+        assert_eq!(rows[0]["event_type"], "network");
+
+        // DNS 后缀匹配命中子域（含下划线域），且不命中相似后缀。
+        let (status, page) = request(
+            &router,
+            &format!("{base}&dns_query_name={}", url_encode("example.com")),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{page}");
+        assert!(rows.iter().all(|row| row["event_type"] == "dns"));
+
+        // `_` 必须被转义：只命中 _dmarc.example.com，不能命中 xdmarc.example.com。
+        let (status, page) = request(
+            &router,
+            &format!("{base}&dns_query_name={}", url_encode("_dmarc.example.com")),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["event_id"], expected[3]);
+
+        // 网络与 DNS 参数同时出现属语义冲突。
+        let (status, body) = request(
+            &router,
+            &format!("{base}&protocol=tcp&dns_query_name={}", url_encode("example.com")),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "E_INVALID_INPUT");
+
+        // 显式事件类型与过滤器不匹配时同样拒绝。
+        for query in [
+            "event_type=dns&protocol=tcp".to_string(),
+            "event_type=network&dns_query_type=A".to_string(),
+            "remote_port=0".to_string(),
+            "remote_port=70000".to_string(),
+            "protocol=".to_string(),
+            format!("remote_address={}", url_encode(" ")),
+            format!("dns_query_name={}", url_encode("a..b")),
+        ] {
+            let (status, body) = request(&router, &format!("{base}&{query}"), true).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+            assert_eq!(body["code"], "E_INVALID_INPUT", "{query}");
+        }
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn severity_filter_accepts_levels_and_names() {        let router = crate::routes::build_router(state(None));
         for value in ["0", "1", "2", "3", "4", "info", "low", "medium", "high", "critical"] {
             let (status, body) =
                 request(&router, &format!("/api/v1/events?severity={value}"), true).await;
