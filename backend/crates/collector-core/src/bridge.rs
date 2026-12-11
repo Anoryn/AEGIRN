@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 use tokio::sync::mpsc;
 
 use crate::event::RawProcessEvent;
-use crate::file_event::RawFileEvent;
+use crate::file_event::FileSignal;
 
 /// 桥接投递结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,13 +84,14 @@ pub fn channel<T>(capacity: usize) -> (Bridge<T>, mpsc::Receiver<T>) {
 /// 进程事件桥接队列。
 pub type EventBridge = Bridge<RawProcessEvent>;
 /// 文件事件桥接队列。
-pub type FileEventBridge = Bridge<RawFileEvent>;
+pub type FileEventBridge = Bridge<FileSignal>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::ProcessEventKind;
     use crate::file_event::FileEventKind;
+    use crate::file_event::RawFileEvent;
     use chrono::Utc;
 
     fn raw(pid: u32) -> RawProcessEvent {
@@ -114,8 +115,8 @@ mod tests {
         }
     }
 
-    fn raw_file(pid: u32) -> RawFileEvent {
-        RawFileEvent {
+    fn raw_file(pid: u32) -> FileSignal {
+        FileSignal::Event(RawFileEvent {
             kind: FileEventKind::Write,
             recorded_at: Utc::now(),
             pid,
@@ -131,7 +132,7 @@ mod tests {
             provider_event_id: 16,
             provider_event_version: 1,
             missing: Vec::new(),
-        }
+        })
     }
 
     #[tokio::test]

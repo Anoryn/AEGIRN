@@ -13,9 +13,28 @@ use usp_app_common::metrics::SampleWindow;
 use usp_app_common::USPResult;
 use usp_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
 use usp_event_pipeline::processing::ProcessingSink;
-use usp_event_pipeline::{EventProducer, PipelineConfig, PipelineManager, PipelineState};
+use usp_event_pipeline::{
+    DedupConfig, DedupPolicy, EventProducer, PipelineConfig, PipelineManager, PipelineState,
+};
 use usp_storage::wal::{BatchSink, WalManager, WalMetrics, WalSink};
 use usp_storage::{BatchWriter, Database, DatabaseMetrics, FlushPolicy, WalConfig};
+
+/// 流水线去重配置。
+///
+/// 文件事件（阶段 3 / M2）关闭窗口去重：同一文件在一秒内的多次写会产生**完全相同**的
+/// 载荷，窗口去重会把独立事实合并成一条，等于丢事件。幂等性由确定性 `event_id` 与
+/// 数据库 `INSERT IGNORE` 保证，因此关闭该类型的去重是安全的。
+fn processing_dedup_config() -> DedupConfig {
+    let mut config = DedupConfig::default();
+    config.policies.insert(
+        "file".to_string(),
+        DedupPolicy {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    config
+}
 
 struct Ingestion {
     config: PipelineConfig,
@@ -94,7 +113,7 @@ impl RuntimeMonitor {
             let processing = Arc::new(ProcessingSink::new(
                 Default::default(),
                 Default::default(),
-                Default::default(),
+                processing_dedup_config(),
                 Arc::new(sink),
             )?);
             let pipeline_config = PipelineConfig::default();
@@ -360,6 +379,7 @@ mod tests {
                 event_id: None,
                 payload_pid: Some(pid),
                 process_action: None,
+                file: Default::default(),
                 order: EventOrder::Asc,
                 limit: 100,
                 after: None,

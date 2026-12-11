@@ -15,7 +15,8 @@ use usp_collector_core::{
     SubmitOutcome, TrackerStatsSnapshot,
 };
 
-use crate::session::{probe, CallbackContext, EtwSession, ProbeReport, SessionParams};
+use crate::etw::EtwSession;
+use crate::session::{probe, start_process_session, CallbackContext, ProbeReport, SessionParams};
 use crate::{CollectorState, CollectorStatus};
 
 /// Windows 进程采集器。由 `bootstrap` 注册为模块，生命周期与常驻服务一致。
@@ -63,6 +64,14 @@ impl WindowsProcessCollector {
 
     pub fn metrics(&self) -> Arc<CollectorMetrics> {
         self.metrics.clone()
+    }
+
+    /// 进程实例追踪表的共享句柄。
+    ///
+    /// 文件采集器复用同一份追踪表：文件事件的 PID → 实例关联必须与进程事件的实例标识
+    /// 完全一致，否则两类事件无法在同一 `InstanceId` 下归并。
+    pub fn tracker(&self) -> Arc<Mutex<InstanceTracker>> {
+        self.tracker.clone()
     }
 
     fn tracker_snapshot(&self) -> Option<TrackerStatsSnapshot> {
@@ -129,7 +138,7 @@ impl WindowsProcessCollector {
             session_name: self.config.session_name.clone(),
         };
 
-        let session = match EtwSession::start(&params, callback) {
+        let session = match start_process_session(&params, callback) {
             Ok(session) => session,
             Err(error) => {
                 self.state = CollectorState::Failed;

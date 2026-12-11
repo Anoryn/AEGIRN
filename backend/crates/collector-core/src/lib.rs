@@ -40,7 +40,8 @@ pub use event::{
     ETW_PROCESS_SOURCE,
 };
 pub use file_event::{
-    file_fields, hex_id, FileEventKind, RawFileEvent, ETW_FILE_PROVIDER, ETW_FILE_SOURCE,
+    file_fields, hex_id, FileEventKind, FileSignal, RawFileEvent, ETW_FILE_PROVIDER,
+    ETW_FILE_SOURCE,
 };
 pub use file_metrics::{FileCollectorMetrics, FileMetricsSnapshot};
 pub use file_normalize::{FileEventNormalizer, ProcessAttribution, ResolvedFileEvent};

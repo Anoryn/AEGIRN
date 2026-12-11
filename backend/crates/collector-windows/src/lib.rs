@@ -1,12 +1,13 @@
-//! Windows 进程事件采集器（阶段 3 / M1-B）。
+//! Windows 事件采集器（阶段 3 / M1-B 进程、M2-B 文件系统）。
 //!
-//! 采集方式：**ETW 实时会话** + `Microsoft-Windows-Kernel-Process` 提供程序，
-//! 只订阅进程关键字（`0x10`），事件 ID 1（ProcessStart）与 2（ProcessStop）。
-//! 不使用轮询、不引入内核驱动、不做进程注入。
+//! 采集方式：**ETW 实时会话** + 内置内核提供程序，不使用轮询、不引入内核驱动、不做进程注入。
 //!
-//! 数据流：
+//! - 进程：`Microsoft-Windows-Kernel-Process`，关键字 `0x10`，事件 ID 1/2；
+//! - 文件：`Microsoft-Windows-Kernel-File`，关键字按官方清单组合，事件 ID 见 `constants`。
+//!
+//! 数据流（两类事件结构一致，队列相互独立）：
 //! `ETW 回调（ProcessTrace 线程）→ TDH 解码 → 有界桥接队列 → 分发任务 →
-//! 实例追踪 → ResolvedEventSink（M1-C 的流水线接入层）`。
+//! 实例/路径关联 → ResolvedEventSink（流水线接入层）`。
 //!
 //! 平台无关部分在 `usp-collector-core`；本 crate 只包含 Win32 交互与编排。
 
@@ -15,6 +16,14 @@ use serde::Serialize;
 
 pub mod constants;
 
+#[cfg(windows)]
+mod collector;
+#[cfg(windows)]
+mod etw;
+#[cfg(windows)]
+mod file_collector;
+#[cfg(windows)]
+mod file_decode;
 #[cfg(windows)]
 mod identity;
 #[cfg(windows)]
@@ -25,8 +34,6 @@ mod session;
 mod tdh;
 #[cfg(windows)]
 mod time;
-#[cfg(windows)]
-mod collector;
 
 #[cfg(not(windows))]
 mod unsupported;
@@ -34,11 +41,13 @@ mod unsupported;
 #[cfg(windows)]
 pub use collector::WindowsProcessCollector;
 #[cfg(windows)]
-pub use session::session_exists_named;
+pub use etw::session_exists_named;
+#[cfg(windows)]
+pub use file_collector::WindowsFileCollector;
 #[cfg(not(windows))]
-pub use unsupported::WindowsProcessCollector;
+pub use unsupported::{WindowsFileCollector, WindowsProcessCollector};
 
-use usp_collector_core::CollectorMetricsSnapshot;
+use usp_collector_core::{CollectorMetricsSnapshot, FileMetricsSnapshot};
 
 /// 按名字检查 ETW 会话是否存在。非 Windows 平台恒为 `false`。
 #[cfg(not(windows))]
@@ -71,7 +80,7 @@ impl CollectorState {
     }
 }
 
-/// 采集器对外状态快照（健康检查与诊断使用）。
+/// 进程采集器对外状态快照（健康检查与诊断使用）。
 #[derive(Debug, Clone, Serialize)]
 pub struct CollectorStatus {
     pub state: CollectorState,
@@ -97,6 +106,38 @@ impl CollectorStatus {
             provider_enabled: false,
             last_error: None,
             metrics: CollectorMetricsSnapshot::default(),
+        }
+    }
+}
+
+/// 文件采集器对外状态快照（健康检查与诊断使用）。
+#[derive(Debug, Clone, Serialize)]
+pub struct FileCollectorStatus {
+    pub state: CollectorState,
+    pub session_name: String,
+    pub session_started_at: Option<DateTime<Utc>>,
+    pub session_active: bool,
+    pub provider_enabled: bool,
+    /// 是否订阅了高频读/写事件。
+    pub include_read_write: bool,
+    /// 是否与进程采集器共用实例追踪表（决定进程归因能力）。
+    pub process_tracking: bool,
+    pub last_error: Option<String>,
+    pub metrics: FileMetricsSnapshot,
+}
+
+impl FileCollectorStatus {
+    pub fn new(session_name: impl Into<String>) -> Self {
+        Self {
+            state: CollectorState::Stopped,
+            session_name: session_name.into(),
+            session_started_at: None,
+            session_active: false,
+            provider_enabled: false,
+            include_read_write: false,
+            process_tracking: false,
+            last_error: None,
+            metrics: FileMetricsSnapshot::default(),
         }
     }
 }

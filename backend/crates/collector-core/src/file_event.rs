@@ -188,6 +188,25 @@ pub fn hex_id(value: u64) -> String {
     format!("0x{value:016x}")
 }
 
+/// 采集线程投递到分发任务的信号。
+///
+/// 之所以区分两类：`NameCreate`/`NameDelete`（事件 ID 10/11）只是名称表变化，
+/// 若当作业务事件发布，会与 `RenamePath`/`DeletePath` 重复记账；但它们携带
+/// `FileKey + 路径`，是文件键关联的唯一来源。因此只用于更新关联缓存，不生成事件。
+#[derive(Debug, Clone)]
+pub enum FileSignal {
+    /// 可发布的文件事件。
+    Event(RawFileEvent),
+    /// 仅用于路径关联的观测（不生成事件）。
+    NameObserved {
+        file_object: Option<u64>,
+        file_key: Option<u64>,
+        /// 已标准化的路径（无法标准化时该信号不会被投递）。
+        path: String,
+        at: DateTime<Utc>,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

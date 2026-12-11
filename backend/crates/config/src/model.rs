@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use usp_app_common::{USPError, USPResult};
-use usp_collector_core::ProcessCollectorConfig;
+use usp_collector_core::{FileCollectorConfig, ProcessCollectorConfig};
 
 /// 应用总配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub paths: PathsConfig,
     /// Windows 进程采集器配置（阶段 3 / M1）。缺省即为默认值，不影响既有部署配置。
     pub collector: ProcessCollectorConfig,
+    /// Windows 文件系统事件采集器配置（阶段 3 / M2）。缺省即为默认值。
+    pub file_collector: FileCollectorConfig,
 }
 
 impl Default for AppConfig {
@@ -27,6 +29,7 @@ impl Default for AppConfig {
             metrics: MetricsConfig::default(),
             paths: PathsConfig::default(),
             collector: ProcessCollectorConfig::default(),
+            file_collector: FileCollectorConfig::default(),
         }
     }
 }
@@ -41,6 +44,7 @@ impl AppConfig {
         self.metrics.validate()?;
         self.paths.validate()?;
         self.collector.validate()?;
+        self.file_collector.validate()?;
         Ok(())
     }
 }
@@ -336,6 +340,30 @@ mod tests {
         cfg.collector.bridge_capacity = 1;
         let error = cfg.validate().unwrap_err();
         assert_eq!(error.code(), "E_CONFIG");
+    }
+
+    #[test]
+    fn file_collector_defaults_are_part_of_the_app_config() {
+        let cfg = AppConfig::default();
+        assert!(cfg.file_collector.enabled);
+        assert!(!cfg.file_collector.include_read_write);
+        assert_eq!(cfg.file_collector.session_name, "USP-FileCollector");
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap()["file_collector"]["bridge_capacity"],
+            16_384
+        );
+    }
+
+    #[test]
+    fn invalid_file_collector_config_fails_app_validation() {
+        let mut cfg = AppConfig::default();
+        cfg.file_collector.path_cache_ttl_sec = 0;
+        assert_eq!(cfg.validate().unwrap_err().code(), "E_CONFIG");
+
+        // 两个采集器不得共用会话名。
+        let mut cfg = AppConfig::default();
+        cfg.file_collector.session_name = cfg.collector.session_name.clone();
+        assert_eq!(cfg.validate().unwrap_err().code(), "E_CONFIG");
     }
 
     #[test]

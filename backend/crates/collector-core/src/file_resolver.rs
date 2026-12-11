@@ -203,9 +203,19 @@ impl FilePathCache {
         None
     }
 
-    /// 句柄关闭：释放对象条目（文件键条目保留，因其跨句柄且在 TTL 内仍可复用）。
-    pub fn release_object(&mut self, file_object: u64) {
-        if self.objects.remove(&file_object).is_some() {
+    /// 句柄关闭：释放对象与文件键条目。
+    ///
+    /// 同时释放文件键：关掉的句柄不再产生 I/O，保留其文件键只会增加"指针复用时串号"
+    /// 的窗口。其它句柄仍持有自己的对象条目，不受影响。
+    pub fn release(&mut self, file_object: Option<u64>, file_key: Option<u64>) {
+        let mut removed = false;
+        if let Some(object) = file_object {
+            removed |= self.objects.remove(&object).is_some();
+        }
+        if let Some(key) = file_key {
+            removed |= self.keys.remove(&key).is_some();
+        }
+        if removed {
             self.releases += 1;
         }
     }
@@ -324,14 +334,16 @@ mod tests {
     }
 
     #[test]
-    fn close_releases_the_object_but_keeps_the_key() {
+    fn close_releases_both_object_and_key() {
         let mut cache = FilePathCache::new(64, 120);
         cache.observe(Some(1), Some(9), r"C:\Temp\a.txt", at(0));
-        cache.release_object(1);
+        cache.release(Some(1), Some(9));
         assert!(cache.resolve(Some(1), None, at(1)).is_none());
+        assert!(cache.resolve(None, Some(9), at(1)).is_none());
         assert_eq!(cache.stats().releases, 1);
-        // 文件键仍在 TTL 内，可继续为同文件的其它句柄提供路径。
-        assert!(cache.resolve(None, Some(9), at(1)).is_some());
+        // 其它句柄的对象条目不受影响。
+        cache.observe(Some(2), Some(9), r"C:\Temp\a.txt", at(2));
+        assert!(cache.resolve(Some(2), None, at(3)).is_some());
     }
 
     #[test]

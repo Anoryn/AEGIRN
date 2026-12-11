@@ -39,5 +39,16 @@
     "resolve_image_path": true,
     "resolve_identity": true,
     "shutdown_timeout_ms": 5000
+  },
+  "file_collector": {
+    "enabled": true,
+    "required": false,
+    "session_name": "USP-FileCollector",
+    "include_read_write": false,
+    "bridge_capacity": 16384,
+    "path_cache_capacity": 16384,
+    "path_cache_ttl_sec": 120,
+    "resolve_process_instance": true,
+    "shutdown_timeout_ms": 5000
   }
 }

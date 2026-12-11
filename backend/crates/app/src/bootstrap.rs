@@ -8,8 +8,10 @@ use usp_app_api::{serve, AppState, ServerHandle};
 use usp_app_common::{DeviceId, USPError, USPResult};
 use usp_app_core::{Module, ModuleHealth};
 use usp_auth::{generate_token, TokenVerifier};
-use usp_collector_core::{PipelineEventSink, ProcessEventNormalizer};
-use usp_collector_windows::WindowsProcessCollector;
+use usp_collector_core::{
+    FileEventNormalizer, FilePipelineEventSink, PipelineEventSink, ProcessEventNormalizer,
+};
+use usp_collector_windows::{WindowsFileCollector, WindowsProcessCollector};
 use usp_config::{
     config_path_from_env, ensure_storage_dir, load_from_path, load_or_create_device_id,
     write_default_template, AppConfig, ResolvedPaths,
@@ -35,6 +37,9 @@ pub struct Runtime {
     /// 进程采集器。`None` 表示未启用或启动失败（服务以降级状态继续运行）。
     pub collector: Option<Arc<Mutex<WindowsProcessCollector>>>,
     collector_health: Option<JoinHandle<()>>,
+    /// 文件采集器。`None` 表示未启用或启动失败（服务以降级状态继续运行）。
+    pub file_collector: Option<Arc<Mutex<WindowsFileCollector>>>,
+    file_collector_health: Option<JoinHandle<()>>,
     pub _tracing_guard: TracingGuard,
 }
 
@@ -194,6 +199,80 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         )?;
     }
 
+    // 文件采集器（阶段 3 / M2）：与进程采集器共用同一份实例追踪表，保证文件事件
+    // 关联到的 InstanceId 与进程事件完全一致。启动失败默认降级。
+    let mut file_collector: Option<Arc<Mutex<WindowsFileCollector>>> = None;
+    let mut file_collector_health: Option<JoinHandle<()>> = None;
+    if config.file_collector.enabled {
+        match monitor.producer() {
+            Some(producer) => {
+                let sink = Arc::new(FilePipelineEventSink::new(
+                    producer,
+                    FileEventNormalizer::new(device_id),
+                ));
+                let tracker = match collector.as_ref() {
+                    Some(shared) => {
+                        let guard = shared.lock().await;
+                        Some(guard.tracker())
+                    }
+                    None => None,
+                };
+                if tracker.is_none() {
+                    warn!(
+                        "process collector is not running; file events will be recorded without process attribution"
+                    );
+                }
+                let mut instance =
+                    WindowsFileCollector::new(config.file_collector.clone(), sink, tracker);
+                health.update(ModuleHealth::new("collector-file", HealthStatus::Starting))?;
+                match instance.start_with_device(device_id).await {
+                    Ok(()) => {
+                        health.update(instance.health().await)?;
+                        let shared = Arc::new(Mutex::new(instance));
+                        file_collector_health = Some(spawn_file_collector_health(
+                            shared.clone(),
+                            health.clone(),
+                        ));
+                        file_collector = Some(shared);
+                        info!("file collector started by the service lifecycle");
+                    }
+                    Err(error) => {
+                        warn!(
+                            code = error.code(),
+                            "file collector failed to start; service continues degraded"
+                        );
+                        health.update(
+                            ModuleHealth::new("collector-file", HealthStatus::Unhealthy)
+                                .with_message(format!("start failed: {}: {}", error.code(), error)),
+                        )?;
+                        if config.file_collector.required {
+                            monitor.shutdown().await;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            None => {
+                warn!("event pipeline unavailable; file collector not started");
+                health.update(
+                    ModuleHealth::new("collector-file", HealthStatus::Degraded)
+                        .with_message("event pipeline unavailable"),
+                )?;
+                if config.file_collector.required {
+                    monitor.shutdown().await;
+                    return Err(USPError::Pipeline(
+                        "event pipeline unavailable while file_collector.required=true".to_string(),
+                    ));
+                }
+            }
+        }
+    } else {
+        health.update(
+            ModuleHealth::new("collector-file", HealthStatus::Stopped)
+                .with_message("file collector disabled by configuration"),
+        )?;
+    }
+
     let server = match serve(config.server.clone(), state).await {
         Ok(server) => server,
         Err(error) => {
@@ -215,6 +294,8 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         device_id,
         collector,
         collector_health,
+        file_collector,
+        file_collector_health,
         _tracing_guard: tracing_guard,
     })
 }
@@ -229,6 +310,21 @@ impl Runtime {
         if let Some(task) = self.collector_health.take() {
             task.abort();
             let _ = task.await;
+        }
+        if let Some(task) = self.file_collector_health.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        // 文件采集器先停：它的进程归因依赖进程采集器的实例表。
+        if let Some(collector) = self.file_collector.take() {
+            let mut guard = collector.lock().await;
+            if let Err(error) = guard.stop_collector().await {
+                error!(code = error.code(), "file collector failed to stop cleanly");
+            }
+            let health = guard.health().await;
+            if let Err(error) = self.health.update(health) {
+                warn!(code = error.code(), "file collector health update failed during shutdown");
+            }
         }
         if let Some(collector) = self.collector.take() {
             let mut guard = collector.lock().await;
@@ -250,6 +346,29 @@ impl Runtime {
             "USP core service stopped gracefully"
         );
     }
+}
+
+/// 文件采集器健康刷新任务。只读取状态，不改变采集行为。
+fn spawn_file_collector_health(
+    collector: Arc<Mutex<WindowsFileCollector>>,
+    health: Arc<HealthAggregator>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(COLLECTOR_HEALTH_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        timer.tick().await;
+        loop {
+            timer.tick().await;
+            let snapshot = {
+                let guard = collector.lock().await;
+                guard.health().await
+            };
+            if let Err(error) = health.update(snapshot) {
+                warn!(code = error.code(), "file collector health refresh failed");
+                break;
+            }
+        }
+    })
 }
 
 /// 采集器健康刷新任务。只读取状态，不改变采集行为。
