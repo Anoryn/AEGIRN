@@ -60,17 +60,6 @@ impl EventProducer {
         }
     }
 
-    fn utilization(&self) -> f64 {
-        if self.max_capacity == 0 {
-            return 0.0;
-        }
-        let len = self
-            .state
-            .queue_len
-            .load(std::sync::atomic::Ordering::Relaxed) as f64;
-        len * 100.0 / self.max_capacity as f64
-    }
-
     /// 投递事件。返回明确的 SendOutcome：调用方必须区分成功、丢弃与保护失败。
     ///
     /// Reject 策略下的背压流程：
@@ -78,108 +67,16 @@ impl EventProducer {
     /// 2. 按水位与事件级别决定是否丢弃（低优先级先丢，同级让位）；
     /// 3. try_send；满载时受保护事件返回 ProtectionFailed（显式失败，不虚报成功）。
     pub async fn send(&self, event: UnifiedEvent) -> SendOutcome {
-        let received_at = Instant::now();
-        self.state
-            .received
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-        if self.tx.is_closed() {
-            return SendOutcome::Closed;
-        }
-
-        match self.policy {
-            QueueFullPolicy::Block => match self.tx.reserve().await {
-                Ok(permit) => self.enqueue(permit, event, received_at),
-                Err(_) => SendOutcome::Closed,
-            },
-            QueueFullPolicy::Reject => {
-                let watermark = self
-                    .state
-                    .watermark
-                    .observe(|| self.utilization(), &self.bp_config);
-                let severity = event.severity;
-                let event_type = event.event_type;
-
-                // 背压丢弃：低优先级先丢，同级不淘汰已入队事件
-                if let Some(reason) = should_drop(watermark, severity, &self.bp_config) {
-                    self.state
-                        .dropped
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.audit.record(DropAuditEntry {
-                        at: chrono::Utc::now(),
-                        kind: AuditKind::Dropped { reason },
-                        severity,
-                        event_type,
-                        queue_len: self.len(),
-                        queue_capacity: self.max_capacity,
-                        watermark,
-                    });
-                    return SendOutcome::Dropped { reason };
-                }
-
-                match self.tx.try_reserve() {
-                    Ok(permit) => self.enqueue(permit, event, received_at),
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        self.state
-                            .queue_full
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if severity >= self.bp_config.protect_min_severity {
-                            // 高危保护失败：显式状态，绝不虚报成功
-                            self.state
-                                .protection_failures
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            self.audit.record(DropAuditEntry {
-                                at: chrono::Utc::now(),
-                                kind: AuditKind::ProtectionFailure,
-                                severity,
-                                event_type,
-                                queue_len: self.len(),
-                                queue_capacity: self.max_capacity,
-                                watermark,
-                            });
-                            self.state.record_error();
-                            SendOutcome::ProtectionFailed
-                        } else {
-                            // 理论上 Critical 水位已拦截；水位刷新窗口期的兜底
-                            self.state
-                                .dropped
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            self.audit.record(DropAuditEntry {
-                                at: chrono::Utc::now(),
-                                kind: AuditKind::Dropped {
-                                    reason: DropReason::QueueFullUnprotected,
-                                },
-                                severity,
-                                event_type,
-                                queue_len: self.len(),
-                                queue_capacity: self.max_capacity,
-                                watermark,
-                            });
-                            SendOutcome::Dropped {
-                                reason: DropReason::QueueFullUnprotected,
-                            }
-                        }
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => SendOutcome::Closed,
-                }
-            }
-        }
-    }
-
-    fn enqueue(
-        &self,
-        permit: Permit<'_, QueuedEvent>,
-        event: UnifiedEvent,
-        received_at: Instant,
-    ) -> SendOutcome {
-        self.state.enqueued.fetch_add(1, Relaxed);
-        self.state.queue_len.fetch_add(1, Relaxed);
-        self.state.ingress_latency.record(received_at.elapsed());
-        self.state
-            .watermark
-            .observe(|| self.utilization(), &self.bp_config);
-        permit.send(QueuedEvent { event, received_at });
-        SendOutcome::Accepted
+        enqueue_event(
+            &self.tx,
+            self.max_capacity,
+            &self.state,
+            self.policy,
+            &self.bp_config,
+            &self.audit,
+            event,
+        )
+        .await
     }
 
     pub fn len(&self) -> usize {
@@ -205,6 +102,126 @@ impl EventProducer {
 /// 类型别名：与 EventSink 同义，便于阅读。
 pub trait EventConsumer: EventSink {}
 impl<T: EventSink> EventConsumer for T {}
+
+/// 队列利用率（0..=100）。`capacity == 0` 时返回 0，避免除零。
+pub(crate) fn utilization_of(state: &PipelineState, capacity: usize) -> f64 {
+    if capacity == 0 {
+        return 0.0;
+    }
+    state.queue_len.load(Relaxed) as f64 * 100.0 / capacity as f64
+}
+
+/// 唯一的有界入队实现：共享队列（`EventProducer`）与采集器独立队列（`LaneProducer`）
+/// 共用同一套背压语义，避免两处实现随时间漂移。
+pub(crate) async fn enqueue_event(
+    tx: &Sender<QueuedEvent>,
+    capacity: usize,
+    state: &Arc<PipelineState>,
+    policy: QueueFullPolicy,
+    bp: &Arc<BackpressureConfig>,
+    audit: &Arc<DropAudit>,
+    event: UnifiedEvent,
+) -> SendOutcome {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let received_at = Instant::now();
+    state.received.fetch_add(1, Relaxed);
+
+    if tx.is_closed() {
+        return SendOutcome::Closed;
+    }
+
+    match policy {
+        QueueFullPolicy::Block => match tx.reserve().await {
+            Ok(permit) => commit_permit(permit, event, received_at, state, capacity, bp),
+            Err(_) => SendOutcome::Closed,
+        },
+        QueueFullPolicy::Reject => {
+            let watermark = state
+                .watermark
+                .observe(|| utilization_of(state, capacity), bp);
+            let severity = event.severity;
+            let event_type = event.event_type;
+
+            // 背压丢弃：低优先级先丢，同级不淘汰已入队事件
+            if let Some(reason) = should_drop(watermark, severity, bp) {
+                state.dropped.fetch_add(1, Relaxed);
+                audit.record(DropAuditEntry {
+                    at: chrono::Utc::now(),
+                    kind: AuditKind::Dropped { reason },
+                    severity,
+                    event_type,
+                    queue_len: depth_of(state),
+                    queue_capacity: capacity,
+                    watermark,
+                });
+                return SendOutcome::Dropped { reason };
+            }
+
+            match tx.try_reserve() {
+                Ok(permit) => commit_permit(permit, event, received_at, state, capacity, bp),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    state.queue_full.fetch_add(1, Relaxed);
+                    if severity >= bp.protect_min_severity {
+                        // 高危保护失败：显式状态，绝不虚报成功
+                        state.protection_failures.fetch_add(1, Relaxed);
+                        audit.record(DropAuditEntry {
+                            at: chrono::Utc::now(),
+                            kind: AuditKind::ProtectionFailure,
+                            severity,
+                            event_type,
+                            queue_len: depth_of(state),
+                            queue_capacity: capacity,
+                            watermark,
+                        });
+                        state.record_error();
+                        SendOutcome::ProtectionFailed
+                    } else {
+                        // 理论上 Critical 水位已拦截；水位刷新窗口期的兜底
+                        state.dropped.fetch_add(1, Relaxed);
+                        audit.record(DropAuditEntry {
+                            at: chrono::Utc::now(),
+                            kind: AuditKind::Dropped {
+                                reason: DropReason::QueueFullUnprotected,
+                            },
+                            severity,
+                            event_type,
+                            queue_len: depth_of(state),
+                            queue_capacity: capacity,
+                            watermark,
+                        });
+                        SendOutcome::Dropped {
+                            reason: DropReason::QueueFullUnprotected,
+                        }
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => SendOutcome::Closed,
+            }
+        }
+    }
+}
+
+pub(crate) fn depth_of(state: &PipelineState) -> usize {
+    state.queue_len.load(Relaxed) as usize
+}
+
+fn commit_permit(
+    permit: Permit<'_, QueuedEvent>,
+    event: UnifiedEvent,
+    received_at: Instant,
+    state: &Arc<PipelineState>,
+    capacity: usize,
+    bp: &Arc<BackpressureConfig>,
+) -> SendOutcome {
+    state.enqueued.fetch_add(1, Relaxed);
+    state.queue_len.fetch_add(1, Relaxed);
+    state.ingress_latency.record(received_at.elapsed());
+    state
+        .watermark
+        .observe(|| utilization_of(state, capacity), bp);
+    permit.send(QueuedEvent { event, received_at });
+    SendOutcome::Accepted
+}
 
 #[cfg(test)]
 mod tests {

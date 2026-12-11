@@ -8,12 +8,17 @@ pub mod config;
 pub mod dedup;
 pub mod filter;
 pub mod health;
+pub mod isolation;
 pub mod manager;
 pub mod normalize;
 pub mod processing;
 pub mod queue;
 
 pub use config::PipelineConfig;
+pub use isolation::{
+    CollectorLane, IsolationConfig, IsolationHealth, LaneConfig, LaneHealth, LaneProducer, LaneSet,
+    SchedulerConfig,
+};
 pub use dedup::{
     DedupConfig, DedupEngine, DedupOutcome, DedupPolicy, DedupStatsSnapshot,
 };
