@@ -52,8 +52,9 @@
 | 4 | `3997089` | `feat(api): filter file events by operation and path` |
 | 5 | `f2d0856` | `fix(collector): gate read/write at decode and prove real file chain end to end` |
 | 6 | `4a50131` | `docs(phase3-m2): document file collector, path resolution, normalization and service integration` |
+| 7 | `493c282` | `docs(phase3-m2): add test report and final acceptance report` |
 
-注：`test-report.md` 与本报告为最后产出的文档，工作区另有受保护的 `.workbuddy/memory/2026-12-10.md` 未提交修改（按规则不暂存、不提交）。全程未执行 `git push`。
+注：`test-report.md` 与本报告由第 7 段提交纳入版本库。工作区另有受保护的 `.workbuddy/memory/2026-12-10.md` 未提交修改（按规则不暂存、不提交）。全程未执行 `git push`。
 
 ## 3. 需求逐项验收表
 
@@ -174,9 +175,9 @@ M2 完成 Windows 文件系统事件采集最小闭环：以独立 ETW 会话订
 | 项目 | 内容 |
 | --- | --- |
 | 验收结论 | 有条件通过 |
-| 交付范围 | 阶段 3 / M2：Windows 文件系统事件采集（代码模块 + 7 份文档 + 6 段提交链） |
-| 代码基线 | `main`（M1 完成后 `b8eb54b`），提交链 `e31d65f` → `4a50131` |
+| 交付范围 | 阶段 3 / M2：Windows 文件系统事件采集（代码模块 + 7 份文档 + 7 段提交链） |
+| 代码基线 | `main`（M1 完成后 `b8eb54b`），提交链 `e31d65f` → `493c282` |
 | 测试基线 | 295 通过 / 0 失败（编译 37.5 秒）；M2 端到端 2 用例 18.2 秒 |
-| 提交状态 | 6 段提交均已完成，未 Push；受保护 memory 文件未暂存提交 |
+| 提交状态 | 7 段提交均已完成，未 Push；受保护 memory 文件未暂存提交 |
 | 残余风险 | 见 §7（洪峰背压丢弃、非管理员未实测、`cmd del` 语义、指针复用残余） |
 | 签收日期 | 2026-12-11 |
