@@ -386,6 +386,9 @@ mod tests {
             let mut state = test_state("secret-token");
             let metrics = PipelineMetrics {
                 sampled_at: Utc::now(),
+                isolation: None,
+                scheduler: None,
+                batch: None,
                 event_received_per_second: None,
                 queue: None,
                 drops: None,
@@ -492,6 +495,9 @@ mod tests {
         let config = PipelineConfig::default();
         let metrics = PipelineMetrics {
             sampled_at: Utc::now(),
+            isolation: None,
+            scheduler: None,
+            batch: None,
             event_received_per_second: Some(2.0),
             queue: Some(runtime.snapshot(config.queue_capacity, &config.backpressure)),
             drops: None,
