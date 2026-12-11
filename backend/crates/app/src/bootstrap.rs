@@ -9,9 +9,12 @@ use usp_app_common::{DeviceId, USPError, USPResult};
 use usp_app_core::{Module, ModuleHealth};
 use usp_auth::{generate_token, TokenVerifier};
 use usp_collector_core::{
-    FileEventNormalizer, FilePipelineEventSink, PipelineEventSink, ProcessEventNormalizer,
+    DnsEventNormalizer, DnsPipelineEventSink, FileEventNormalizer, FilePipelineEventSink,
+    NetworkEventNormalizer, NetworkPipelineEventSink, PipelineEventSink, ProcessEventNormalizer,
 };
-use usp_collector_windows::{WindowsFileCollector, WindowsProcessCollector};
+use usp_collector_windows::{
+    WindowsDnsCollector, WindowsFileCollector, WindowsNetworkCollector, WindowsProcessCollector,
+};
 use usp_config::{
     config_path_from_env, ensure_storage_dir, load_from_path, load_or_create_device_id,
     write_default_template, AppConfig, ResolvedPaths,
@@ -40,6 +43,12 @@ pub struct Runtime {
     /// 文件采集器。`None` 表示未启用或启动失败（服务以降级状态继续运行）。
     pub file_collector: Option<Arc<Mutex<WindowsFileCollector>>>,
     file_collector_health: Option<JoinHandle<()>>,
+    /// 网络连接采集器（阶段 3 / M3-A）。`None` 表示未启用或启动失败。
+    pub network_collector: Option<Arc<Mutex<WindowsNetworkCollector>>>,
+    network_collector_health: Option<JoinHandle<()>>,
+    /// DNS 查询采集器（阶段 3 / M3-B）。`None` 表示未启用或启动失败。
+    pub dns_collector: Option<Arc<Mutex<WindowsDnsCollector>>>,
+    dns_collector_health: Option<JoinHandle<()>>,
     pub _tracing_guard: TracingGuard,
 }
 
@@ -273,6 +282,133 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         )?;
     }
 
+    // 网络连接采集器（阶段 3 / M3-A）。独立 ETW 会话（`USP-NetworkCollector`）与独立有界
+    // 队列，与进程/文件采集器互不挤占；共享同一份实例追踪表以保证归因一致。
+    // 启动失败默认降级：网络采集不可用不应让整个服务不可用。
+    let mut network_collector: Option<Arc<Mutex<WindowsNetworkCollector>>> = None;
+    let mut network_collector_health: Option<JoinHandle<()>> = None;
+    if config.network_collector.enabled {
+        match monitor.producer() {
+            Some(producer) => {
+                let sink = Arc::new(NetworkPipelineEventSink::new(
+                    producer,
+                    NetworkEventNormalizer::new(device_id),
+                ));
+                let tracker = shared_tracker(&collector, "network").await;
+                let mut instance =
+                    WindowsNetworkCollector::new(config.network_collector.clone(), sink, tracker);
+                health.update(ModuleHealth::new("collector-network", HealthStatus::Starting))?;
+                match instance.start_with_device(device_id).await {
+                    Ok(()) => {
+                        health.update(instance.health().await)?;
+                        let shared = Arc::new(Mutex::new(instance));
+                        network_collector_health = Some(spawn_network_collector_health(
+                            shared.clone(),
+                            health.clone(),
+                        ));
+                        network_collector = Some(shared);
+                        info!("network collector started by the service lifecycle");
+                    }
+                    Err(error) => {
+                        warn!(
+                            code = error.code(),
+                            "network collector failed to start; service continues degraded"
+                        );
+                        health.update(
+                            ModuleHealth::new("collector-network", HealthStatus::Unhealthy)
+                                .with_message(format!("start failed: {}: {}", error.code(), error)),
+                        )?;
+                        if config.network_collector.required {
+                            monitor.shutdown().await;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            None => {
+                warn!("event pipeline unavailable; network collector not started");
+                health.update(
+                    ModuleHealth::new("collector-network", HealthStatus::Degraded)
+                        .with_message("event pipeline unavailable"),
+                )?;
+                if config.network_collector.required {
+                    monitor.shutdown().await;
+                    return Err(USPError::Pipeline(
+                        "event pipeline unavailable while network_collector.required=true"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    } else {
+        health.update(
+            ModuleHealth::new("collector-network", HealthStatus::Stopped)
+                .with_message("network collector disabled by configuration"),
+        )?;
+    }
+
+    // DNS 查询采集器（阶段 3 / M3-B）。与网络采集器生命周期完全独立。
+    let mut dns_collector: Option<Arc<Mutex<WindowsDnsCollector>>> = None;
+    let mut dns_collector_health: Option<JoinHandle<()>> = None;
+    if config.dns_collector.enabled {
+        match monitor.producer() {
+            Some(producer) => {
+                let sink = Arc::new(DnsPipelineEventSink::new(
+                    producer,
+                    DnsEventNormalizer::new(device_id),
+                ));
+                let tracker = shared_tracker(&collector, "dns").await;
+                let mut instance = WindowsDnsCollector::new(config.dns_collector.clone(), sink)
+                    .with_tracker(tracker);
+                health.update(ModuleHealth::new("collector-dns", HealthStatus::Starting))?;
+                match instance.start_with_device(device_id).await {
+                    Ok(()) => {
+                        health.update(instance.health().await)?;
+                        let shared = Arc::new(Mutex::new(instance));
+                        dns_collector_health = Some(spawn_dns_collector_health(
+                            shared.clone(),
+                            health.clone(),
+                        ));
+                        dns_collector = Some(shared);
+                        info!("dns collector started by the service lifecycle");
+                    }
+                    Err(error) => {
+                        warn!(
+                            code = error.code(),
+                            "dns collector failed to start; service continues degraded"
+                        );
+                        health.update(
+                            ModuleHealth::new("collector-dns", HealthStatus::Unhealthy)
+                                .with_message(format!("start failed: {}: {}", error.code(), error)),
+                        )?;
+                        if config.dns_collector.required {
+                            monitor.shutdown().await;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            None => {
+                warn!("event pipeline unavailable; dns collector not started");
+                health.update(
+                    ModuleHealth::new("collector-dns", HealthStatus::Degraded)
+                        .with_message("event pipeline unavailable"),
+                )?;
+                if config.dns_collector.required {
+                    monitor.shutdown().await;
+                    return Err(USPError::Pipeline(
+                        "event pipeline unavailable while dns_collector.required=true".to_string(),
+                    ));
+                }
+            }
+        }
+    } else {
+        health.update(
+            ModuleHealth::new("collector-dns", HealthStatus::Stopped)
+                .with_message("dns collector disabled by configuration"),
+        )?;
+    }
+
     let server = match serve(config.server.clone(), state).await {
         Ok(server) => server,
         Err(error) => {
@@ -296,6 +432,10 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         collector_health,
         file_collector,
         file_collector_health,
+        network_collector,
+        network_collector_health,
+        dns_collector,
+        dns_collector_health,
         _tracing_guard: tracing_guard,
     })
 }
@@ -315,7 +455,37 @@ impl Runtime {
             task.abort();
             let _ = task.await;
         }
-        // 文件采集器先停：它的进程归因依赖进程采集器的实例表。
+        if let Some(task) = self.network_collector_health.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = self.dns_collector_health.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        // 网络与 DNS 采集器先停：它们的归因也读取进程实例表，必须早于进程采集器停止，
+        // 否则停止前的最后一批事件会退化为无归因。两者彼此独立，任一失败不影响另一个。
+        if let Some(collector) = self.network_collector.take() {
+            let mut guard = collector.lock().await;
+            if let Err(error) = guard.stop_collector().await {
+                error!(code = error.code(), "network collector failed to stop cleanly");
+            }
+            let health = guard.health().await;
+            if let Err(error) = self.health.update(health) {
+                warn!(code = error.code(), "network collector health update failed during shutdown");
+            }
+        }
+        if let Some(collector) = self.dns_collector.take() {
+            let mut guard = collector.lock().await;
+            if let Err(error) = guard.stop_collector().await {
+                error!(code = error.code(), "dns collector failed to stop cleanly");
+            }
+            let health = guard.health().await;
+            if let Err(error) = self.health.update(health) {
+                warn!(code = error.code(), "dns collector health update failed during shutdown");
+            }
+        }
+        // 文件采集器随后停：它的进程归因依赖进程采集器的实例表。
         if let Some(collector) = self.file_collector.take() {
             let mut guard = collector.lock().await;
             if let Err(error) = guard.stop_collector().await {
@@ -369,6 +539,72 @@ fn spawn_file_collector_health(
             }
         }
     })
+}
+
+/// 网络采集器健康刷新任务。只读取状态，不改变采集行为。
+fn spawn_network_collector_health(
+    collector: Arc<Mutex<WindowsNetworkCollector>>,
+    health: Arc<HealthAggregator>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(COLLECTOR_HEALTH_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        timer.tick().await;
+        loop {
+            timer.tick().await;
+            let snapshot = {
+                let guard = collector.lock().await;
+                guard.health().await
+            };
+            if let Err(error) = health.update(snapshot) {
+                warn!(code = error.code(), "network collector health refresh failed");
+                break;
+            }
+        }
+    })
+}
+
+/// DNS 采集器健康刷新任务。只读取状态，不改变采集行为。
+fn spawn_dns_collector_health(
+    collector: Arc<Mutex<WindowsDnsCollector>>,
+    health: Arc<HealthAggregator>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(COLLECTOR_HEALTH_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        timer.tick().await;
+        loop {
+            timer.tick().await;
+            let snapshot = {
+                let guard = collector.lock().await;
+                guard.health().await
+            };
+            if let Err(error) = health.update(snapshot) {
+                warn!(code = error.code(), "dns collector health refresh failed");
+                break;
+            }
+        }
+    })
+}
+
+/// 取进程采集器共享的实例追踪表。进程采集器未运行时返回 `None` 并告警：
+/// 采集照常进行，只是事件不带进程归因（不伪造实例）。
+async fn shared_tracker(
+    collector: &Option<Arc<Mutex<WindowsProcessCollector>>>,
+    label: &str,
+) -> Option<Arc<std::sync::Mutex<usp_collector_core::InstanceTracker>>> {
+    match collector.as_ref() {
+        Some(shared) => {
+            let guard = shared.lock().await;
+            Some(guard.tracker())
+        }
+        None => {
+            warn!(
+                "{label} events will be recorded without process attribution: process collector is not running"
+            );
+            None
+        }
+    }
 }
 
 /// 采集器健康刷新任务。只读取状态，不改变采集行为。
