@@ -2430,6 +2430,7 @@ dependencies = [
  "usp-app-common",
  "usp-event-model",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
