@@ -68,16 +68,69 @@ pub enum ProcessAction {
 }
 
 /// `file` 事件载荷。
+///
+/// 阶段 3 / M2 追加的字段全部为可选（`#[serde(default)]`），旧数据反序列化保持兼容。
+/// `path` 为**标准化后的 Win32 路径**；无法确定时为空串并进入 `completeness`，
+/// 绝不写入推测值。`raw_path` 保留提供程序原值（通常是 NT 设备路径）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct FilePayload {
     pub operation: FileOperation,
+    /// 标准化路径（Win32）。无法确定时为空串，并在 `completeness` 标记 `path`。
     pub path: String,
+    /// 提供程序给出的原始路径（未规范化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_path: Option<String>,
+    /// 重命名前的标准化路径（仅重命名事件）。
     pub old_path: Option<String>,
+    /// 重命名前的原始路径（仅重命名事件）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_raw_path: Option<String>,
+    /// 文件对象标识（内核 `FileObject` 指针，十六进制字符串）。
+    ///
+    /// 以字符串而非数字表达：64 位指针超出 JSON 数字的安全整数范围，数字会丢精度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
     pub sha256: Option<String>,
+    /// 文件大小。ETW 文件事件不提供文件长度（`IOSize` 是本次 I/O 传输长度，不是文件大小），
+    /// 因此本采集器不填该字段，只在 `completeness` 中标记缺失。
     pub size: Option<u64>,
     pub signature_status: u8,
     pub risk_tags: Vec<String>,
+    /// 缺失字段的稳定标识集合。为空表示该事件所需字段全部取到。
+    #[serde(default)]
+    pub completeness: Vec<String>,
+    /// 采集器元数据（提供程序、事件 ID/版本、文件对象/文件键、路径来源、进程关联状态）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<FileCollectorMetadata>,
+}
+
+/// 文件事件采集器元数据。用于审计"事件从哪条记录、以何种关联方式标准化而来"。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct FileCollectorMetadata {
+    /// 提供程序名称。
+    pub provider: String,
+    /// 提供程序事件 ID。
+    pub provider_event_id: u16,
+    /// 提供程序事件版本。
+    pub provider_event_version: u8,
+    /// ETW 记录时间（与事件发生时间可能不同）。
+    pub recorded_at: DateTime<Utc>,
+    /// 内核文件对象指针（十六进制字符串，与 `object_id` 相同，便于按事件取证）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_object: Option<String>,
+    /// 内核文件键（FCB 指针，十六进制字符串）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_key: Option<String>,
+    /// 路径来源：`event` / `file_object` / `file_key`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_source: Option<String>,
+    /// 进程关联状态：`live_instance` / `recent_exit` / `unmatched` / `mismatch`。
+    pub process_attribution: String,
+    /// 创建事件请求的属性位（`CreateAttributes`）。仅作取证原值，不作为文件属性对外声称。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_attributes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,7 +142,34 @@ pub enum FileOperation {
     Move,
     Rename,
     Access,
+    /// 打开已存在的对象（阶段 3 / M2：ETW `Create` 事件的处置方式不可得，按打开处理）。
+    Open,
+    /// 读取（阶段 3 / M2）。
+    Read,
+    /// 写入（阶段 3 / M2）。
+    Write,
+    /// 关闭句柄（阶段 3 / M2）。
+    Close,
     AttributeChange,
+}
+
+impl FileOperation {
+    /// 稳定文本口径。与数据库 `file_event.operation` 及查询过滤参数一致。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Modify => "modify",
+            Self::Delete => "delete",
+            Self::Move => "move",
+            Self::Rename => "rename",
+            Self::Access => "access",
+            Self::Open => "open",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Close => "close",
+            Self::AttributeChange => "attribute_change",
+        }
+    }
 }
 
 /// `network` 事件载荷（V1 仅元数据，对应 ADR R1）。
@@ -232,5 +312,63 @@ mod tests {
         })
         .unwrap();
         assert!(!json.contains("payload_data"));
+    }
+
+    #[test]
+    fn file_payload_roundtrips_with_m2_fields() {
+        let payload = FilePayload {
+            operation: FileOperation::Rename,
+            path: r"C:\Temp\b.txt".to_string(),
+            raw_path: Some(r"\Device\HarddiskVolume3\Temp\b.txt".to_string()),
+            old_path: Some(r"C:\Temp\a.txt".to_string()),
+            old_raw_path: Some(r"\Device\HarddiskVolume3\Temp\a.txt".to_string()),
+            object_id: Some("0xffffab8462d9ad90".to_string()),
+            sha256: None,
+            size: None,
+            signature_status: 0,
+            risk_tags: Vec::new(),
+            completeness: vec!["size".to_string(), "file_attributes".to_string()],
+            collector: Some(FileCollectorMetadata {
+                provider: "Microsoft-Windows-Kernel-File".to_string(),
+                provider_event_id: 27,
+                provider_event_version: 1,
+                recorded_at: Utc::now(),
+                file_object: Some("0xffffab8462d9ad90".to_string()),
+                file_key: Some("0xffff8201d4b588d0".to_string()),
+                path_source: Some("event".to_string()),
+                process_attribution: "live_instance".to_string(),
+                create_attributes: None,
+            }),
+        };
+        let json = serde_json::to_string(&payload).unwrap();
+        let decoded: FilePayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.operation, FileOperation::Rename);
+        assert_eq!(decoded.operation.as_str(), "rename");
+        assert_eq!(decoded.old_path.as_deref(), Some(r"C:\Temp\a.txt"));
+        assert_eq!(decoded.completeness.len(), 2);
+        assert_eq!(
+            decoded.collector.unwrap().process_attribution,
+            "live_instance"
+        );
+    }
+
+    /// 阶段 2 的文件载荷（无 M2 字段）必须仍可反序列化。
+    #[test]
+    fn legacy_file_payload_still_deserializes() {
+        let legacy = serde_json::json!({
+            "operation": "create",
+            "path": "C:\\Temp\\a.txt",
+            "old_path": null,
+            "sha256": null,
+            "size": 12,
+            "signature_status": 0,
+            "risk_tags": []
+        });
+        let decoded: FilePayload = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.operation, FileOperation::Create);
+        assert_eq!(decoded.size, Some(12));
+        assert!(decoded.raw_path.is_none());
+        assert!(decoded.object_id.is_none());
+        assert!(decoded.collector.is_none());
     }
 }

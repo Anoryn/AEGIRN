@@ -73,6 +73,140 @@ impl ProcessCollectorConfig {
     }
 }
 
+/// 文件采集器 ETW 会话默认名称。
+pub const DEFAULT_FILE_SESSION_NAME: &str = "USP-FileCollector";
+
+/// Windows 文件系统事件采集器配置（阶段 3 / M2）。作为 `AppConfig.file_collector` 嵌入。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileCollectorConfig {
+    /// 是否启用文件事件采集。关闭时服务其余功能照常运行。
+    pub enabled: bool,
+    /// 启动失败是否阻断整个服务。默认 `false`：采集失败降级，不影响查询与持久化。
+    pub required: bool,
+    /// ETW 实时会话名称。变更会让旧会话成为孤儿，必须同时清理。
+    pub session_name: String,
+    /// 是否采集高频的 `Read`/`Write` 事件。
+    ///
+    /// 实测（Windows 11 26100，开发机空闲状态）：整机 Read+Write 约 1 万个事件/秒，
+    /// 是本模块其它事件量级的上千倍。默认关闭以避免默认部署下压垮持久化；
+    /// 需要读写字迹分析时显式开启，并通过 `bridge_capacity` 与流水线背压控制内存。
+    pub include_read_write: bool,
+    /// 回调与分发任务之间的有界队列容量（事件数）。
+    pub bridge_capacity: usize,
+    /// 文件对象 → 路径关联缓存的容量上限（条目数）。
+    pub path_cache_capacity: usize,
+    /// 关联缓存的存活时间（秒）。超时即视为不可信并淘汰。
+    pub path_cache_ttl_sec: u64,
+    /// 是否按 PID 关联进程实例（复用 M1 的进程实例追踪表）。
+    pub resolve_process_instance: bool,
+    /// 停止时等待分发任务排空队列的最长时间（毫秒）。
+    pub shutdown_timeout_ms: u64,
+}
+
+impl Default for FileCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            required: false,
+            session_name: DEFAULT_FILE_SESSION_NAME.to_string(),
+            include_read_write: false,
+            bridge_capacity: 16_384,
+            path_cache_capacity: 16_384,
+            path_cache_ttl_sec: 120,
+            resolve_process_instance: true,
+            shutdown_timeout_ms: 5_000,
+        }
+    }
+}
+
+impl FileCollectorConfig {
+    pub fn validate(&self) -> USPResult<()> {
+        if self.session_name.trim().is_empty() {
+            return Err(USPError::Config(
+                "file_collector.session_name must not be empty".to_string(),
+            ));
+        }
+        if self.session_name.len() > 200 {
+            return Err(USPError::Config(
+                "file_collector.session_name must be shorter than 200 bytes".to_string(),
+            ));
+        }
+        // 两个采集器不得共用会话名：同名会话会被后启动者抢占。
+        if self.session_name == DEFAULT_SESSION_NAME {
+            return Err(USPError::Config(
+                "file_collector.session_name must differ from the process collector session".to_string(),
+            ));
+        }
+        if !(64..=8_388_608).contains(&self.bridge_capacity) {
+            return Err(USPError::Config(
+                "file_collector.bridge_capacity must be in 64..=8388608".to_string(),
+            ));
+        }
+        if !(64..=1_048_576).contains(&self.path_cache_capacity) {
+            return Err(USPError::Config(
+                "file_collector.path_cache_capacity must be in 64..=1048576".to_string(),
+            ));
+        }
+        if !(1..=3_600).contains(&self.path_cache_ttl_sec) {
+            return Err(USPError::Config(
+                "file_collector.path_cache_ttl_sec must be in 1..=3600".to_string(),
+            ));
+        }
+        if !(100..=120_000).contains(&self.shutdown_timeout_ms) {
+            return Err(USPError::Config(
+                "file_collector.shutdown_timeout_ms must be in 100..=120000".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod file_config_tests {
+    use super::*;
+
+    #[test]
+    fn file_collector_defaults_are_valid_and_conservative() {
+        let config = FileCollectorConfig::default();
+        config.validate().unwrap();
+        assert!(config.enabled);
+        assert!(!config.required);
+        assert!(
+            !config.include_read_write,
+            "高频读/写事件默认关闭，避免默认部署压垮持久化"
+        );
+        assert_ne!(config.session_name, DEFAULT_SESSION_NAME);
+    }
+
+    #[test]
+    fn file_collector_rejects_shared_session_and_bad_limits() {
+        let mut config = FileCollectorConfig::default();
+        config.session_name = DEFAULT_SESSION_NAME.to_string();
+        assert!(config.validate().is_err());
+
+        let mut config = FileCollectorConfig::default();
+        config.session_name = " ".into();
+        assert!(config.validate().is_err());
+
+        let mut config = FileCollectorConfig::default();
+        config.bridge_capacity = 8;
+        assert!(config.validate().is_err());
+
+        let mut config = FileCollectorConfig::default();
+        config.path_cache_capacity = 1;
+        assert!(config.validate().is_err());
+
+        let mut config = FileCollectorConfig::default();
+        config.path_cache_ttl_sec = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = FileCollectorConfig::default();
+        config.shutdown_timeout_ms = 1;
+        assert!(config.validate().is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

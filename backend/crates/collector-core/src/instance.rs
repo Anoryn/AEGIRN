@@ -82,6 +82,51 @@ pub struct TrackerStatsSnapshot {
     pub evicted_instances: u64,
     pub create_time_mismatch: u64,
     pub tracked_live: u64,
+    pub tracked_recent: u64,
+}
+
+/// 近期退出的进程实例。用于给"迟到"的事件（例如文件事件批处理晚于退出事件）归因。
+#[derive(Debug, Clone)]
+pub struct RecentExit {
+    pub instance_id: InstanceId,
+    pub pid: u32,
+    pub correlation: CorrelationId,
+    pub exit_time: DateTime<Utc>,
+}
+
+/// 按 PID 解析进程实例的结果。
+#[derive(Debug, Clone)]
+pub struct PidResolution {
+    /// 命中存活实例。
+    pub live: Option<LiveInstance>,
+    /// 命中近期退出实例（事件时间与退出时间相近）。
+    pub recent: Option<RecentExit>,
+    /// 事件时间早于实例创建时间：PID 已被复用或时钟异常，禁止关联。
+    pub mismatched: bool,
+}
+
+impl PidResolution {
+    pub fn unmatched() -> Self {
+        Self {
+            live: None,
+            recent: None,
+            mismatched: false,
+        }
+    }
+
+    pub fn instance_id(&self) -> Option<InstanceId> {
+        self.live
+            .as_ref()
+            .map(|live| live.instance_id)
+            .or_else(|| self.recent.as_ref().map(|recent| recent.instance_id))
+    }
+
+    pub fn correlation(&self) -> Option<CorrelationId> {
+        self.live
+            .as_ref()
+            .map(|live| live.correlation)
+            .or_else(|| self.recent.as_ref().map(|recent| recent.correlation))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -102,8 +147,14 @@ pub struct InstanceTracker {
     max_tracked: usize,
     live: HashMap<u32, LiveInstance>,
     order: VecDeque<u32>,
+    /// 近期退出实例（FIFO，容量固定）。给迟到事件归因，不做无限历史。
+    recent: VecDeque<RecentExit>,
     stats: TrackerStats,
 }
+
+/// 近期退出缓存的容量与有效期。两者都固定，避免内存随运行时间增长。
+const RECENT_EXIT_CAPACITY: usize = 2_048;
+const RECENT_EXIT_TTL_SEC: i64 = 120;
 
 impl InstanceTracker {
     pub fn new(device_id: DeviceId, max_tracked: usize) -> Self {
@@ -112,6 +163,7 @@ impl InstanceTracker {
             max_tracked: max_tracked.max(1),
             live: HashMap::new(),
             order: VecDeque::new(),
+            recent: VecDeque::new(),
             stats: TrackerStats::default(),
         }
     }
@@ -146,7 +198,47 @@ impl InstanceTracker {
             evicted_instances: self.stats.evicted_instances,
             create_time_mismatch: self.stats.create_time_mismatch,
             tracked_live: self.live.len() as u64,
+            tracked_recent: self.recent.len() as u64,
         }
+    }
+
+    /// 按 PID 解析进程实例，供无创建事件的关联方（文件事件）使用。
+    ///
+    /// PID 会复用，因此**不把 PID 当作唯一标识**：
+    /// - 事件时间早于存活实例的创建时间（超过容忍窗口）→ 判定为复用/时钟异常，不关联；
+    /// - 存活表中没有时，回落到"近期退出"表，仅当事件时间与退出时间相差不超过 TTL 才关联；
+    /// - 两者都不命中 → 未关联，调用方必须保留事件并标记缺失。
+    pub fn resolve_pid(&self, pid: u32, at: DateTime<Utc>) -> PidResolution {
+        if pid == 0 || pid == u32::MAX {
+            return PidResolution::unmatched();
+        }
+        if let Some(live) = self.live.get(&pid) {
+            if at < live.created_at - chrono::Duration::seconds(CREATE_TIME_TOLERANCE_SEC) {
+                return PidResolution {
+                    live: None,
+                    recent: None,
+                    mismatched: true,
+                };
+            }
+            return PidResolution {
+                live: Some(live.clone()),
+                recent: None,
+                mismatched: false,
+            };
+        }
+        if let Some(recent) = self
+            .recent
+            .iter()
+            .rev()
+            .find(|recent| recent.pid == pid && (at - recent.exit_time).num_seconds().abs() <= RECENT_EXIT_TTL_SEC)
+        {
+            return PidResolution {
+                live: None,
+                recent: Some(recent.clone()),
+                mismatched: false,
+            };
+        }
+        PidResolution::unmatched()
     }
 
     /// 解析创建事件。
@@ -234,6 +326,13 @@ impl InstanceTracker {
                         create_time_mismatch: true,
                     }
                 } else {
+                    let recent = RecentExit {
+                        instance_id: live.instance_id,
+                        pid: live.pid,
+                        correlation: live.correlation,
+                        exit_time: raw.event_time(),
+                    };
+                    self.remember_exit(recent);
                     ExitOutcome {
                         instance_id: live.instance_id,
                         matched: true,
@@ -244,17 +343,36 @@ impl InstanceTracker {
             }
             None => {
                 self.stats.unmatched_exits += 1;
+                let instance_id = Self::derive_instance_id(
+                    self.device_id,
+                    raw.pid,
+                    raw.effective_create_time(),
+                );
+                let correlation = CorrelationId::from_uuid(Uuid::new_v5(
+                    &CORRELATION_NAMESPACE,
+                    format!("usp/process-chain/{}/{instance_id}", self.device_id).as_bytes(),
+                ));
+                self.remember_exit(RecentExit {
+                    instance_id,
+                    pid: raw.pid,
+                    correlation,
+                    exit_time: raw.event_time(),
+                });
                 ExitOutcome {
-                    instance_id: Self::derive_instance_id(
-                        self.device_id,
-                        raw.pid,
-                        raw.effective_create_time(),
-                    ),
+                    instance_id,
                     matched: false,
                     live: None,
                     create_time_mismatch: false,
                 }
             }
+        }
+    }
+
+    /// 记录近期退出实例（固定容量 FIFO + TTL 清理）。
+    fn remember_exit(&mut self, exit: RecentExit) {
+        self.recent.push_back(exit);
+        while self.recent.len() > RECENT_EXIT_CAPACITY {
+            self.recent.pop_front();
         }
     }
 
@@ -483,5 +601,64 @@ mod tests {
         tracker.on_start(&raw_start(321, None, created));
         tracker.on_start(&raw_start(321, None, created + chrono::Duration::seconds(1)));
         assert_eq!(tracker.stats().missed_exits, 1);
+    }
+
+    /// 文件事件按 PID 归因：存活实例命中。
+    #[test]
+    fn resolve_pid_returns_the_tracked_live_instance() {
+        let mut tracker = InstanceTracker::new(DeviceId::new(), 16);
+        let created = RawProcessEvent::truncate_to_micros(Utc::now() - chrono::Duration::seconds(5));
+        let started = tracker.on_start(&raw_start(5000, None, created));
+        let resolution = tracker.resolve_pid(5000, created + chrono::Duration::seconds(1));
+        assert_eq!(resolution.instance_id(), Some(started.instance.instance_id));
+        assert!(resolution.recent.is_none());
+        assert!(!resolution.mismatched);
+    }
+
+    /// 事件时间早于实例创建时间：PID 被复用，禁止关联。
+    #[test]
+    fn resolve_pid_refuses_events_predating_the_instance() {
+        let mut tracker = InstanceTracker::new(DeviceId::new(), 16);
+        let created = RawProcessEvent::truncate_to_micros(Utc::now());
+        tracker.on_start(&raw_start(5001, None, created));
+        let resolution = tracker.resolve_pid(5001, created - chrono::Duration::minutes(5));
+        assert!(resolution.instance_id().is_none());
+        assert!(resolution.mismatched);
+    }
+
+    /// 退出之后到达的文件事件仍可归因到刚退出的实例。
+    #[test]
+    fn resolve_pid_uses_recent_exits_for_late_events() {
+        let mut tracker = InstanceTracker::new(DeviceId::new(), 16);
+        let created = RawProcessEvent::truncate_to_micros(Utc::now() - chrono::Duration::seconds(10));
+        let started = tracker.on_start(&raw_start(5002, None, created));
+        let exit_at = created + chrono::Duration::seconds(5);
+        tracker.on_exit(&raw_exit(5002, Some(created), exit_at));
+        let resolution = tracker.resolve_pid(5002, exit_at + chrono::Duration::seconds(1));
+        assert_eq!(resolution.instance_id(), Some(started.instance.instance_id));
+        assert!(resolution.live.is_none());
+        assert!(resolution.recent.is_some());
+        assert_eq!(tracker.stats().tracked_recent, 1);
+    }
+
+    /// 无任何记录的 PID：不猜测，直接未关联。
+    #[test]
+    fn resolve_pid_reports_unmatched_for_unknown_process() {
+        let tracker = InstanceTracker::new(DeviceId::new(), 16);
+        let resolution = tracker.resolve_pid(6000, RawProcessEvent::truncate_to_micros(Utc::now()));
+        assert!(resolution.instance_id().is_none());
+        assert!(!resolution.mismatched);
+    }
+
+    /// 近期退出缓存有界，不会随运行时间增长。
+    #[test]
+    fn recent_exit_cache_is_bounded() {
+        let mut tracker = InstanceTracker::new(DeviceId::new(), 16);
+        let created = RawProcessEvent::truncate_to_micros(Utc::now());
+        for pid in 1..=RECENT_EXIT_CAPACITY as u32 + 100 {
+            tracker.on_start(&raw_start(pid, None, created));
+            tracker.on_exit(&raw_exit(pid, Some(created), created + chrono::Duration::milliseconds(1)));
+        }
+        assert_eq!(tracker.stats().tracked_recent as usize, RECENT_EXIT_CAPACITY);
     }
 }
