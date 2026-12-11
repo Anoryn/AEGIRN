@@ -170,6 +170,24 @@ impl FileOperation {
             Self::AttributeChange => "attribute_change",
         }
     }
+
+    /// 解析查询参数中的操作类型。大小写敏感（与 `as_str` 一致），未知值返回 `None`。
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "create" => Self::Create,
+            "modify" => Self::Modify,
+            "delete" => Self::Delete,
+            "move" => Self::Move,
+            "rename" => Self::Rename,
+            "access" => Self::Access,
+            "open" => Self::Open,
+            "read" => Self::Read,
+            "write" => Self::Write,
+            "close" => Self::Close,
+            "attribute_change" => Self::AttributeChange,
+            _ => return None,
+        })
+    }
 }
 
 /// `network` 事件载荷（V1 仅元数据，对应 ADR R1）。

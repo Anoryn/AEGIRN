@@ -19,6 +19,52 @@ pub enum EventOrder {
     Desc,
 }
 
+/// 文件事件维度的过滤条件（阶段 3 / M2）。
+///
+/// 路径比较不区分大小写（下推到 SQL `LOWER()`），与 Windows 文件系统语义一致；
+/// 过滤走 payload 的 JSON 提取，只在时间窗口内扫描，不额外建立 JSON 索引。
+#[derive(Debug, Clone, Default)]
+pub struct FileEventFilter {
+    /// 文件操作类型（`payload.operation`），取值见 `FileOperation::as_str`。
+    pub operation: Option<String>,
+    /// 精确路径（`payload.path`）。
+    pub path: Option<String>,
+    /// 路径前缀（`payload.path`）。
+    pub path_prefix: Option<String>,
+}
+
+impl FileEventFilter {
+    pub fn is_empty(&self) -> bool {
+        self.operation.is_none() && self.path.is_none() && self.path_prefix.is_none()
+    }
+
+    /// 基本校验：长度与字符集。返回 `Err` 表示条件不可用。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(operation) = self.operation.as_deref() {
+            if operation.is_empty()
+                || operation.len() > 32
+                || !operation
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            {
+                return Err("file operation must be a lowercase identifier");
+            }
+        }
+        for value in [self.path.as_deref(), self.path_prefix.as_deref()].into_iter().flatten() {
+            if value.trim().is_empty() {
+                return Err("file path filter must not be empty");
+            }
+            if value.len() > 2048 {
+                return Err("file path filter must be at most 2048 bytes");
+            }
+            if value.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+                return Err("file path filter must not contain control characters");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EventWindow {
     pub start: DateTime<Utc>,
@@ -32,6 +78,8 @@ pub struct EventWindow {
     pub payload_pid: Option<u32>,
     /// 按 payload 中的进程动作过滤（`start` / `exit`）。
     pub process_action: Option<ProcessAction>,
+    /// 文件事件维度过滤（操作类型 / 路径）。
+    pub file: FileEventFilter,
     pub order: EventOrder,
     pub limit: u16,
     pub after: Option<(DateTime<Utc>, Uuid)>,
@@ -130,6 +178,10 @@ impl EventRepository {
         {
             return Err(USPError::InvalidInput("invalid event query bounds".into()));
         }
+        filters
+            .file
+            .validate()
+            .map_err(|reason| USPError::InvalidInput(reason.to_string()))?;
         let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
         query
             .push(EVENT_COLUMNS)
@@ -174,6 +226,24 @@ impl EventRepository {
                     ProcessAction::Exit => "exit",
                 });
         }
+        // 文件维度过滤：payload 的 JSON 提取；路径比较不区分大小写以匹配 Windows 语义。
+        if let Some(operation) = filters.file.operation.as_deref() {
+            query
+                .push(" AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.operation')) = ")
+                .push_bind(operation.to_string());
+        }
+        if let Some(path) = filters.file.path.as_deref() {
+            query
+                .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.path'))) = LOWER(")
+                .push_bind(path.to_string())
+                .push(")");
+        }
+        if let Some(prefix) = filters.file.path_prefix.as_deref() {
+            query
+                .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.path'))) LIKE LOWER(")
+                .push_bind(format!("{}%", escape_like(prefix)))
+                .push(")");
+        }
         let (comparison, order) = match filters.order {
             EventOrder::Asc => (">", " ORDER BY event_time ASC, event_id ASC LIMIT "),
             EventOrder::Desc => ("<", " ORDER BY event_time DESC, event_id DESC LIMIT "),
@@ -201,10 +271,52 @@ impl EventRepository {
     }
 }
 
+/// `LIKE` 通配符转义，避免用户输入被当成模式匹配（`%`/`_`/`\\`）。
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 8);
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '%' => escaped.push_str("\\%"),
+            '_' => escaped.push_str("\\_"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sqlx::Row;
+
+    #[test]
+    fn file_filters_reject_unsafe_values() {
+        let mut filter = FileEventFilter::default();
+        assert!(filter.is_empty());
+        filter.validate().unwrap();
+
+        filter.operation = Some("Write".to_string());
+        assert!(filter.validate().is_err(), "operation must be lowercase");
+        filter.operation = Some("write".to_string());
+        filter.validate().unwrap();
+
+        filter.path = Some("   ".to_string());
+        assert!(filter.validate().is_err());
+        filter.path = Some("C:\\Temp\\a\u{0007}.txt".to_string());
+        assert!(filter.validate().is_err(), "control characters are rejected");
+        filter.path = Some("C:\\Temp\\a.txt".to_string());
+        filter.validate().unwrap();
+    }
+
+    #[test]
+    fn like_wildcards_are_escaped() {
+        assert_eq!(
+            escape_like("C:\\Temp\\100%\\a_b.txt"),
+            "C:\\\\Temp\\\\100\\%\\\\a\\_b.txt"
+        );
+        assert_eq!(escape_like("plain"), "plain");
+    }
 
     #[test]
     fn batch_and_summary_limits_are_defined() {

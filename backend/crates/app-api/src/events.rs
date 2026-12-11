@@ -4,8 +4,8 @@ use axum::extract::{rejection::QueryRejection, Query, State};
 use axum::Json;
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use usp_event_model::{EventType, ProcessAction, Severity};
-use usp_storage::repositories::{EventOrder, EventSummary, EventWindow};
+use usp_event_model::{EventType, FileOperation, ProcessAction, Severity};
+use usp_storage::repositories::{EventOrder, EventSummary, EventWindow, FileEventFilter};
 use usp_storage::{Database, EventRepository};
 use uuid::Uuid;
 
@@ -30,6 +30,12 @@ pub(crate) struct ListParams {
     pid: Option<u32>,
     /// 进程动作：`start` / `exit`。
     action: Option<String>,
+    /// 文件操作类型（`payload.operation`）。要求同时给出 `event_type=file`。
+    operation: Option<String>,
+    /// 文件路径精确匹配（`payload.path`，不区分大小写）。
+    path: Option<String>,
+    /// 文件路径前缀匹配（`payload.path`，不区分大小写）。
+    path_prefix: Option<String>,
     page_size: Option<u16>,
     order: Option<EventOrder>,
     cursor: Option<String>,
@@ -108,6 +114,25 @@ impl ListParams {
                 return Err(ApiFailure::invalid("pid must be a real process id"));
             }
         }
+        let file = FileEventFilter {
+            operation: self.operation.clone(),
+            path: self.path.clone(),
+            path_prefix: self.path_prefix.clone(),
+        };
+        if !file.is_empty() && self.event_type != Some(EventType::File) {
+            // 显式要求：不做"自动改成 file"的隐式改写，避免用户以为在查全部类型。
+            return Err(ApiFailure::invalid(
+                "file filters (operation/path/path_prefix) require event_type=file",
+            ));
+        }
+        file.validate().map_err(ApiFailure::invalid)?;
+        if let Some(operation) = file.operation.as_deref() {
+            if FileOperation::parse(operation).is_none() {
+                return Err(ApiFailure::invalid(
+                    "operation must be one of create/open/read/write/close/rename/delete/move/access/modify/attribute_change",
+                ));
+            }
+        }
         let order = self
             .order
             .or_else(|| cursor.as_ref().map(|cursor| cursor.order))
@@ -145,6 +170,7 @@ impl ListParams {
             event_id: self.event_id,
             payload_pid: self.pid,
             process_action,
+            file,
             limit,
             order,
             after: cursor.map(|cursor| (cursor.time, cursor.id)),
@@ -503,6 +529,117 @@ pub(crate) mod tests {
         let (status, page) = request(&router, &format!("{base}&pid=9999"), true).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(page["items"], json!([]));
+        db.close().await;
+    }
+
+    /// 阶段 3 / M2：按文件操作类型、精确路径与前缀检索真实文件事件（需要 MySQL）。
+    #[tokio::test]
+    async fn mysql_file_filters_select_the_right_events() {
+        let Some(db) = database().await else { return };
+        let time = test_time();
+        let device = DeviceId::new();
+        let process = InstanceId::new();
+        let fixtures = [
+            ("create", r"C:\Temp\UspFileFilters\a.txt"),
+            ("write", r"C:\Temp\UspFileFilters\a.txt"),
+            ("rename", r"C:\Temp\UspFileFilters\b.txt"),
+            ("delete", r"C:\Temp\UspFileFilters\b.txt"),
+        ];
+        let mut events = Vec::new();
+        for (index, (operation, path)) in fixtures.iter().enumerate() {
+            let mut event = UnifiedEvent::new(
+                device,
+                EventType::File,
+                time + TimeDelta::microseconds(index as i64),
+                "etw.kernel_file",
+                Severity::Info,
+                json!({
+                    "operation": operation,
+                    "path": path,
+                    "raw_path": path.replace("C:\\", "\\Device\\HarddiskVolume3\\"),
+                    "completeness": ["size", "file_attributes"],
+                    "collector": {"provider": "Microsoft-Windows-Kernel-File", "provider_event_id": 16,
+                                  "provider_event_version": 1, "recorded_at": time.to_rfc3339(),
+                                  "process_attribution": "live_instance", "path_source": "file_object"}
+                }),
+            );
+            event.process_instance_id = Some(process);
+            events.push(event);
+        }
+        BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &events)
+            .await
+            .unwrap();
+        let start =
+            (time - TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let end =
+            (time + TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let base = format!(
+            "/api/v1/events?start={start}&end={end}&event_type=file&device_id={device}&order=asc"
+        );
+        let router = crate::routes::build_router(state(Some(db.clone())));
+
+        let (status, page) = request(&router, &format!("{base}&operation=write"), true).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["event_type"], "file");
+
+        let (status, page) = request(
+            &router,
+            &format!("{base}&path={}", url_encode(r"C:\Temp\UspFileFilters\a.txt")),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+
+        // 路径比较不区分大小写，与 Windows 语义一致。
+        let (status, page) = request(
+            &router,
+            &format!("{base}&path={}", url_encode(r"c:\temp\uspfilefilters\A.TXT")),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+
+        let (status, page) = request(
+            &router,
+            &format!("{base}&path_prefix={}", url_encode(r"C:\Temp\UspFileFilters\b")),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+
+        // 前缀中的 LIKE 通配符必须被转义，不能匹配到别的路径。
+        let (status, page) = request(
+            &router,
+            &format!("{base}&path_prefix={}", url_encode(r"C:\Temp\UspFileFilters\%")),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["items"], json!([]));
+
+        // 文件过滤必须显式声明 event_type=file。
+        let (status, body) = request(
+            &router,
+            &format!(
+                "/api/v1/events?start={start}&end={end}&event_type=process&operation=write"
+            ),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "E_INVALID_INPUT");
+
+        for query in ["operation=explode", "operation=WRITE", "path=", "path=%00"] {
+            let (status, body) = request(&router, &format!("{base}&{query}"), true).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(body["code"], "E_INVALID_INPUT");
+        }
         db.close().await;
     }
 

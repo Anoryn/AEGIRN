@@ -66,6 +66,50 @@ pub(crate) async fn detail(
 /// 完整性标记上限，防止异常载荷放大响应体。
 const MAX_COMPLETENESS_TOKENS: usize = 16;
 
+/// 路径字段的最大字符数。超长路径截断（列表摘要同样截断，口径一致）。
+const MAX_PATH_CHARS: usize = 1024;
+
+/// 文件事件允许出现在详情里的文本字段（白名单）。
+const FILE_TEXT_FIELDS: &[&str] = &["path", "raw_path", "old_path", "object_id"];
+
+/// 进程关联状态白名单。
+const PROCESS_ATTRIBUTIONS: &[&str] = &["live_instance", "recent_exit", "unmatched", "mismatch"];
+
+/// 路径来源白名单。
+const PATH_SOURCES: &[&str] = &["event", "file_object", "file_key"];
+
+/// 文件操作类型白名单（与 `FileOperation::as_str` 一致）。
+const FILE_OPERATIONS: &[&str] = &[
+    "create",
+    "modify",
+    "delete",
+    "move",
+    "rename",
+    "access",
+    "open",
+    "read",
+    "write",
+    "close",
+    "attribute_change",
+];
+
+/// 只复制长度受限的标量文本字段。
+fn copy_text(fields: &mut Map<String, Value>, payload: &Value, key: &str, max_chars: usize) {
+    if let Some(value) = payload.get(key).and_then(Value::as_str) {
+        let text: String = value.chars().take(max_chars).collect();
+        if !text.is_empty() {
+            fields.insert(key.to_owned(), Value::from(text));
+        }
+    }
+}
+
+/// 只复制白名单内的枚举文本。
+fn copy_enum(fields: &mut Map<String, Value>, value: Option<&str>, allowed: &[&str], key: &str) {
+    if let Some(value) = value.filter(|value| allowed.contains(value)) {
+        fields.insert(key.to_owned(), Value::from(value));
+    }
+}
+
 /// 完整性标记只允许"小写字段名"形态，杜绝把任意字符串写进响应。
 fn is_completeness_token(token: &str) -> bool {
     !token.is_empty()
@@ -84,18 +128,7 @@ fn redact(event_type: &str, payload: &Value) -> Map<String, Value> {
         ),
         "file" => (
             &["size", "signature_status"],
-            &[(
-                "operation",
-                &[
-                    "create",
-                    "modify",
-                    "delete",
-                    "move",
-                    "rename",
-                    "access",
-                    "attribute_change",
-                ],
-            )],
+            &[("operation", FILE_OPERATIONS)],
         ),
         "network" => (
             &["local_port", "remote_port", "bytes_sent", "bytes_recv"],
@@ -128,6 +161,30 @@ fn redact(event_type: &str, payload: &Value) -> Map<String, Value> {
         if let Some(exit_status) = payload.get("exit_status").and_then(Value::as_i64) {
             fields.insert("exit_status".to_owned(), Value::from(exit_status));
         }
+    }
+    // 文件事件（阶段 3 / M2）：标准化路径、原始路径、重命名前路径、文件对象标识、
+    // 路径来源与进程关联状态。全部为白名单枚举或有长度上限的文本。
+    if event_type == "file" {
+        for key in FILE_TEXT_FIELDS {
+            let max = if *key == "object_id" { 24 } else { MAX_PATH_CHARS };
+            copy_text(&mut fields, payload, key, max);
+        }
+        if let Some(collector) = payload.get("collector") {
+            copy_enum(
+                &mut fields,
+                collector.get("process_attribution").and_then(Value::as_str),
+                PROCESS_ATTRIBUTIONS,
+                "process_attribution",
+            );
+            copy_enum(
+                &mut fields,
+                collector.get("path_source").and_then(Value::as_str),
+                PATH_SOURCES,
+                "path_source",
+            );
+        }
+    }
+    if event_type == "process" || event_type == "file" {
         if let Some(completeness) = payload.get("completeness").and_then(Value::as_array) {
             let tokens: Vec<Value> = completeness
                 .iter()
