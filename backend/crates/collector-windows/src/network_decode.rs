@@ -39,8 +39,17 @@ impl NetworkCallbackContext {
     }
 }
 
-pub(crate) fn is_suppressed(direction: NetworkDirection, include_send_recv: bool) -> bool {
-    direction.is_send_recv() && !include_send_recv
+/// 高频数据传输事件（SEND=10、RECV=11）。
+///
+/// **不能按方向判定**：`CONNECT(12)`/`ACCEPT(15)` 的方向同样是 Outbound/Inbound，
+/// 按方向抑制会把连接建立一并丢弃（实测默认配置下 connect 事件为 0 条、
+/// `send_recv_skipped` 6.6 万）。抑制必须按事件 ID。
+pub(crate) fn is_data_transfer(event_id: u16) -> bool {
+    matches!(event_id, 10 | 11)
+}
+
+pub(crate) fn is_suppressed(event_id: u16, include_send_recv: bool) -> bool {
+    is_data_transfer(event_id) && !include_send_recv
 }
 
 /// task 优先，事件 ID 兜底；不支持的 ID 返回 None。
@@ -116,7 +125,7 @@ unsafe fn decode_record(record: &EVENT_RECORD, context: &NetworkCallbackContext)
     else {
         return;
     };
-    if is_suppressed(direction, context.include_send_recv) {
+    if is_suppressed(event_id, context.include_send_recv) {
         NetworkCollectorMetrics::inc(&context.metrics.send_recv_skipped);
         return;
     }
@@ -141,18 +150,22 @@ unsafe fn decode_record(record: &EVENT_RECORD, context: &NetworkCallbackContext)
     };
 
     // 只有实测的 IPv4 属性可以解码。IPv6 事件不猜属性名，地址保持缺失。
+    // 字节序：`saddr`/`daddr`/`sport`/`dport` 在网络序中存放，TDH 按小端读出，
+    // 因此必须还原字节序，否则 `127.0.0.1` 会显示成 `1.0.0.127`、端口 `8121` 变 `47391`。
     let source_addr = schema
         .first_u32(record, &["saddr"])
-        .map(|value| IpAddr::V4(Ipv4Addr::from(value)));
+        .map(|value| IpAddr::V4(Ipv4Addr::from(value.to_le_bytes())));
     let dest_addr = schema
         .first_u32(record, &["daddr"])
-        .map(|value| IpAddr::V4(Ipv4Addr::from(value)));
+        .map(|value| IpAddr::V4(Ipv4Addr::from(value.to_le_bytes())));
     let source_port = schema
         .first_u32(record, &["sport"])
-        .and_then(|value| u16::try_from(value).ok());
+        .and_then(|value| u16::try_from(value).ok())
+        .map(u16::swap_bytes);
     let dest_port = schema
         .first_u32(record, &["dport"])
-        .and_then(|value| u16::try_from(value).ok());
+        .and_then(|value| u16::try_from(value).ok())
+        .map(u16::swap_bytes);
     let (local_addr, remote_addr, local_port, remote_port) = match direction {
         NetworkDirection::Inbound | NetworkDirection::DatagramRecv => {
             (dest_addr, source_addr, dest_port, source_port)
@@ -176,13 +189,8 @@ unsafe fn decode_record(record: &EVENT_RECORD, context: &NetworkCallbackContext)
     if conn_id.is_none() {
         missing.push(network_fields::CONN_ID);
     }
-    let transfer = matches!(
-        direction,
-        NetworkDirection::Outbound
-            | NetworkDirection::Inbound
-            | NetworkDirection::DatagramSend
-            | NetworkDirection::DatagramRecv
-    );
+    // 只有数据传输事件带真实长度；连接建立/断开/接受的 `size` 不是传输字节数。
+    let transfer = is_data_transfer(event_id) || matches!(event_id, 42 | 43);
     let bytes = if transfer {
         schema.first_u64(record, &["size"]).unwrap_or(0)
     } else {
@@ -251,20 +259,19 @@ mod tests {
         let metrics = Arc::new(NetworkCollectorMetrics::default());
         let (bridge, _receiver) = channel::<RawNetworkEvent>(64);
         let context = NetworkCallbackContext::new(metrics.clone(), bridge, false);
-        assert!(is_suppressed(
-            NetworkDirection::Outbound,
-            context.include_send_recv
-        ));
-        assert!(is_suppressed(
-            NetworkDirection::Inbound,
-            context.include_send_recv
-        ));
+        // SEND(10) 与 RECV(11) 是高频数据传输，默认跳过。
+        assert!(is_suppressed(10, context.include_send_recv));
+        assert!(is_suppressed(11, context.include_send_recv));
         // 与生产解码相同的早退路径：开关关闭时 SEND/RECV 被跳过且计数 +1。
         NetworkCollectorMetrics::inc(&context.metrics.send_recv_skipped);
         assert_eq!(metrics.snapshot().send_recv_skipped, 1);
         assert!(!metrics.snapshot().has_loss());
-        assert!(!is_suppressed(NetworkDirection::DatagramSend, false));
-        assert!(!is_suppressed(NetworkDirection::Outbound, true));
+        // 连接生命周期与 UDP 数据报不受该开关影响（回归：曾按方向误抑制 CONNECT/ACCEPT）。
+        for event_id in [12, 13, 15, 18, 42, 43] {
+            assert!(!is_suppressed(event_id, false));
+        }
+        assert!(!is_suppressed(10, true));
+        assert!(!is_suppressed(11, true));
     }
 
     #[test]
@@ -272,10 +279,7 @@ mod tests {
         let metrics = Arc::new(NetworkCollectorMetrics::default());
         let (bridge, mut receiver) = channel::<RawNetworkEvent>(1);
         let context = NetworkCallbackContext::new(metrics, bridge, true);
-        assert!(!is_suppressed(
-            NetworkDirection::Outbound,
-            context.include_send_recv
-        ));
+        assert!(!is_suppressed(10, context.include_send_recv));
         let event = RawNetworkEvent {
             event_id: 10,
             event_version: 0,
