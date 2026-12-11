@@ -370,4 +370,82 @@ mod tests {
         assert_eq!(cfg.max_retries, 3);
         assert_eq!(cfg.batch_size, 500);
     }
+
+    /// M4-A 审计取证（非回归、默认忽略）：单事件事务 vs 批量事务的真实吞吐。
+    ///
+    /// 现场链路 `BatchSink::commit_received` 每事件一次 `write_batch(&[event])`，
+    /// 即每事件一个 MySQL 事务。本探针在同一库上测两种写法的实际耗时，
+    /// 为 M4-C「统一持久化调度」提供可复现的量化依据。
+    ///
+    /// 运行：`cargo test -p usp-storage --lib -- --ignored m4_a_probe --nocapture`
+    ///
+    /// 测试数据：全部探针行 `source = 'm4.probe'`，结束前删除并复核归零。
+    #[tokio::test]
+    #[ignore = "measurement probe; run explicitly with --ignored --nocapture"]
+    async fn m4_a_probe_single_row_vs_batch_transaction_throughput() {
+        use usp_app_common::DeviceId;
+        use usp_event_model::{EventType, Severity};
+
+        const MARKER: &str = "m4.probe";
+        const TOTAL: u64 = 1_000;
+        const BATCH: usize = 500;
+
+        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+            eprintln!("SKIP: USP_DATABASE_URL not set");
+            return;
+        };
+        let db = crate::test_support::connect(&url, 4).await;
+        let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
+        let probe = |seq: u64| {
+            let mut event = UnifiedEvent::new(
+                DeviceId::new(),
+                EventType::File,
+                Utc::now(),
+                MARKER,
+                Severity::Info,
+                serde_json::json!({ "seq": seq }),
+            );
+            event.dedup_key = Some(format!("m4probe:{seq}"));
+            event
+        };
+        let cleanup = || async {
+            let _ = sqlx::query("DELETE FROM security_event WHERE source = ?")
+                .bind(MARKER)
+                .execute(db.pool())
+                .await;
+            let (left,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM security_event WHERE source = ?")
+                    .bind(MARKER)
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            left
+        };
+        assert_eq!(cleanup().await, 0, "probe marker must start clean");
+
+        let started = Instant::now();
+        for seq in 0..TOTAL {
+            writer.write_batch(&db, &[probe(seq)]).await.unwrap();
+        }
+        let per_event = started.elapsed();
+
+        let batch: Vec<UnifiedEvent> = (TOTAL..TOTAL * 2).map(probe).collect();
+        let started = Instant::now();
+        for chunk in batch.chunks(BATCH) {
+            writer.write_batch(&db, chunk).await.unwrap();
+        }
+        let batched = started.elapsed();
+
+        eprintln!(
+            "M4-A mysql probe: per_event {} ms ({:.0} ev/s), batch {} ms ({:.0} ev/s), speedup {:.1}x",
+            per_event.as_millis(),
+            TOTAL as f64 / per_event.as_secs_f64(),
+            batched.as_millis(),
+            TOTAL as f64 / batched.as_secs_f64(),
+            per_event.as_secs_f64() / batched.as_secs_f64().max(f64::EPSILON)
+        );
+
+        assert_eq!(cleanup().await, 0, "probe rows must be removed");
+        db.close().await;
+    }
 }
