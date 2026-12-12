@@ -648,3 +648,50 @@ async fn m6_cleanup_legacy_test_rows() {
     assert_eq!(after, 0, "legacy m6 test rows must be gone");
     db.close().await;
 }
+
+/// 一次性清理：删除测试遗留行（各测试 marker 的 `source`）。
+///
+/// 反复运行被超时中断的测试会留下未清理的行，使"按窗口精确计数"的断言永久失败。
+/// 只删除已知测试标记，且**限定 event_type** 以便命中 `idx_type_time`：
+/// 不加类型限定的 `source` 过滤会全分区扫描（4.5M 行、实测 >5 分钟无结果）。
+#[tokio::test]
+#[ignore = "one-off test-artifact cleanup"]
+async fn m6_cleanup_leaked_test_rows() {
+    use sqlx::Row;
+    let Ok(url) = std::env::var("USP_DATABASE_URL") else { return };
+    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5)).await.unwrap();
+    // (source 标记, event_type)
+    const MARKERS: &[(&str, &str)] = &[
+        ("m5fe.monitoring.api.test", "alert"),
+        ("m5.risk.test", "alert"),
+        ("m5fe.test", "alert"),
+        ("m6.correlation.test", "alert"),
+        ("integration.test", "system"),
+        ("m9.pipeline.test", "system"),
+    ];
+    for (marker, event_type) in MARKERS {
+        let count_sql = "SELECT COUNT(*) AS n FROM security_event \
+                         FORCE INDEX (idx_type_time) WHERE event_type = ? AND source = ?";
+        let before = sqlx::query(count_sql)
+            .bind(*event_type)
+            .bind(*marker)
+            .fetch_one(db.pool()).await.unwrap()
+            .try_get::<i64, _>("n").unwrap_or(0);
+        if before == 0 {
+            println!("{marker}: clean");
+            continue;
+        }
+        let deleted = sqlx::query(
+            "DELETE FROM security_event WHERE event_type = ? AND source = ?",
+        )
+        .bind(*event_type)
+        .bind(*marker)
+        .execute(db.pool()).await.unwrap().rows_affected();
+        println!("{marker}: before={before} deleted={deleted}");
+    }
+    let left = sqlx::query("SELECT COUNT(*) AS n FROM security_event WHERE dedup_key LIKE 'm6:%'")
+        .fetch_one(db.pool()).await.unwrap()
+        .try_get::<i64, _>("n").unwrap_or(0);
+    println!("remaining m6 dedup rows = {left}");
+    db.close().await;
+}
