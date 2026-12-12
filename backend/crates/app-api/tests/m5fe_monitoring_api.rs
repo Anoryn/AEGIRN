@@ -89,6 +89,29 @@ async fn cleanup(url: &str, ids: &[String]) {
     cleanup.close().await;
 }
 
+/// 统计窗口内的告警行数（只读，独立连接）。用于确认断言窗口"干净"。
+async fn alert_count_in(
+    url: &str,
+    start: chrono::DateTime<Utc>,
+    end: chrono::DateTime<Utc>,
+) -> i64 {
+    let pool = match sqlx::mysql::MySqlPool::connect(url).await {
+        Ok(pool) => pool,
+        Err(_) => return -1,
+    };
+    let result = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM security_event WHERE event_type = 'alert' \
+         AND event_time >= ? AND event_time < ?",
+    )
+    .bind(start)
+    .bind(end)
+    .fetch_one(&pool)
+    .await
+    .unwrap_or(-1);
+    pool.close().await;
+    result
+}
+
 #[tokio::test]
 async fn endpoints_require_authentication_and_deny_auditor_for_processes() {
     let router = build_router(state(None, Role::Administrator));
@@ -136,7 +159,24 @@ async fn mysql_risk_stats_aggregate_by_level() {
         eprintln!("SKIP: database url not set");
         return;
     };
-    let now = micros();
+    // 真实库持续产生告警（detection.engine / m9-summary），以 now 为锚点的
+    // 2 分钟窗口会被线上告警污染，使精确计数断言随机失败（实测窗口内多出 5 条）。
+    // 因此改用 6 小时前的整分钟作为确定性锚点，并先断言该窗口为空。
+    let now = (micros() - TimeDelta::hours(6))
+        .with_second(0)
+        .unwrap()
+        .with_nanosecond(0)
+        .unwrap();
+    let pre_count = alert_count_in(
+        &db_url,
+        now - TimeDelta::minutes(1),
+        now + TimeDelta::minutes(1),
+    )
+    .await;
+    assert_eq!(
+        pre_count, 0,
+        "断言窗口不干净：锚点前后 1 分钟已有 {pre_count} 条告警，无法做精确计数"
+    );
     let device = DeviceId::new();
     let instance = InstanceId::new();
     let mut events = Vec::new();
@@ -203,7 +243,24 @@ async fn mysql_processes_aggregate_by_instance() {
         eprintln!("SKIP: database url not set");
         return;
     };
-    let now = micros();
+    // 真实库持续产生告警（detection.engine / m9-summary），以 now 为锚点的
+    // 2 分钟窗口会被线上告警污染，使精确计数断言随机失败（实测窗口内多出 5 条）。
+    // 因此改用 6 小时前的整分钟作为确定性锚点，并先断言该窗口为空。
+    let now = (micros() - TimeDelta::hours(6))
+        .with_second(0)
+        .unwrap()
+        .with_nanosecond(0)
+        .unwrap();
+    let pre_count = alert_count_in(
+        &db_url,
+        now - TimeDelta::minutes(1),
+        now + TimeDelta::minutes(1),
+    )
+    .await;
+    assert_eq!(
+        pre_count, 0,
+        "断言窗口不干净：锚点前后 1 分钟已有 {pre_count} 条告警，无法做精确计数"
+    );
     let device = DeviceId::new();
     let instance = InstanceId::new();
     let mut events = Vec::new();
@@ -276,7 +333,24 @@ async fn mysql_network_events_use_real_payload() {
         eprintln!("SKIP: database url not set");
         return;
     };
-    let now = micros();
+    // 真实库持续产生告警（detection.engine / m9-summary），以 now 为锚点的
+    // 2 分钟窗口会被线上告警污染，使精确计数断言随机失败（实测窗口内多出 5 条）。
+    // 因此改用 6 小时前的整分钟作为确定性锚点，并先断言该窗口为空。
+    let now = (micros() - TimeDelta::hours(6))
+        .with_second(0)
+        .unwrap()
+        .with_nanosecond(0)
+        .unwrap();
+    let pre_count = alert_count_in(
+        &db_url,
+        now - TimeDelta::minutes(1),
+        now + TimeDelta::minutes(1),
+    )
+    .await;
+    assert_eq!(
+        pre_count, 0,
+        "断言窗口不干净：锚点前后 1 分钟已有 {pre_count} 条告警，无法做精确计数"
+    );
     let device = DeviceId::new();
     let instance = InstanceId::new();
     let mut event = UnifiedEvent::new(
