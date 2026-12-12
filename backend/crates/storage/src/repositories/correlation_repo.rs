@@ -38,7 +38,10 @@ const TIMELINE_COLUMNS: &str =
         WHEN event_type = 'network' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_addr')) \
         WHEN event_type = 'dns' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name')) \
         WHEN event_type = 'alert' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.rule_id')) \
-        ELSE NULL END AS CHAR CHARACTER SET utf8mb4) AS related_entity";
+        ELSE NULL END AS CHAR CHARACTER SET utf8mb4) AS related_entity, \
+     CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) AS pid, \
+     CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_port')), '') AS SIGNED) AS remote_port, \
+     CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.protocol')) AS CHAR CHARACTER SET utf8mb4) AS protocol";
 
 /// 进程实例聚合投影。
 ///
@@ -111,6 +114,12 @@ pub struct TimelineRow {
     pub source: String,
     pub process_instance_id: Option<String>,
     pub related_entity: Option<String>,
+    /// 事件自身的进程 PID（network/dns/process 载荷均可能携带）。
+    pub pid: Option<i64>,
+    /// 远端端口（仅网络事件）。
+    pub remote_port: Option<i64>,
+    /// 传输层协议（仅网络事件）。
+    pub protocol: Option<String>,
 }
 
 /// 单事件关联要素投影（供"从事件查关联进程"使用）。
@@ -135,6 +144,10 @@ pub struct EventFactsRow {
     pub answer_ips_json: Option<String>,
     pub conn_id: Option<String>,
     pub collector_attribution: Option<String>,
+    pub rule_id: Option<String>,
+    pub risk_level: Option<String>,
+    pub reason: Option<String>,
+    pub confidence: Option<f64>,
 }
 
 const EVENT_FACTS_COLUMNS: &str =
@@ -153,7 +166,11 @@ const EVENT_FACTS_COLUMNS: &str =
      CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_status')) AS CHAR CHARACTER SET utf8mb4) AS query_status, \
      CAST(JSON_EXTRACT(payload, '$.answer_ips') AS CHAR CHARACTER SET utf8mb4) AS answer_ips_json, \
      CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.collector.conn_id')) AS CHAR CHARACTER SET utf8mb4) AS conn_id, \
-     CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.collector.attribution')) AS CHAR CHARACTER SET utf8mb4) AS collector_attribution";
+     CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.collector.attribution')) AS CHAR CHARACTER SET utf8mb4) AS collector_attribution, \
+     CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.rule_id')) AS CHAR CHARACTER SET utf8mb4) AS rule_id, \
+     CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.risk_level')) AS CHAR CHARACTER SET utf8mb4) AS risk_level, \
+     CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.reason')) AS CHAR CHARACTER SET utf8mb4) AS reason, \
+     CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.confidence')), '') AS DOUBLE) AS confidence";
 
 /// 单条事件的关联要素。事件 ID 非唯一（主键为 `event_id + event_time`），
 /// 因此必须同时给出 `event_time`；未命中返回 `None`。
@@ -198,6 +215,35 @@ pub async fn process_facts(
     .map_err(|error| USPError::Database(format!("process facts failed: {error}").into()))
 }
 
+/// 默认设备标识。
+///
+/// 优先取 `device_registry` 中最近心跳的设备；该表在只启用部分采集器的部署上可能为空
+/// （实测为空），此时退化为"最近一条事件的 `device_id`"，走 `idx_event_time_id`
+/// 反向单行扫描（毫秒级）。两者都取不到才返回 `None`，由 API 要求显式传参。
+pub async fn latest_device_id(db: &Database) -> USPResult<Option<Uuid>> {
+    let registered: Option<(String,)> = sqlx::query_as(
+        "SELECT CAST(device_id AS CHAR CHARACTER SET utf8mb4) \
+         FROM device_registry ORDER BY last_seen DESC LIMIT 1",
+    )
+    .fetch_optional(db.pool())
+    .await
+    .map_err(|error| USPError::Database(format!("latest device failed: {error}").into()))?;
+    if let Some((raw,)) = registered {
+        if let Ok(id) = Uuid::parse_str(&raw) {
+            return Ok(Some(id));
+        }
+    }
+
+    let fallback: Option<(String,)> = sqlx::query_as(
+        "SELECT CAST(device_id AS CHAR CHARACTER SET utf8mb4) \
+         FROM security_event ORDER BY event_time DESC LIMIT 1",
+    )
+    .fetch_optional(db.pool())
+    .await
+    .map_err(|error| USPError::Database(format!("latest event device failed: {error}").into()))?;
+    Ok(fallback.and_then(|(raw,)| Uuid::parse_str(&raw).ok()))
+}
+
 /// 校验批量实例 ID 的规模。空列表合法（表示无需查询），超限则拒绝。
 fn validate_facts_batch(instance_ids: &[Uuid]) -> USPResult<()> {
     if instance_ids.len() > MAX_FACTS_BATCH {
@@ -238,7 +284,104 @@ pub async fn process_facts_many(
         .map_err(|error| USPError::Database(format!("process facts batch failed: {error}").into()))
 }
 
-/// 同设备同 PID 的实例集合（PID 复用歧义判定的输入）。
+/// 同设备、指定 PID 集合的进程实例 ID（轻量投影）。
+///
+/// **两阶段设计**：先在 `idx_type_time` 上做一次单字段 JSON 提取（每行 1 次），
+/// 拿到候选实例 ID；再用 `idx_process` 按实例聚合完整事实。若直接对全部候选行做
+/// 12 字段聚合，实测在真实数据集上超过 6 秒（触发查询上限）；两阶段后为百毫秒级。
+///
+/// `pid_filter` 为空表示不按 PID 过滤（返回设备窗口内全部实例）。
+pub async fn instance_ids_by_pid(
+    db: &Database,
+    device_id: Uuid,
+    pid_filter: &[u32],
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    limit: u32,
+) -> USPResult<Vec<Uuid>> {
+    check_window(start, end)?;
+    if !(1..=5000).contains(&limit) {
+        return Err(USPError::InvalidInput(
+            "instance limit must be 1..=5000".into(),
+        ));
+    }
+    let mut query = QueryBuilder::<MySql>::new(
+        "SELECT DISTINCT CAST(process_instance_id AS CHAR CHARACTER SET utf8mb4) AS instance_id \
+         FROM security_event FORCE INDEX (idx_type_time) \
+         WHERE event_type = 'process' AND device_id = ",
+    );
+    query.push_bind(device_id.to_string());
+    query
+        .push(" AND event_time >= ")
+        .push_bind(start)
+        .push(" AND event_time < ")
+        .push_bind(end)
+        .push(" AND process_instance_id IS NOT NULL");
+    if !pid_filter.is_empty() {
+        query.push(
+            " AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) IN (",
+        );
+        let mut separated = query.separated(", ");
+        for pid in pid_filter {
+            separated.push_bind(i64::from(*pid));
+        }
+        separated.push_unseparated(")");
+    }
+    query.push(" LIMIT ").push_bind(i64::from(limit));
+
+    let rows: Vec<(Option<String>,)> = query
+        .build_query_as()
+        .fetch_all(db.pool())
+        .await
+        .map_err(|error| {
+            USPError::Database(format!("instance ids by pid failed: {error}").into())
+        })?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(raw,)| raw.and_then(|value| Uuid::parse_str(&value).ok()))
+        .collect())
+}
+
+/// 以某 PID 为父 PID 的实例 ID（子进程候选）。
+pub async fn instance_ids_by_parent_pid(
+    db: &Database,
+    device_id: Uuid,
+    parent_pid: u32,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    limit: u32,
+) -> USPResult<Vec<Uuid>> {
+    check_window(start, end)?;
+    if !(1..=5000).contains(&limit) {
+        return Err(USPError::InvalidInput(
+            "instance limit must be 1..=5000".into(),
+        ));
+    }
+    let rows: Vec<(Option<String>,)> = sqlx::query_as(
+        "SELECT DISTINCT CAST(process_instance_id AS CHAR CHARACTER SET utf8mb4) AS instance_id \
+         FROM security_event FORCE INDEX (idx_type_time) \
+         WHERE event_type = 'process' AND device_id = ? AND event_time >= ? AND event_time < ? \
+           AND process_instance_id IS NOT NULL \
+           AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.parent_pid')), '') AS SIGNED) = ? \
+         LIMIT ?",
+    )
+    .bind(device_id.to_string())
+    .bind(start)
+    .bind(end)
+    .bind(i64::from(parent_pid))
+    .bind(i64::from(limit))
+    .fetch_all(db.pool())
+    .await
+    .map_err(|error| {
+        USPError::Database(format!("instance ids by parent pid failed: {error}").into())
+    })?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(raw,)| raw.and_then(|value| Uuid::parse_str(&value).ok()))
+        .collect())
+}
+
+/// 同设备同 PID 的实例事实（两阶段：ID 投影 + 按实例聚合）。
 pub async fn instances_with_pid(
     db: &Database,
     device_id: Uuid,
@@ -246,25 +389,11 @@ pub async fn instances_with_pid(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> USPResult<Vec<ProcessFactsRow>> {
-    check_window(start, end)?;
-    let since = start - FACTS_LOOKBACK;
-    sqlx::query_as::<_, ProcessFactsRow>(&format!(
-        "SELECT /*+ MAX_EXECUTION_TIME(6000) */ {FACTS_COLUMNS} \
-         FROM security_event \
-         WHERE event_type = 'process' AND device_id = ? AND event_time >= ? AND event_time < ? \
-           AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) = ? \
-         GROUP BY process_instance_id"
-    ))
-    .bind(device_id.to_string())
-    .bind(since)
-    .bind(end)
-    .bind(i64::from(pid))
-    .fetch_all(db.pool())
-    .await
-    .map_err(|error| USPError::Database(format!("instances by pid failed: {error}").into()))
+    let ids = instance_ids_by_pid(db, device_id, &[pid], start, end, 256).await?;
+    process_facts_many(db, &ids, start, end).await
 }
 
-/// 以某 PID 为父 PID 的实例集合（子进程候选）。
+/// 以某 PID 为父 PID 的实例事实。
 pub async fn instances_with_parent_pid(
     db: &Database,
     device_id: Uuid,
@@ -272,21 +401,28 @@ pub async fn instances_with_parent_pid(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> USPResult<Vec<ProcessFactsRow>> {
-    check_window(start, end)?;
-    sqlx::query_as::<_, ProcessFactsRow>(&format!(
-        "SELECT /*+ MAX_EXECUTION_TIME(6000) */ {FACTS_COLUMNS} \
-         FROM security_event \
-         WHERE event_type = 'process' AND device_id = ? AND event_time >= ? AND event_time < ? \
-           AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.parent_pid')), '') AS SIGNED) = ? \
-         GROUP BY process_instance_id"
-    ))
-    .bind(device_id.to_string())
-    .bind(start)
-    .bind(end)
-    .bind(i64::from(parent_pid))
-    .fetch_all(db.pool())
-    .await
-    .map_err(|error| USPError::Database(format!("instances by parent pid failed: {error}").into()))
+    let ids = instance_ids_by_parent_pid(db, device_id, parent_pid, start, end, 256).await?;
+    process_facts_many(db, &ids, start, end).await
+}
+
+/// 某设备在窗口内的进程实例事实（供 IP/域名聚合使用）。
+pub async fn instances_for_device(
+    db: &Database,
+    device_id: Uuid,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    limit: u32,
+) -> USPResult<Vec<ProcessFactsRow>> {
+    let ids = instance_ids_by_pid(db, device_id, &[], start, end, limit).await?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 分批聚合，避免单条 SQL 的 IN 列表超过上限。
+    let mut rows = Vec::new();
+    for chunk in ids.chunks(MAX_FACTS_BATCH) {
+        rows.extend(process_facts_many(db, chunk, start, end).await?);
+    }
+    Ok(rows)
 }
 
 const CORRELATABLE_TYPES: &str = "'process', 'network', 'dns', 'alert'";
@@ -318,7 +454,9 @@ pub async fn instance_timeline(
         .push_bind(instance_id.to_string())
         .push(" AND event_type IN (")
         .push(CORRELATABLE_TYPES)
-        .push(") AND event_time >= ")
+        .push(")");
+    query
+        .push(" AND event_time >= ")
         .push_bind(start)
         .push(" AND event_time < ")
         .push_bind(end);
@@ -328,7 +466,7 @@ pub async fn instance_timeline(
         query
             .push(" UNION ALL SELECT /*+ MAX_EXECUTION_TIME(8000) */ ")
             .push(TIMELINE_COLUMNS)
-            .push(" FROM security_event \
+            .push(" FROM security_event FORCE INDEX (idx_type_time) \
                    WHERE process_instance_id IS NULL AND event_type IN ('network','dns') \
                    AND device_id = ")
             .push_bind(device_id.to_string())
@@ -354,7 +492,7 @@ pub async fn instance_timeline(
 /// 以 IP 为中心的时间线：命中该 IP 的网络事件 + 响应中含该 IP 的 DNS 查询。
 pub async fn ip_timeline(
     db: &Database,
-    device_id: Uuid,
+    device_id: Option<Uuid>,
     ip: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
@@ -369,13 +507,14 @@ pub async fn ip_timeline(
     query
         .push(format!(
             "SELECT /*+ MAX_EXECUTION_TIME(8000) */ {TIMELINE_COLUMNS} \
-             FROM security_event WHERE event_type = 'network' \
-             AND device_id = "
+             FROM security_event FORCE INDEX (idx_type_time) WHERE event_type = 'network'"
         ))
-        .push_bind(device_id.to_string())
         .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_addr'))) = LOWER(")
         .push_bind(ip.to_string())
-        .push(") AND event_time >= ")
+        .push(")");
+    push_device(&mut query, device_id);
+    query
+        .push(" AND event_time >= ")
         .push_bind(start)
         .push(" AND event_time < ")
         .push_bind(end);
@@ -384,11 +523,13 @@ pub async fn ip_timeline(
     query
         .push(" UNION ALL SELECT /*+ MAX_EXECUTION_TIME(8000) */ ")
         .push(TIMELINE_COLUMNS)
-        .push(" FROM security_event WHERE event_type = 'dns' AND device_id = ")
-        .push_bind(device_id.to_string())
+        .push(" FROM security_event FORCE INDEX (idx_type_time) WHERE event_type = 'dns'")
         .push(" AND JSON_CONTAINS(JSON_EXTRACT(payload, '$.answer_ips'), JSON_QUOTE(")
         .push_bind(ip.to_string())
-        .push(")) AND event_time >= ")
+        .push("))");
+    push_device(&mut query, device_id);
+    query
+        .push(" AND event_time >= ")
         .push_bind(start)
         .push(" AND event_time < ")
         .push_bind(end);
@@ -407,7 +548,7 @@ pub async fn ip_timeline(
 /// 以域名（已规范化）为中心的时间线：该域名及其子域的 DNS 查询。
 pub async fn domain_timeline(
     db: &Database,
-    device_id: Uuid,
+    device_id: Option<Uuid>,
     domain: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
@@ -430,9 +571,9 @@ pub async fn domain_timeline(
 
     let mut query = QueryBuilder::<MySql>::new(format!(
         "SELECT /*+ MAX_EXECUTION_TIME(8000) */ {TIMELINE_COLUMNS} \
-         FROM security_event WHERE event_type = 'dns' AND device_id = "
+         FROM security_event FORCE INDEX (idx_type_time) WHERE event_type = 'dns'"
     ));
-    query.push_bind(device_id.to_string());
+    push_device(&mut query, device_id);
     // 采集侧原样保留查询名（可能带尾点），比较前必须统一去尾点，
     // 否则 "example.com" 无法匹配存储中的 "Example.COM."。
     query
@@ -444,7 +585,9 @@ pub async fn domain_timeline(
             ") OR LOWER(TRIM(TRAILING '.' FROM JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name')))) LIKE LOWER(",
         )
         .push_bind(format!("%.{}", escape_like(name)))
-        .push(")) AND event_time >= ")
+        .push("))");
+    query
+        .push(" AND event_time >= ")
         .push_bind(start)
         .push(" AND event_time < ")
         .push_bind(end);
@@ -465,7 +608,7 @@ pub async fn domain_timeline(
 pub async fn alert_timeline(
     db: &Database,
     alert_event_id: Uuid,
-    device_id: Uuid,
+    device_id: Option<Uuid>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     page: CorrPage,
@@ -481,9 +624,9 @@ pub async fn alert_timeline(
             "SELECT /*+ MAX_EXECUTION_TIME(8000) */ {TIMELINE_COLUMNS} \
              FROM security_event WHERE event_id = "
         ))
-        .push_bind(alert_event_id.to_string())
-        .push(" AND device_id = ")
-        .push_bind(device_id.to_string())
+        .push_bind(alert_event_id.to_string());
+    push_device(&mut query, device_id);
+    query
         .push(" AND event_time >= ")
         .push_bind(start)
         .push(" AND event_time < ")
@@ -494,11 +637,11 @@ pub async fn alert_timeline(
         query
             .push(" UNION ALL SELECT /*+ MAX_EXECUTION_TIME(8000) */ ")
             .push(TIMELINE_COLUMNS)
-            .push(" FROM security_event WHERE event_type IN (")
+            .push(" FROM security_event FORCE INDEX (idx_type_time) WHERE event_type IN (")
             .push(CORRELATABLE_TYPES)
-            .push(") AND device_id = ")
-            .push_bind(device_id.to_string())
-            .push(" AND event_id IN (");
+            .push(")");
+        push_device(&mut query, device_id);
+        query.push(" AND event_id IN (");
         let mut separated = query.separated(", ");
         for id in &referenced {
             separated.push_bind(id.clone());
@@ -522,22 +665,66 @@ pub async fn alert_timeline(
         .map_err(|error| USPError::Database(format!("alert timeline failed: {error}").into()))
 }
 
+/// 告警事件概要（供告警调查包展示与存在性校验）。
+#[derive(Debug, Clone, FromRow)]
+pub struct AlertBriefRow {
+    pub event_time: DateTime<Utc>,
+    pub severity: i8,
+    pub rule_id: Option<String>,
+    pub risk_level: Option<String>,
+    pub reason: Option<String>,
+    pub confidence: Option<f64>,
+    pub risk_level_from_severity: Option<String>,
+}
+
+/// 读取告警事件概要。未命中返回 `None`（调用方据此返回 404）。
+pub async fn alert_brief(
+    db: &Database,
+    alert_event_id: Uuid,
+    device_id: Option<Uuid>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> USPResult<Option<AlertBriefRow>> {
+    check_window(start, end)?;
+    sqlx::query_as::<_, AlertBriefRow>(
+        "SELECT event_time, severity, \
+         CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.rule_id')) AS CHAR CHARACTER SET utf8mb4) AS rule_id, \
+         CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.risk_level')) AS CHAR CHARACTER SET utf8mb4) AS risk_level, \
+         CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.reason')) AS CHAR CHARACTER SET utf8mb4) AS reason, \
+         CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.confidence')), '') AS DOUBLE) AS confidence, \
+         CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.risk_level')) AS CHAR CHARACTER SET utf8mb4) AS risk_level_from_severity \
+         FROM security_event WHERE event_id = ? AND event_type = 'alert' \
+           AND (? IS NULL OR device_id = ?) \
+           AND event_time >= ? AND event_time < ? ORDER BY event_time LIMIT 1",
+    )
+    .bind(alert_event_id.to_string())
+    .bind(device_id.map(|v| v.to_string()))
+    .bind(device_id.map(|v| v.to_string()))
+    .bind(start)
+    .bind(end)
+    .fetch_optional(db.pool())
+    .await
+    .map_err(|error| USPError::Database(format!("alert brief failed: {error}").into()))
+}
+
 /// 读取告警 payload 中显式引用的原始事件 ID（有界）。
 pub async fn referenced_event_ids(
     db: &Database,
     alert_event_id: Uuid,
-    device_id: Uuid,
+    device_id: Option<Uuid>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> USPResult<Vec<String>> {
     check_window(start, end)?;
     let row: Option<(Option<String>,)> = sqlx::query_as(
         "SELECT CAST(JSON_EXTRACT(payload, '$.source_event_ids') AS CHAR CHARACTER SET utf8mb4) \
-         FROM security_event WHERE event_id = ? AND event_type = 'alert' AND device_id = ? \
+         FROM security_event WHERE event_id = ? AND event_type = 'alert' \
+           AND (? IS NULL OR device_id = ?) \
            AND event_time >= ? AND event_time < ? ORDER BY event_time LIMIT 1",
     )
     .bind(alert_event_id.to_string())
-    .bind(device_id.to_string())
+    .bind(device_id.map(|v| v.to_string()))
+    .bind(device_id.map(|v| v.to_string()))
     .bind(start)
     .bind(end)
     .fetch_optional(db.pool())
@@ -562,7 +749,7 @@ pub async fn referenced_event_ids(
 /// 依据是 `payload.source_event_ids` 中的唯一 ID，不使用时间近似。
 pub async fn alerts_referencing(
     db: &Database,
-    device_id: Uuid,
+    device_id: Option<Uuid>,
     event_ids: &[String],
     start: DateTime<Utc>,
     end: DateTime<Utc>,
@@ -579,9 +766,9 @@ pub async fn alerts_referencing(
     }
     let mut query = QueryBuilder::<MySql>::new(format!(
         "SELECT /*+ MAX_EXECUTION_TIME(8000) */ {TIMELINE_COLUMNS} \
-         FROM security_event WHERE event_type = 'alert' AND device_id = "
+         FROM security_event FORCE INDEX (idx_type_time) WHERE event_type = 'alert'"
     ));
-    query.push_bind(device_id.to_string());
+    push_device(&mut query, device_id);
     query
         .push(" AND event_time >= ")
         .push_bind(start)
@@ -606,6 +793,35 @@ pub async fn alerts_referencing(
         .fetch_all(db.pool())
         .await
         .map_err(|error| USPError::Database(format!("alerts referencing failed: {error}").into()))
+}
+
+/// 追加可选的设备条件。未指定设备时不加谓词：
+/// 本机单机部署下 `device_id` 只是安装标识，重装或分阶段采集会产生多个值，
+/// 若强制单设备会把真实实体隔离在外。显式指定时才收窄。
+fn push_device(query: &mut QueryBuilder<'_, MySql>, device_id: Option<Uuid>) {
+    if let Some(device) = device_id {
+        query.push(" AND device_id = ").push_bind(device.to_string());
+    }
+}
+
+/// 追加实例范围条件：精确实例 / 仅未归因事件（二者互斥，同时给出视为非法）。
+fn push_instance_scope(
+    query: &mut QueryBuilder<'_, MySql>,
+    process_instance: Option<Uuid>,
+    without_instance: bool,
+) {
+    match (process_instance, without_instance) {
+        (Some(id), false) => {
+            query
+                .push(" AND process_instance_id = ")
+                .push_bind(id.to_string());
+        }
+        (None, true) => {
+            query.push(" AND process_instance_id IS NULL");
+        }
+        // (None, false) 表示不限制；(Some, true) 由 validate 拒绝。
+        _ => {}
+    }
 }
 
 /// 追加 keyset 游标条件。
@@ -647,10 +863,12 @@ fn push_cursor(
 pub struct CorrNetworkFilter {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
-    pub device_id: Uuid,
+    pub device_id: Option<Uuid>,
     pub pid: Option<u32>,
     pub remote_addr: Option<String>,
     pub protocol: Option<String>,
+    /// 仅返回该进程实例的事件（精确关联）。
+    pub process_instance: Option<Uuid>,
     /// 仅返回**未携带**实例标识的事件（用于 PID 推断关联，避免与精确关联重复）。
     pub without_instance: bool,
     pub page: CorrPage,
@@ -665,6 +883,11 @@ impl CorrNetworkFilter {
         if matches!(self.pid, Some(0 | u32::MAX)) {
             return Err(USPError::InvalidInput("pid must be a real process id".into()));
         }
+        if self.process_instance.is_some() && self.without_instance {
+            return Err(USPError::InvalidInput(
+                "process_instance and without_instance are mutually exclusive".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -678,15 +901,21 @@ pub async fn network_events_for_correlation(
     let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
     query
         .push(super::monitor_repo::NETWORK_COLUMNS)
-        .push(" FROM security_event WHERE event_type = 'network' AND device_id = ")
-        .push_bind(filter.device_id.to_string())
+        .push(" FROM security_event FORCE INDEX (idx_type_time) WHERE event_type = 'network'")
         .push(" AND event_time >= ")
         .push_bind(filter.start)
         .push(" AND event_time < ")
         .push_bind(filter.end);
-    if filter.without_instance {
-        query.push(" AND process_instance_id IS NULL");
+    if let Some(device) = filter.device_id {
+        query
+            .push(" AND device_id = ")
+            .push_bind(device.to_string());
     }
+    push_instance_scope(
+        &mut query,
+        filter.process_instance,
+        filter.without_instance,
+    );
     if let Some(pid) = filter.pid {
         query
             .push(" AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) = ")
@@ -720,10 +949,12 @@ pub async fn network_events_for_correlation(
 pub struct CorrDnsFilter {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
-    pub device_id: Uuid,
+    pub device_id: Option<Uuid>,
     pub pid: Option<u32>,
     pub domain: Option<String>,
     pub query_status: Option<String>,
+    /// 仅返回该进程实例的事件（精确关联）。
+    pub process_instance: Option<Uuid>,
     /// 仅返回**未携带**实例标识的事件。
     pub without_instance: bool,
     /// 仅返回存在真实响应 IP 的事件（用于 DNS→连接 关联）。
@@ -752,6 +983,11 @@ impl CorrDnsFilter {
         if matches!(self.pid, Some(0 | u32::MAX)) {
             return Err(USPError::InvalidInput("pid must be a real process id".into()));
         }
+        if self.process_instance.is_some() && self.without_instance {
+            return Err(USPError::InvalidInput(
+                "process_instance and without_instance are mutually exclusive".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -765,15 +1001,21 @@ pub async fn dns_events_for_correlation(
     let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
     query
         .push(super::monitor_repo::DNS_COLUMNS)
-        .push(" FROM security_event WHERE event_type = 'dns' AND device_id = ")
-        .push_bind(filter.device_id.to_string())
+        .push(" FROM security_event FORCE INDEX (idx_type_time) WHERE event_type = 'dns'")
         .push(" AND event_time >= ")
         .push_bind(filter.start)
         .push(" AND event_time < ")
         .push_bind(filter.end);
-    if filter.without_instance {
-        query.push(" AND process_instance_id IS NULL");
+    if let Some(device) = filter.device_id {
+        query
+            .push(" AND device_id = ")
+            .push_bind(device.to_string());
     }
+    push_instance_scope(
+        &mut query,
+        filter.process_instance,
+        filter.without_instance,
+    );
     if filter.with_answer_only {
         query.push(
             " AND JSON_TYPE(JSON_EXTRACT(payload, '$.answer_ips')) = 'ARRAY' \
@@ -957,10 +1199,11 @@ mod tests {
         let base = CorrNetworkFilter {
             start,
             end,
-            device_id: Uuid::nil(),
+            device_id: Some(Uuid::nil()),
             pid: None,
             remote_addr: None,
             protocol: None,
+            process_instance: None,
             without_instance: true,
             page: page(10),
         };
@@ -990,10 +1233,11 @@ mod tests {
         let base = CorrDnsFilter {
             start,
             end,
-            device_id: Uuid::nil(),
+            device_id: Some(Uuid::nil()),
             pid: None,
             domain: None,
             query_status: None,
+            process_instance: Some(uuid::Uuid::nil()),
             without_instance: false,
             with_answer_only: true,
             page: page(10),

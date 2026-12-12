@@ -627,3 +627,24 @@ async fn m6_a_audit_real_database() {
     db.close().await;
     section_json_decode(&url).await;
 }
+
+/// 一次性清理：删除 M6 测试历史遗留行（`dedup_key` 以 `m6:` 开头）。
+///
+/// 仅用于清理早期测试失败时未能清理的自身产物；不属于业务能力，也不进入生产代码。
+#[tokio::test]
+#[ignore = "one-off test-artifact cleanup"]
+async fn m6_cleanup_legacy_test_rows() {
+    use sqlx::Row;
+    let Ok(url) = std::env::var("USP_DATABASE_URL") else { return };
+    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5)).await.unwrap();
+    let before = sqlx::query("SELECT COUNT(*) AS n FROM security_event WHERE dedup_key LIKE 'm6:%'")
+        .fetch_one(db.pool()).await.unwrap().try_get::<i64, _>("n").unwrap_or(0);
+    println!("before = {before}");
+    let deleted = sqlx::query("DELETE FROM security_event WHERE dedup_key LIKE 'm6:%'")
+        .execute(db.pool()).await.unwrap().rows_affected();
+    let after = sqlx::query("SELECT COUNT(*) AS n FROM security_event WHERE dedup_key LIKE 'm6:%'")
+        .fetch_one(db.pool()).await.unwrap().try_get::<i64, _>("n").unwrap_or(0);
+    println!("deleted = {deleted}, after = {after}");
+    assert_eq!(after, 0, "legacy m6 test rows must be gone");
+    db.close().await;
+}

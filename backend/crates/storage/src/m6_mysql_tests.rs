@@ -340,7 +340,7 @@ async fn mysql_correlation_queries_return_real_evidence() {
     // 6) 以 IP 为中心：网络事件 + 响应含该 IP 的 DNS
     let ip_rows = ip_timeline(
         &db,
-        seeded.device.as_uuid(),
+        Some(seeded.device.as_uuid()),
         "203.0.113.7",
         seeded.window_start,
         seeded.window_end,
@@ -355,7 +355,7 @@ async fn mysql_correlation_queries_return_real_evidence() {
     // 7) 以域名为中心：大小写与尾点规范化后命中
     let domain_rows = domain_timeline(
         &db,
-        seeded.device.as_uuid(),
+        Some(seeded.device.as_uuid()),
         "example.com",
         seeded.window_start,
         seeded.window_end,
@@ -369,7 +369,7 @@ async fn mysql_correlation_queries_return_real_evidence() {
     // 8) 告警 ↔ 事件：显式 source_event_ids 引用
     let alerts = alerts_referencing(
         &db,
-        seeded.device.as_uuid(),
+        Some(seeded.device.as_uuid()),
         &[seeded.network_event.to_string()],
         seeded.window_start,
         seeded.window_end,
@@ -384,7 +384,7 @@ async fn mysql_correlation_queries_return_real_evidence() {
     let alert_rows = alert_timeline(
         &db,
         seeded.alert_event,
-        seeded.device.as_uuid(),
+        Some(seeded.device.as_uuid()),
         seeded.window_start,
         seeded.window_end,
         page,
@@ -401,10 +401,11 @@ async fn mysql_correlation_queries_return_real_evidence() {
         &CorrNetworkFilter {
             start: seeded.window_start,
             end: seeded.window_end,
-            device_id: seeded.device.as_uuid(),
+            device_id: Some(seeded.device.as_uuid()),
             pid: Some(9002),
             remote_addr: Some("203.0.113.7".into()),
             protocol: Some("tcp".into()),
+            process_instance: None,
             without_instance: true,
             page,
         },
@@ -421,10 +422,11 @@ async fn mysql_correlation_queries_return_real_evidence() {
         &CorrDnsFilter {
             start: seeded.window_start,
             end: seeded.window_end,
-            device_id: seeded.device.as_uuid(),
+            device_id: Some(seeded.device.as_uuid()),
             pid: None,
             domain: Some("example.com".into()),
             query_status: Some("success".into()),
+            process_instance: Some(seeded.child),
             without_instance: false,
             with_answer_only: true,
             page,

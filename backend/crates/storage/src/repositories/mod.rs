@@ -8,10 +8,13 @@ mod process_repo;
 mod risk_repo;
 
 pub use correlation_repo::{
-    alert_timeline, alerts_referencing, dns_events_for_correlation, domain_timeline, event_facts,
-    instance_event_ids, instance_timeline, instances_with_parent_pid, instances_with_pid,
-    ip_timeline, network_events_for_correlation, process_facts, process_facts_many,
-    referenced_event_ids, CorrDnsFilter, CorrNetworkFilter, CorrPage, EventFactsRow,
+    alert_brief, alert_timeline, alerts_referencing, dns_events_for_correlation, domain_timeline,
+    event_facts,
+    instance_event_ids, instance_ids_by_parent_pid, instance_ids_by_pid, instance_timeline,
+    instances_for_device, instances_with_parent_pid,
+    instances_with_pid,
+    ip_timeline, latest_device_id, network_events_for_correlation, process_facts, process_facts_many,
+    referenced_event_ids, AlertBriefRow, CorrDnsFilter, CorrNetworkFilter, CorrPage, EventFactsRow,
     ProcessFactsRow, TimelineRow, FACTS_LOOKBACK, MAX_FACTS_BATCH, MAX_REFERENCED_IDS,
 };
 pub use event_repo::{

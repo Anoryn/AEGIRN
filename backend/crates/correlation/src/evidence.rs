@@ -139,6 +139,9 @@ pub enum CorrelationBasis {
     SameParentPid,
     /// 父进程实例在时间上覆盖子进程创建时刻。
     ParentLifetimeCoversChild,
+    /// 事件的关键字段与调查实体完全一致（该关系由实体定义本身给出，例如
+    /// "以 IP X 为中心的事件列表"中每条事件的 `remote_addr` 就是 X）。
+    EntityFieldMatch,
 }
 
 impl CorrelationBasis {
@@ -160,6 +163,7 @@ impl CorrelationBasis {
             Self::SameCorrelationId => "same_correlation_id",
             Self::SameParentPid => "same_parent_pid",
             Self::ParentLifetimeCoversChild => "parent_lifetime_covers_child",
+            Self::EntityFieldMatch => "entity_field_match",
         }
     }
 
@@ -182,6 +186,7 @@ impl CorrelationBasis {
             Self::SameCorrelationId => "与风险事件共享关联标识",
             Self::SameParentPid => "父进程 PID 相同",
             Self::ParentLifetimeCoversChild => "父进程存活时间覆盖子进程创建时刻",
+            Self::EntityFieldMatch => "事件字段与调查实体完全一致",
         }
     }
 
@@ -205,7 +210,9 @@ impl CorrelationBasis {
             | Self::DnsPrecedesConnection
             | Self::ParentLifetimeCoversChild
             | Self::SameProcessInstance => EvidenceLevel::Strong,
-            Self::AlertReferencesEvent | Self::SameCorrelationId => EvidenceLevel::Exact,
+            Self::AlertReferencesEvent | Self::SameCorrelationId | Self::EntityFieldMatch => {
+                EvidenceLevel::Exact
+            }
         }
     }
 }
