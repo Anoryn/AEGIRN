@@ -695,3 +695,167 @@ async fn m6_cleanup_leaked_test_rows() {
     println!("remaining m6 dedup rows = {left}");
     db.close().await;
 }
+
+/// 只读环境核查：确认测试数据已清理、无残留连接与未提交事务。
+///
+/// 仅执行 SELECT；不写入、不删除。用于 `docs/phase4/m6/final-acceptance/` 的
+/// database-audit 证据。
+#[tokio::test]
+#[ignore = "read-only environment audit"]
+async fn m6_environment_db_audit() {
+    use sqlx::Row;
+    let Ok(url) = std::env::var("USP_DATABASE_URL") else { return };
+    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5)).await.unwrap();
+
+    let one = |sql: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query(sql)
+                .fetch_one(db.pool())
+                .await
+                .map(|r| r.try_get::<i64, _>(0).unwrap_or(-1))
+                .unwrap_or(-1)
+        }
+    };
+
+    println!("== 1. 测试标记行（应为 0）==");
+    for (label, sql) in [
+        ("m6 dedup 前缀", "SELECT COUNT(*) FROM security_event WHERE dedup_key LIKE 'm6:%'"),
+        ("m6 相关 source", "SELECT COUNT(*) FROM security_event WHERE event_type='alert' AND source LIKE 'm6.%'"),
+        ("integration.test", "SELECT COUNT(*) FROM security_event WHERE event_type='system' AND source='integration.test'"),
+        ("m5fe 测试 source", "SELECT COUNT(*) FROM security_event WHERE event_type='alert' AND source LIKE 'm5fe.%'"),
+        ("m5.risk 测试 source", "SELECT COUNT(*) FROM security_event WHERE event_type='alert' AND source='m5.risk.test'"),
+    ] {
+        println!("  {label} = {}", one(sql).await);
+    }
+
+    println!("== 2. 未写入的表（证明未产生测试数据）==");
+    println!("  process_instance 行数 = {}", one("SELECT COUNT(*) FROM process_instance").await);
+
+    println!("== 3. 事务与连接 ==");
+    println!("  未提交事务数 = {}", one("SELECT COUNT(*) FROM information_schema.INNODB_TRX").await);
+    let rows = sqlx::query(
+        "SELECT ID, USER, HOST, DB, COMMAND, TIME FROM information_schema.PROCESSLIST ORDER BY ID",
+    )
+    .fetch_all(db.pool()).await.unwrap();
+    println!("  当前连接数 = {}", rows.len());
+    for r in rows {
+        println!(
+            "    id={} user={:?} host={:?} db={:?} cmd={:?} time={:?}",
+            r.try_get::<i64, _>("ID").unwrap_or(-1),
+            r.try_get::<Option<String>, _>("USER").ok().flatten(),
+            r.try_get::<Option<String>, _>("HOST").ok().flatten(),
+            r.try_get::<Option<String>, _>("DB").ok().flatten(),
+            r.try_get::<Option<String>, _>("COMMAND").ok().flatten(),
+            r.try_get::<Option<i64>, _>("TIME").ok().flatten(),
+        );
+    }
+
+    println!("== 4. 告警引用的源事件是否存在（逻辑孤儿检测）==");
+    // 告警量极小（数十条），JSON_TABLE 展开成本可接受。
+    let orphan: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ( \
+           SELECT jt.sid AS sid FROM security_event a, \
+             JSON_TABLE(JSON_EXTRACT(a.payload, '$.source_event_ids'), '$[*]' \
+                        COLUMNS (sid VARCHAR(64) PATH '$')) jt \
+           WHERE a.event_type = 'alert' ) t \
+         LEFT JOIN security_event e ON e.event_id = t.sid \
+         WHERE e.event_id IS NULL",
+    )
+    .fetch_one(db.pool()).await.unwrap_or(-1);
+    println!("  引用但不存在的事件数 = {orphan}");
+
+    println!("== 5. 库身份 ==");
+    let row = sqlx::query("SELECT DATABASE() AS db, NOW() AS now").fetch_one(db.pool()).await.unwrap();
+    println!(
+        "  database={:?} server_now={:?}",
+        row.try_get::<Option<String>, _>("db").ok().flatten(),
+        row.try_get::<Option<chrono::NaiveDateTime>, _>("now").ok().flatten()
+    );
+
+    println!("== 6. 近 1 小时各类型事件量（确认采集仍在正常写入）==");
+    for t in ["process", "network", "dns", "file", "alert"] {
+        let sql = format!(
+            "SELECT COUNT(*) FROM security_event FORCE INDEX (idx_type_time) \
+             WHERE event_type = '{t}' AND event_time >= DATE_SUB(NOW(), INTERVAL 1 HOUR)"
+        );
+        let n: i64 = sqlx::query_scalar(&sql).fetch_one(db.pool()).await.unwrap_or(-1);
+        println!("  {t} = {n}");
+    }
+
+    db.close().await;
+}
+
+/// 只读：列出遗留测试行与孤儿告警的明细（用于定性，不做任何修改）。
+#[tokio::test]
+#[ignore = "read-only audit detail"]
+async fn m6_environment_db_audit_detail() {
+    use sqlx::Row;
+    let Ok(url) = std::env::var("USP_DATABASE_URL") else { return };
+    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5)).await.unwrap();
+
+    println!("== 遗留测试行明细 ==");
+    let rows = sqlx::query(
+        "SELECT event_type, source, COUNT(*) AS n, MIN(event_time) AS first_t, MAX(event_time) AS last_t \
+         FROM security_event FORCE INDEX (idx_type_time) \
+         WHERE (event_type='system' AND source='integration.test') \
+            OR (event_type='alert' AND source LIKE 'm5fe.%') \
+            OR (event_type='alert' AND source LIKE 'm6.%') \
+         GROUP BY event_type, source",
+    )
+    .fetch_all(db.pool()).await.unwrap();
+    for r in rows {
+        println!(
+            "  type={:?} source={:?} n={} first={:?} last={:?}",
+            r.try_get::<String, _>("event_type").ok(),
+            r.try_get::<Option<String>, _>("source").ok().flatten(),
+            r.try_get::<i64, _>("n").unwrap_or(0),
+            r.try_get::<Option<chrono::NaiveDateTime>, _>("first_t").ok().flatten(),
+            r.try_get::<Option<chrono::NaiveDateTime>, _>("last_t").ok().flatten(),
+        );
+    }
+
+    println!("== 孤儿告警明细（引用了不存在事件的前 15 条）==");
+    let rows = sqlx::query(
+        "SELECT a.event_id AS aid, a.source AS asrc, a.event_time AS at, t.sid AS sid \
+         FROM security_event a, \
+              JSON_TABLE(JSON_EXTRACT(a.payload, '$.source_event_ids'), '$[*]' \
+                         COLUMNS (sid VARCHAR(64) PATH '$')) jt \
+         JOIN ( SELECT jt0.sid AS sid FROM security_event a0, \
+                       JSON_TABLE(JSON_EXTRACT(a0.payload, '$.source_event_ids'), '$[*]' \
+                                  COLUMNS (sid VARCHAR(64) PATH '$')) jt0 \
+                WHERE a0.event_type='alert' ) t ON t.sid = jt.sid \
+         LEFT JOIN security_event e ON e.event_id = t.sid \
+         WHERE a.event_type='alert' AND e.event_id IS NULL \
+         LIMIT 15",
+    )
+    .fetch_all(db.pool()).await.unwrap_or_default();
+    if rows.is_empty() {
+        println!("  （查询未返回明细，可能 JSON_TABLE 用法与 8.4 差异）");
+    }
+    for r in rows {
+        println!(
+            "  alert={:?} source={:?} alert_time={:?} missing_ref={:?}",
+            r.try_get::<Option<String>, _>("aid").ok().flatten(),
+            r.try_get::<Option<String>, _>("asrc").ok().flatten(),
+            r.try_get::<Option<chrono::NaiveDateTime>, _>("at").ok().flatten(),
+            r.try_get::<Option<String>, _>("sid").ok().flatten(),
+        );
+    }
+
+    println!("== 告警来源分布 ==");
+    let rows = sqlx::query(
+        "SELECT source, COUNT(*) AS n FROM security_event \
+         FORCE INDEX (idx_type_time) WHERE event_type='alert' GROUP BY source ORDER BY n DESC",
+    )
+    .fetch_all(db.pool()).await.unwrap();
+    for r in rows {
+        println!(
+            "  source={:?} n={}",
+            r.try_get::<Option<String>, _>("source").ok().flatten(),
+            r.try_get::<i64, _>("n").unwrap_or(0)
+        );
+    }
+
+    db.close().await;
+}
