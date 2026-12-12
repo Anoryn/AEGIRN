@@ -693,20 +693,23 @@ impl PersistenceHandle {
     /// 所有权形式会在超时丢弃 `JoinHandle` 时被 Tokio 当作 detach，任务
     /// 仍在后台持有 lane 接收端/在途批次，而下方 `running` 已被置为 false，
     /// 造成“已关闭但仍在写入”的状态不一致。改为可变借用并在超时分支
-    /// `abort()`，使 `running=false` 与任务实际停止保持一致。事件已在此前
-    /// stage 写入 WAL，取消仅发生在 commit 路径，崩溃恢复可幂等重放。
+    /// `abort()` 并等待任务退出。超时也可能发生在 stage 或预处理期间。
     pub async fn shutdown(&mut self, timeout: Duration) -> USPResult<()> {
         self.close.send_replace(true);
         let Some(mut handle) = self.handle.take() else {
             return Ok(());
         };
         let result = match tokio::time::timeout(timeout, &mut handle).await {
+            Ok(Ok(())) if self.counters.pending_batches.load(Relaxed) > 0 => Err(
+                USPError::Pipeline("persistence scheduler stopped with batches outside WAL".into()),
+            ),
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(USPError::Pipeline(format!(
                 "persistence scheduler task failed: {error}"
             ))),
             Err(_) => {
                 handle.abort();
+                let _ = handle.await;
                 Err(USPError::Pipeline(
                     "persistence scheduler drain timed out".to_string(),
                 ))
@@ -1255,6 +1258,28 @@ mod tests {
         assert_eq!(metrics.pending_batches, 0);
         assert_eq!(sink.persisted_count(), 400);
         assert_eq!(metrics.events_persisted, 400);
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_events_that_failed_to_reach_wal() {
+        let sink = Arc::new(TestSink::new(u64::MAX, 0));
+        let mut pipeline = IsolatedPipeline::with_backpressure(
+            config(100, 20, 10, 2),
+            BackpressureConfig::default(),
+            Arc::new(PassThrough),
+            sink.clone(),
+        )
+        .unwrap();
+        pipeline.start().unwrap();
+        let producer = pipeline.producer(CollectorLane::File);
+        assert!(producer.send(event(EventType::File, 1)).await.is_accepted());
+        let error = pipeline.shutdown().await.unwrap_err();
+        assert!(error.to_string().contains("batches outside WAL"));
+        let metrics = pipeline.metrics().unwrap();
+        assert_eq!(metrics.pending_batches, 1);
+        assert_eq!(metrics.events_staged, 0);
+        assert_eq!(sink.commit_calls.load(SeqCst), 0);
+        assert!(!pipeline.is_running());
     }
 
     #[tokio::test]
