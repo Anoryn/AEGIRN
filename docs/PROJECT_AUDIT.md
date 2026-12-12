@@ -95546,6 +95546,34 @@ cargo build --manifest-path backend/Cargo.toml -p usp-config --lib --locked --of
 
 </details>
 
+#### 补证后 A 类文件精确清理（2026-12-12）
+
+验收结果为 **完成**。从审计提交 `b8721cc721f1efcf0f0b7ede399b8db843244289` 提取 9 条 A 类路径，逐条核对 48 B 逻辑大小及分配、文件 ID、单硬链接和修改时间。现行源文件、保留树的有效 Cargo 指纹与旧编译错误诊断相互印证，仓内入口未发现对这些历史构建哈希的引用。未见构建进程，已查句柄和模块映射未命中候选。用独占句柄复核并删除，每次删除后验证路径消失并复核剩余候选。进程映像查询有 1 项权限拒绝，部分进程句柄和映射无法枚举，删除时保留 Windows 映像段检查。
+
+| 指标 | 清理前 | 清理后 |
+|---|---:|---:|
+| 文件路径 | 13,205 | 13,196 |
+| 子目录 | 4,360 | 4,360 |
+| 逻辑大小 B | 9,532,171,627 | 9,532,171,195 |
+| NTFS 去重分配 B | 8,517,776,032 | 8,517,775,600 |
+| D 盘可用 B | 167,958,224,896 | 167,958,224,896 |
+
+实际删除 **9 条路径、9 个唯一文件、0 个目录**，目标主数据流分配实减 **432 B**，D 盘可用空间在同期变化 **+0 B**，卷级差额包含同卷活动及文件系统分配粒度。保留或失败 **0 项**，逐项结果见下表。
+
+| 相对 backend/target 路径 | 原 NTFS 文件 ID | 原分配 B | 结果 |
+|---|---|---:|---|
+| `debug/.fingerprint/usp-app-0919790f71888a7e/invoked.timestamp` | `fb990f00000001000000000000000000` | 48 | 已删除 |
+| `debug/.fingerprint/usp-app-0d41ad01798da031/invoked.timestamp` | `19cc0e00000003000000000000000000` | 48 | 已删除 |
+| `debug/.fingerprint/usp-app-26e2c8dc9f3ca8e2/invoked.timestamp` | `1acc0e00000003000000000000000000` | 48 | 已删除 |
+| `debug/.fingerprint/usp-app-76d0a9650e5c3270/invoked.timestamp` | `17cc0e00000003000000000000000000` | 48 | 已删除 |
+| `debug/.fingerprint/usp-app-9fd2e2c8ef0010c1/invoked.timestamp` | `16cc0e00000003000000000000000000` | 48 | 已删除 |
+| `debug/.fingerprint/usp-app-b9dcdb9b749436da/invoked.timestamp` | `18cc0e00000003000000000000000000` | 48 | 已删除 |
+| `debug/.fingerprint/usp-app-f3ad5a20deb7fa00/invoked.timestamp` | `1bcc0e00000003000000000000000000` | 48 | 已删除 |
+| `debug/.fingerprint/usp-config-af3808d985196167/invoked.timestamp` | `1b830f00000001000000000000000000` | 48 | 已删除 |
+| `debug/.fingerprint/usp-config-baf62f4529fa64d9/invoked.timestamp` | `1c830f00000001000000000000000000` | 48 | 已删除 |
+
+全树复扫确认 B 类 182 条和 C 类 1,359 条路径依旧存在，文件 ID、链接数、大小、分配和修改时间均与清理前一致，437 个共享硬链接组全部保留。正式 USP 与 MySQL 复核均为 Running，PID 分别为 7632 和 5808。正式 EXE、硬链接及发布和回滚资产的文件 ID、链接数和 SHA-256 一致。MySQL 数据目录访问结果为 `WinError 5`，未能逐文件验证。WAL 和日志由正式服务持续管理，观察窗口内有 3 个 WAL 或日志路径发生在线变化。其余受检运行资产变化为 0 项。清理操作仅访问 9 条获准删除路径的删除句柄。Git 状态及已有用户修改、备份的 SHA-256 一致。未执行编译或测试，清理及验证脚本从标准输入运行。
+
 #### 目录与文件明细
 
 | 目录（相对 backend/target） | 递归文件数 | 实际分配 B | 可回收 B | A B | B B | C B | D B | E B |
