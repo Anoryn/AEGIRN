@@ -10,6 +10,10 @@ pub mod migrate;
 pub mod repositories;
 pub mod wal;
 
+/// M6-A 关联数据审计探针（仅测试构建可见，不进入生产 API 表面）。
+#[cfg(test)]
+mod audit_m6;
+
 pub use batch_writer::{BatchMetrics, BatchWriteResult, BatchWriter, BatchWriterConfig};
 pub use database::{Database, DatabaseMetrics};
 pub use dead_letter::DeadLetter;
