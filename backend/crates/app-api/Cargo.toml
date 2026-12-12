@@ -29,3 +29,5 @@ uuid.workspace = true
 tower.workspace = true
 usp-app-core.workspace = true
 sqlx.workspace = true
+# M5-H-C：RBAC 测试需捕获 `usp::audit` 结构化审计事件。
+tracing-subscriber.workspace = true

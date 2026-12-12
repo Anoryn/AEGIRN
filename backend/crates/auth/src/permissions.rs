@@ -34,12 +34,21 @@ impl Permission {
     }
 }
 
-/// 本地角色。第一版只有管理员与只读观察者。
+/// 本地角色。
+///
+/// - [`Role::Administrator`]：全部能力；
+/// - [`Role::Observer`]：只读观察者，含告警读取能力；
+/// - [`Role::Auditor`]：审计受限只读角色，**故意不含 `ReadAlerts`**，
+///   用于验证"已认证但缺少路由能力 → 403"的最小权限边界。
+///
+/// 变体只增不改：序列化为 snake_case 字符串（`administrator` / `observer` /
+/// `auditor`），新增变体不影响既有持久化数据的反序列化。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Administrator,
     Observer,
+    Auditor,
 }
 
 impl Role {
@@ -68,6 +77,8 @@ impl Role {
                 Permission::ReadNetwork,
                 Permission::ReadAlerts,
             ],
+            // 最小权限只读角色：不含 ReadAlerts，也不含任何写/高风险能力。
+            Self::Auditor => &[Permission::ReadHealth, Permission::ReadEvents],
         }
     }
 
@@ -75,7 +86,11 @@ impl Role {
         self.permissions().contains(&permission)
     }
 
-    /// 授权检查。V1 中网络阻断能力虽在枚举中，但不授予任何角色（ADR R3）。
+    /// 授权检查。
+    ///
+    /// V1 不实现网络阻断（ADR R3）：`ModifyNetworkAccess` 作为高风险能力保留在枚举中，
+    /// 仅授予 `Administrator` 且当前**没有任何路由暴露**它，故无实际阻断面；
+    /// 未授予 `Observer`/`Auditor`。
     pub fn authorize(&self, permission: Permission) -> USPResult<()> {
         if !self.has(permission) {
             return Err(USPError::PermissionDenied(format!(
@@ -113,5 +128,40 @@ mod tests {
     fn network_modification_is_high_risk() {
         // ADR R3：V1 不实现阻断，接口保留但必须由高风险流程显式授权。
         assert!(Permission::ModifyNetworkAccess.is_high_risk());
+    }
+
+    /// 受限只读角色用于证明"已认证但无 ReadAlerts → 403"这条边界。
+    #[test]
+    fn auditor_is_readonly_without_alert_access() {
+        assert!(Role::Auditor.has(Permission::ReadHealth));
+        assert!(Role::Auditor.has(Permission::ReadEvents));
+        assert!(!Role::Auditor.has(Permission::ReadAlerts));
+        assert!(!Role::Auditor.has(Permission::ReadProcesses));
+        assert!(Role::Auditor
+            .authorize(Permission::ReadAlerts)
+            .is_err());
+        // 任何写能力都必须被拒绝。
+        for permission in [
+            Permission::ManageAlerts,
+            Permission::ManagePolicies,
+            Permission::KillProcess,
+            Permission::QuarantineFile,
+            Permission::ModifyNetworkAccess,
+            Permission::ExportEvidence,
+            Permission::DeleteData,
+        ] {
+            assert!(!Role::Auditor.has(permission), "{permission:?}");
+            assert!(Role::Auditor.authorize(permission).is_err(), "{permission:?}");
+        }
+    }
+
+    /// 现有两个角色的能力集不得因新增变体而改变。
+    #[test]
+    fn existing_roles_keep_their_capabilities() {
+        assert_eq!(Role::Administrator.permissions().len(), 13);
+        assert_eq!(Role::Observer.permissions().len(), 6);
+        assert!(Role::Observer.has(Permission::ReadAlerts));
+        assert!(Role::Administrator.has(Permission::ReadAlerts));
+        assert!(Role::Administrator.has(Permission::DeleteData));
     }
 }
