@@ -142,3 +142,29 @@
 - 真实 MySQL 测试 fixture 行按 event_id 删除后复核归零（`risk_events_api` 断言 `remaining==0`；遗留 8 行清理后 0）。
 - 无 `zz_cleanup_probe`、`/tmp/*_backup.rs` 等临时文件。
 - 受保护文件 `network_collector.rs`（SHA-256 `8868c9b9…4512c65`）与 `.workbuddy/memory/2026-12-10.md`（SHA-256 `12af6ff7…f81ef8`）与本轮开始时一致，未被覆盖或提交。
+
+---
+
+# M5-H 本轮（2026-12-12）清理复核
+
+范围：阶段 4 / M5-H 查询下推、前端关联、RBAC、测试性能优化期间新建/使用的临时资源。
+
+| 资源 | 创建方式 | 清理/复核 | 状态 |
+| --- | --- | --- | --- |
+| 临时构建目录 `backend/target-m5h/` | 为绕过运行中 `usp-service.exe` 占用、隔离验证 app 拆分而建（2.8 GB） | 验证完成后删除；正式 `backend/target/` 保留 | 已清理 |
+| 临时拆分脚本 `tmp_split_tests.py` | 代理 D 将 src 内嵌测试拆分到 tests 用的一次性脚本 | 用完删除 | 已清理 |
+| 前端性能探针 `frontend/src/test/_probe.test.tsx` | 代理 D 测量 antd 渲染成本 | 代理 D 自行删除；复核无残留 | 已清理 |
+| 真实 MySQL fixture 行 | `risk_events_filter` / `risk_events_api` 测试写入 | 测试末尾按精确 event_id 删除并断言归零 | 已清理 |
+| 新增正式测试与 fixture | `storage::RiskEventRepository`、`detection/tests/engine.rs`、`app-api/tests/{risk_events_filter,rbac_security}.rs`、`auth/tests/rbac_boundaries.rs`、`app/tests/*.rs`、前端 detection 测试 | 正式回归测试，**保留** | 保留 |
+| 正式文档 | `docs/phase4/m5h/*.md` | 保留 | 保留 |
+| WAL / ETW / 后台进程 | 真实 MySQL 用例短连接；无 ETW；无后台进程 | 复核无残留 | 无残留 |
+| 既有 `usp-service.exe`（PID 5536） | 用户/系统管理，M5-H 全程未触碰（仅以其占用导致 bin 重链接失败，改用独立 target 规避） | 仍在运行，未终止 | 保持原状 |
+
+历史产物判定：`docs/phase3/`、`docs/phase4/` 引用的探针、迁移 SQL、日志、正式测试与 fixture 均为正式产物，保留；未删除任何用户文件或其他模块在用文件；未执行任何数据库迁移。
+
+清理后复核（2026-12-12）：
+- `backend/target-m5h/` 已不存在；`tmp_split_tests.py`、`_probe.test.tsx` 已不存在。
+- `grep -rn unbounded_channel backend/crates` 无命中。
+- workspace 内无 `*.wal` / `.wal.lock` / `dead_letter` 残留。
+- 真实 MySQL 测试 fixture 按 event_id 删除后归零。
+- 受保护文件 `network_collector.rs`（SHA-256 `8868c9b9…4512c65`）与 `.workbuddy/memory/2026-12-10.md`（SHA-256 `12af6ff7…f81ef8`）与本轮开始时一致，未被覆盖或提交。
