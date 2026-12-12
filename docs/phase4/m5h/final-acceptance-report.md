@@ -141,9 +141,9 @@ D 因长时间无 app 进展被停止（28m55s），其遗留半成品由主代�
 | M5-H-A | `b11492e` | perf(api): push risk filters into storage queries |
 | M5-H-C | `17ccb5d` | test(auth): cover detection api rbac boundaries |
 | Cargo.lock | `38bfc5a` | chore(build): record app-api rbac test dependency in lockfile |
-| M5-H-D | 见 `git log` | test(frontend,app): optimize test execution under fifteen seconds |
-| M5-H-B | 见 `git log` | feat(ui): add risk event context navigation |
-| M5-H-E 验收 | 本次提交 | docs(phase4): document M5-H acceptance |
+| M5-H-D | `bcd9af7` | test(frontend,app): optimize test execution under fifteen seconds |
+| M5-H-B | `7878fdf` | feat(ui): add risk event context navigation |
+| M5-H-E 验收 | `2e67b50` | docs(phase4): document M5-H acceptance and cleanup |
 
 逐文件 `git add`，未用 `git add -A`。用户未提交修改 `network_collector.rs` 与 `.workbuddy/memory/2026-12-10.md` 的 SHA-256 全程未变，未纳入任何提交。
 
