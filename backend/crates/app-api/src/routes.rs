@@ -56,6 +56,13 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ("GET", "/api/v1/version") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/system/status") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/events" | "/api/v1/events/{event_id}") => Some(Permission::ReadEvents),
+        (
+            "GET",
+            "/api/v1/risk-events"
+                | "/api/v1/risk-events/{event_id}"
+                | "/api/v1/risk-events/{event_id}/evidence"
+                | "/api/v1/detection/rules",
+        ) => Some(Permission::ReadAlerts),
         ("GET", p) if p.starts_with("/api/v1/processes") => Some(Permission::ReadProcesses),
         ("GET", p) if p.starts_with("/api/v1/file-events") => Some(Permission::ReadFiles),
         ("GET", p) if p.starts_with("/api/v1/network") => Some(Permission::ReadNetwork),
@@ -72,6 +79,16 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/events/{event_id}",
             get(crate::event_detail::detail),
         )
+        .route("/api/v1/risk-events", get(crate::risk_events::list))
+        .route(
+            "/api/v1/risk-events/{event_id}",
+            get(crate::risk_events::detail),
+        )
+        .route(
+            "/api/v1/risk-events/{event_id}/evidence",
+            get(crate::risk_events::evidence),
+        )
+        .route("/api/v1/detection/rules", get(crate::risk_events::rules))
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/metrics", get(metrics_handler))
         .route("/api/v1/pipeline/status", get(pipeline_status))

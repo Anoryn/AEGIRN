@@ -13,3 +13,4 @@ pub mod monitoring;
 pub(crate) mod error;
 mod events;
 mod event_detail;
+pub mod risk_events;

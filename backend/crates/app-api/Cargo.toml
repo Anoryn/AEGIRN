@@ -14,6 +14,7 @@ usp-diagnostics.workspace = true
 usp-storage.workspace = true
 usp-event-model.workspace = true
 usp-event-pipeline.workspace = true
+usp-detection.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower.workspace = true
@@ -27,3 +28,4 @@ uuid.workspace = true
 [dev-dependencies]
 tower.workspace = true
 usp-app-core.workspace = true
+sqlx.workspace = true
