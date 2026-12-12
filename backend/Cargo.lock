@@ -2386,6 +2386,13 @@ dependencies = [
 [[package]]
 name = "usp-correlation"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "usp-app-common",
+ "uuid",
+]
 
 [[package]]
 name = "usp-detection"
