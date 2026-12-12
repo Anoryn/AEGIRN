@@ -98,7 +98,9 @@ function NamedCountList({
 }
 
 export default function NetworkMonitor() {
-  const [range, setRange] = useState<[Dayjs, Dayjs]>([dayjs().subtract(1, 'day'), dayjs()]);
+  // 默认最近 1 小时：网络事件量大，24h 的 JSON 聚合在真实库上可达数秒；
+  // 实时监控默认短窗口可即时呈现，用户可手动扩展到 ≤7 天（契约上限）。
+  const [range, setRange] = useState<[Dayjs, Dayjs]>([dayjs().subtract(1, 'hour'), dayjs()]);
   const [protocol, setProtocol] = useState<string | undefined>();
   const [remoteAddress, setRemoteAddress] = useState('');
   const [localAddress, setLocalAddress] = useState('');
