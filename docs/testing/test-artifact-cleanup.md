@@ -77,3 +77,43 @@
 断言失败时 panic 仍会触发 Drop 回收目录；`m4_isolation_probe` 不写磁盘。
 唯一需要人工介入的情形是**探针进程被强杀**（WAL 目录随进程消失而残留），
 此时按 `%TEMP%` 下 `*.wal` 的修改时间定位并删除对应目录，不影响 `backend/var/` 内的正式数据。
+---
+
+# M4-H 本轮测试清理记录
+
+日期：2026-12-11  
+范围：本轮 M4-H 短时压力、WAL 恢复和隔离对照探针。
+
+| 资源 | 创建方式 | 清理/复核 | 状态 |
+| --- | --- | --- | --- |
+| Cargo 编译缓存 | Cargo 默认构建目录 | 正常开发缓存，保留 | 保留 |
+| WAL 临时目录 | `m4_batch_crash_recovery` 的 `tempfile::TempDir` | 测试结束由 Drop 删除 | 已清理 |
+| 隔离探针 WAL | 本轮探针使用内存 sink | 未创建 | 无残留 |
+| MySQL 测试数据 | 本轮未执行真实 MySQL 压力 | 未创建 | 无需清理 |
+| ETW session | 本轮未启动 ETW | 未创建 | 无需清理 |
+| 测试进程 | 前台 Cargo test / example | 命令退出后检查 | 已释放 |
+| 临时日志/导出文件 | 本轮未生成 | 工作区检查 | 无残留 |
+
+本轮 WAL 测试使用 `TempDir`，进程退出后由 Drop 清理。探针、ETW、MySQL 压力资源未创建。项目中正式测试、探针、fixture、历史日志和构建缓存均保留，没有删除已有项目文件或历史产物。两小时浸泡未执行，因此不存在该窗口创建的临时资源。异常终止后应按修改时间定位对应 WAL / 日志，逐项确认后清理，并复核进程和 ETW session。
+
+---
+
+# M4-H 本轮（2026-12-12）清理复核
+
+范围：M4-H-B/C/D/F 审计与测试、9 分钟合成浸泡、D1 回归与全工作区测试新建/使用的临时资源。
+
+| 资源 | 创建方式 | 清理/复核 | 状态 |
+| --- | --- | --- | --- |
+| 合成浸泡探针 WAL / 死信 | `m4h_soak_probe` 使用内存 sink，不落盘 | 无磁盘产物 | 无残留 |
+| 浸泡长窗口日志 | 代理 `tee` 写到 `%TEMP%\m4h_soak_long.log`（仓库外，114 行） | 本轮复核后删除 | 已清理 |
+| 全工作区测试日志 | `/tmp/m4h_workspace_test.log`（仓库外） | 复核退出码后删除 | 已清理 |
+| 历史临时构建目录 `backend/target-m4h/` | 上次 M4-H 会话为绕开文件锁创建（4.4 GB，仅 `CACHEDIR.TAG`/`debug`/`tmp`） | 全仓检索无代码/文档/脚本引用、Git 未跟踪、确认为 cargo 缓存后删除；正式 `backend/target/` 保留 | 已清理 |
+| D1 复现临时备份 `/tmp/persistence_fixed.rs` | 验证“先失败后通过”时的临时源码备份 | 恢复修复后删除 | 已清理 |
+| 浸泡探针进程 | `m4h_soak_probe.exe`（15 s 冒烟 + 540 s 长窗口） | 两轮均 exit 0，复核 `tasklist` 无残留 | 已释放 |
+| 既有 `usp-service.exe`（PID 5536） | 用户/系统管理，本轮未触碰 | 仍在运行，未终止 | 保持原状 |
+| 真实 MySQL 测试数据 | `batch_writer_integration` / `wal::` 用例自带 `TempDir` 与幂等清理 | 测试正常退出，自动回收 | 已清理 |
+| ETW session | 本轮未启动真实 ETW | 未创建 | 无孤儿会话 |
+
+历史产物判定（沿用上文原则）：`docs/phase3/m4/` 与 `docs/phase3/m3/` 报告引用的取证探针、旧日志、迁移 SQL、正式测试与 fixture 均为正式产物，**保留**；未删除任何用户文件或其他模块在用文件。
+
+清理后复核：`grep unbounded_channel` 无命中；workspace 内无 `*.wal`/`.wal.lock`/`dead_letter` 残留；`m4h_*` 进程为 0；受保护文件 `network_collector.rs`、`docs/testing/test-artifact-cleanup.md`（本追加前）、`.workbuddy/memory/2026-12-10.md` 的 SHA-256 与本轮开始时一致，未被覆盖。
