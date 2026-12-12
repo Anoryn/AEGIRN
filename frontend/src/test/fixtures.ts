@@ -1,4 +1,5 @@
 import type {
+  DetectionRule,
   EventDetail,
   EventPage,
   EventSummary,
@@ -6,6 +7,9 @@ import type {
   MonitoringSnapshot,
   PipelineMetrics,
   PipelineStatusResponse,
+  RiskEventEvidence,
+  RiskEventPage,
+  RiskEventSummary,
 } from '../types/api';
 
 const NOW = '2026-12-10T12:00:00.000000Z';
@@ -193,3 +197,76 @@ export const LAST_ERROR_SNAPSHOT: MonitoringSnapshot = {
     mysql: 'degraded',
   },
 };
+
+// ---- M5-F 风险事件测试 fixture ----
+// 以下均为确定性测试数据（非真实告警），仅用于组件测试，不代表任何真实事件。
+
+/** 测试 fixture：一条高风险事件摘要。 */
+export function riskEventSummary(overrides: Partial<RiskEventSummary> = {}): RiskEventSummary {
+  return {
+    event_id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    rule_id: 'net.high_conn_rate.v1',
+    rule_version: '1.0.0',
+    risk_level: 'high',
+    reason: '60 秒内连接数 321 超过阈值 200（fixture 测试数据）',
+    confidence: 0.82,
+    source_event_time: '2026-12-10T11:30:00.000000Z',
+    detected_at: '2026-12-10T11:30:05.000000Z',
+    process_instance_id: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+    ...overrides,
+  };
+}
+
+/** 测试 fixture：风险事件游标分页响应。 */
+export function riskEventPage(items: RiskEventSummary[], nextCursor: string | null = null): RiskEventPage {
+  return { items, next_cursor: nextCursor, limit: 25 };
+}
+
+/** 测试 fixture：证据详情，含结构化证据、原始事件 ID 与上下文。 */
+export function riskEvidence(overrides: Partial<RiskEventEvidence> = {}): RiskEventEvidence {
+  return {
+    event_id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    evidence: {
+      window_seconds: 60,
+      connection_count: 321,
+      threshold: 200,
+      distinct_dst_ports: 18,
+    },
+    source_event_ids: [
+      'cccccccc-cccc-cccc-cccc-cccccccccccc',
+      'dddddddd-dddd-dddd-dddd-dddddddddddd',
+    ],
+    process_context: {
+      process_path: 'C:\\Windows\\System32\\svchost.exe',
+      pid: 2180,
+    },
+    network_context: {
+      dst_ip: '203.0.113.7',
+      dst_port: 443,
+      protocol: 'tcp',
+    },
+    ...overrides,
+  };
+}
+
+/** 测试 fixture：规则清单（含启用/停用）。 */
+export function detectionRules(): DetectionRule[] {
+  return [
+    {
+      id: 'net.high_conn_rate.v1',
+      name: '高频连接检测',
+      version: '1.0.0',
+      risk_level: 'high',
+      enabled: true,
+      event_types: ['network'],
+    },
+    {
+      id: 'dns.tunnel.v1',
+      name: 'DNS 隧道检测',
+      version: '0.9.1',
+      risk_level: 'critical',
+      enabled: false,
+      event_types: ['dns'],
+    },
+  ];
+}

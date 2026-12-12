@@ -214,3 +214,50 @@ export interface VersionResponse {
   build: string;
   schema_version: number;
 }
+
+// ---- M5-F 风险事件（只读，来自 /api/v1/risk-events 与 /api/v1/detection/rules）----
+
+/** 与后端 RiskLevel::as_str 一致，不做前端重排。 */
+export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
+
+/** GET /api/v1/risk-events 的单条摘要，与后端 RiskEventSummary 一一对应。 */
+export interface RiskEventSummary {
+  event_id: string;
+  rule_id: string;
+  rule_version: string;
+  risk_level: RiskLevel;
+  reason: string;
+  confidence: number;
+  source_event_time: string;
+  detected_at: string;
+  process_instance_id: string | null;
+}
+
+/** GET /api/v1/risk-events 的游标分页响应（limit + after）。 */
+export interface RiskEventPage {
+  items: RiskEventSummary[];
+  next_cursor: string | null;
+  limit: number;
+}
+
+/** GET /api/v1/detection/rules 的单条规则元数据。 */
+export interface DetectionRule {
+  id: string;
+  name: string;
+  version: string;
+  risk_level: RiskLevel;
+  enabled: boolean;
+  event_types: string[];
+}
+
+/**
+ * GET /api/v1/risk-events/:event_id/evidence 的证据载荷。
+ * process_context / network_context 为可选：接口未返回时前端明确标注未实现，不伪造。
+ */
+export interface RiskEventEvidence {
+  event_id?: string;
+  evidence: Record<string, unknown>;
+  source_event_ids?: string[];
+  process_context?: Record<string, unknown> | null;
+  network_context?: Record<string, unknown> | null;
+}

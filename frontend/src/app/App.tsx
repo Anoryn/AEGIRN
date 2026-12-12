@@ -19,6 +19,7 @@ import Overview from '../features/dashboard/Overview';
 import EventExplorer from '../features/events/EventExplorer';
 import NotImplemented from '../components/NotImplemented';
 import PipelineDashboard from '../features/pipeline/PipelineDashboard';
+import RiskEventsPage from '../features/detection/RiskEventsPage';
 
 const { Header, Sider, Content } = Layout;
 
@@ -35,6 +36,7 @@ const LABELS: Record<string, string> = {
   'system-events': '系统事件',
   'grp-soc': '安全运营',
   alerts: '告警中心',
+  'risk-events': '风险事件',
   incidents: '安全事件',
   investigation: '调查分析',
   audit: '审计日志',
@@ -81,6 +83,7 @@ const navItems: MenuProps['items'] = [
     label: LABELS['grp-soc'],
     children: [
       { key: 'alerts', label: LABELS.alerts },
+      { key: 'risk-events', label: LABELS['risk-events'] },
       { key: 'incidents', label: LABELS.incidents },
       { key: 'investigation', label: LABELS.investigation },
       { key: 'audit', label: LABELS.audit },
@@ -138,6 +141,7 @@ export default function App() {
     }
     if (selected === 'system-health') return <PipelineDashboard />;
     if (selected === 'system-events') return <EventExplorer />;
+    if (selected === 'risk-events') return <RiskEventsPage />;
     return <NotImplemented title={LABELS[selected] ?? selected} />;
   }, [selected]);
 
