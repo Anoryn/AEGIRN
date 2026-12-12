@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Col, Row, Space, Statistic, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { apiGet, ApiError } from '../../services/http';
+import { ApiError, apiGetSignal } from '../../services/http';
 import type {
   HealthResponse,
   ModuleHealth,
+  RiskLevel,
   SystemStatusResponse,
   VersionResponse,
 } from '../../types/api';
+import { describeError } from '../../lib/format';
 import RiskTrendChart from '../../components/RiskTrendChart';
+import AlertStatsPanel from './AlertStatsPanel';
 
 const statusColor = (status: string) => {
   if (status === 'healthy') return 'green';
@@ -16,38 +19,59 @@ const statusColor = (status: string) => {
   return 'red';
 };
 
-export default function Overview() {
+function describeFailure(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    return describeError(cause.status, cause.code, cause.message, cause.requestId);
+  }
+  return cause instanceof Error ? cause.message : '未知错误';
+}
+
+export interface OverviewProps {
+  /** 由主代理在 App.tsx 挂载告警中心导航；未传时统计卡片给出明确提示。 */
+  onNavigateToAlerts?: (level: RiskLevel) => void;
+}
+
+export default function Overview({ onNavigateToAlerts }: OverviewProps) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [system, setSystem] = useState<SystemStatusResponse | null>(null);
   const [version, setVersion] = useState<VersionResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const controllerRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const [healthResult, systemResult, versionResult] = await Promise.all([
-        apiGet<HealthResponse>('/api/v1/health'),
-        apiGet<SystemStatusResponse>('/api/v1/system/status'),
-        apiGet<VersionResponse>('/api/v1/version'),
+      const [healthResult, systemResult, versionResult] = await Promise.allSettled([
+        apiGetSignal<HealthResponse>('/api/v1/health', controller.signal),
+        apiGetSignal<SystemStatusResponse>('/api/v1/system/status', controller.signal),
+        apiGetSignal<VersionResponse>('/api/v1/version', controller.signal),
       ]);
-      setHealth(healthResult);
-      setSystem(systemResult);
-      setVersion(versionResult);
-    } catch (err) {
-      if (err instanceof ApiError) {
-        setError(`${err.code}: ${err.message}`);
-      } else {
-        setError(err instanceof Error ? err.message : '未知错误');
-      }
+      if (controller.signal.aborted) return;
+
+      const failures: string[] = [];
+      if (healthResult.status === 'fulfilled') setHealth(healthResult.value);
+      else failures.push(`健康状态（${describeFailure(healthResult.reason)}）`);
+      if (systemResult.status === 'fulfilled') setSystem(systemResult.value);
+      else failures.push(`系统状态（${describeFailure(systemResult.reason)}）`);
+      if (versionResult.status === 'fulfilled') setVersion(versionResult.value);
+      else failures.push(`版本信息（${describeFailure(versionResult.reason)}）`);
+      if (failures.length) setError(failures.join('；'));
     } finally {
-      setLoading(false);
+      if (controllerRef.current === controller) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void load();
+    return () => {
+      controllerRef.current?.abort();
+      controllerRef.current = null;
+    };
   }, [load]);
 
   const columns: ColumnsType<ModuleHealth> = [
@@ -61,54 +85,72 @@ export default function Overview() {
     { title: '说明', dataIndex: 'message', key: 'message', render: (v: string | null) => v ?? '-' },
   ];
 
+  const partial = Boolean(error && (health || system || version));
+
   return (
-    <div style={{ padding: 24 }}>
+    <div className="page-shell">
       <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-        <div>
-          <Typography.Title level={3} style={{ marginBottom: 4 }}>
-            安全总览
-          </Typography.Title>
-          <Typography.Text type="secondary">
-            数据来自本机核心服务真实接口。采集与事件分析能力按阶段逐步启用。
-          </Typography.Text>
+        <div className="page-heading">
+          <div>
+            <Typography.Text className="eyebrow">SECURITY OVERVIEW / READ-ONLY</Typography.Text>
+            <Typography.Title level={2} style={{ marginBottom: 4 }}>
+              安全总览
+            </Typography.Title>
+            <Typography.Text type="secondary">
+              数据来自本机核心服务真实接口。采集与事件分析能力按阶段逐步启用。
+            </Typography.Text>
+          </div>
         </div>
 
         {error && (
           <Alert
-            type="error"
+            type={partial ? 'warning' : 'error'}
             showIcon
-            message="无法连接核心服务"
+            message={partial ? '部分系统信息不可用' : '无法连接核心服务'}
             description={`${error}。请确认服务已启动、令牌已配置。`}
-            action={<Button size="small" onClick={() => void load()}>重试</Button>}
+            action={
+              <Button size="small" onClick={() => void load()}>
+                重试
+              </Button>
+            }
           />
         )}
 
         <Row gutter={[16, 16]}>
           <Col xs={24} sm={12} lg={6}>
             <Card loading={loading}>
+              <span
+                className={`status-dot ${health?.status ?? ''}`}
+                style={{ display: 'inline-block', marginBottom: 8 }}
+              />
               <Statistic
                 title="系统状态"
-                value={health?.status ?? 'unknown'}
+                value={health?.status ?? '—'}
                 valueStyle={{ color: health?.status === 'healthy' ? '#52c41a' : '#faad14' }}
               />
             </Card>
           </Col>
           <Col xs={24} sm={12} lg={6}>
             <Card loading={loading}>
-              <Statistic title="数据库" value={health?.database_ok ? '已连接' : '未连接'} />
+              <Statistic
+                title="数据库"
+                value={health ? (health.database_ok ? '已连接' : '未连接') : '—'}
+              />
             </Card>
           </Col>
           <Col xs={24} sm={12} lg={6}>
             <Card loading={loading}>
-              <Statistic title="运行时长（秒）" value={system?.uptime_seconds ?? 0} />
+              <Statistic title="运行时长（秒）" value={system ? system.uptime_seconds : '—'} />
             </Card>
           </Col>
           <Col xs={24} sm={12} lg={6}>
             <Card loading={loading}>
-              <Statistic title="版本" value={version?.version ?? '-'} />
+              <Statistic title="版本" value={version?.version ?? '—'} />
             </Card>
           </Col>
         </Row>
+
+        <AlertStatsPanel onNavigateToAlerts={onNavigateToAlerts} />
 
         <Row gutter={[16, 16]}>
           <Col xs={24} lg={14}>
@@ -121,6 +163,9 @@ export default function Overview() {
                 pagination={false}
                 loading={loading}
               />
+              <Typography.Text type="secondary">
+                CPU / 内存 / 磁盘占用：当前接口未提供，暂不可用。
+              </Typography.Text>
             </Card>
           </Col>
           <Col xs={24} lg={10}>
