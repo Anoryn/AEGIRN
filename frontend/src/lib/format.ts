@@ -71,6 +71,36 @@ export function shortId(value: string | null | undefined): string {
 }
 
 /**
+ * DNS 查询状态四态语义（与 usp_event_model::DnsPayload.query_status 一致）。
+ * 严格区分：timeout 不是 NXDOMAIN；no_records 不是解析成功；未知值原样展示。
+ */
+const DNS_STATUS_META: Record<string, { label: string; color: string; hint: string }> = {
+  success: { label: '解析成功', color: 'green', hint: '已采集到应答地址' },
+  no_records: { label: '无记录', color: 'blue', hint: '查询成功但无应答记录，不等于失败' },
+  failure: { label: '查询失败', color: 'red', hint: '解析过程报错' },
+  timeout: { label: '查询超时', color: 'orange', hint: '超时，不代表域名不存在' },
+};
+
+export function dnsStatusMeta(status: string | null | undefined): {
+  label: string;
+  color: string;
+  hint: string;
+} {
+  if (!status) return { label: '未采集状态', color: 'default', hint: '载荷未提供查询状态' };
+  return DNS_STATUS_META[status] ?? { label: status, color: 'default', hint: '未知状态，原样展示' };
+}
+
+/** 进程运行状态：仅依据真实 status 字段，不以 PID 或缓存推断。 */
+export function processStatusMeta(status: string | null | undefined): {
+  label: string;
+  color: string;
+} {
+  if (status === 'running') return { label: '运行中', color: 'green' };
+  if (status === 'exited') return { label: '已退出', color: 'default' };
+  return { label: '未知', color: 'default' };
+}
+
+/**
  * 后端错误码到可读说明的映射；判断依据只使用 `code`，不使用英文 message 文本。
  * 未登记的码原样展示，避免掩盖问题。
  */

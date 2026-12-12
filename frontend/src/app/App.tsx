@@ -20,6 +20,11 @@ import EventExplorer from '../features/events/EventExplorer';
 import NotImplemented from '../components/NotImplemented';
 import PipelineDashboard from '../features/pipeline/PipelineDashboard';
 import RiskEventsPage from '../features/detection/RiskEventsPage';
+import SystemHealth from '../features/health/SystemHealth';
+import ProcessesPage from '../features/processes/ProcessesPage';
+import NetworkMonitor from '../features/network/NetworkMonitor';
+import DnsMonitor from '../features/dns/DnsMonitor';
+import type { RiskLevel } from '../types/api';
 
 const { Header, Sider, Content } = Layout;
 
@@ -134,16 +139,27 @@ const iconFor = (key: string) => {
 
 export default function App() {
   const [selected, setSelected] = useState('overview');
+  const [riskLevel, setRiskLevel] = useState<RiskLevel | undefined>();
+
+  // 从 Overview 告警统计卡片跳转：切到风险事件页并带入等级筛选。
+  const navigateToAlerts = (level: RiskLevel) => {
+    setRiskLevel(level);
+    setSelected('risk-events');
+  };
 
   const page = useMemo(() => {
     if (selected === 'overview') {
-      return <Overview />;
+      return <Overview onNavigateToAlerts={navigateToAlerts} />;
     }
-    if (selected === 'system-health') return <PipelineDashboard />;
+    if (selected === 'system-health') return <SystemHealth />;
     if (selected === 'system-events') return <EventExplorer />;
-    if (selected === 'risk-events') return <RiskEventsPage />;
+    if (selected === 'risk-events') return <RiskEventsPage initialLevel={riskLevel} />;
+    if (selected === 'processes') return <ProcessesPage />;
+    if (selected === 'network') return <NetworkMonitor />;
+    if (selected === 'dns') return <DnsMonitor />;
+    if (selected === 'pipeline') return <PipelineDashboard />;
     return <NotImplemented title={LABELS[selected] ?? selected} />;
-  }, [selected]);
+  }, [selected, riskLevel]);
 
   return (
     <ConfigProvider

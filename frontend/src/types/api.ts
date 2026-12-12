@@ -281,3 +281,150 @@ export interface RiskEventDetail extends RiskEventSummary {
   evidence: Record<string, unknown>;
   source_event_ids: string[];
 }
+
+// ---- M5-FE 阶段 4：告警统计 / 进程 / 网络 / DNS 只读展示 ----
+
+/**
+ * GET /api/v1/risk-events/stats
+ * `unhandled` 恒为 null（无真实数据源），必须配合 `unhandled_source` 判定，
+ * 前端显示"暂不可用"，不得当作 0。
+ */
+export interface RiskStatsResponse {
+  start: string;
+  end: string;
+  total: number;
+  by_level: Record<RiskLevel, number>;
+  today_new: number;
+  unhandled: number | null;
+  unhandled_source: 'not_implemented' | string;
+  generated_at: string;
+}
+
+export type ProcessRuntimeStatus = 'running' | 'exited';
+
+/** GET /api/v1/processes 的单条实例（以 instance_id 标识，PID 仅属性）。 */
+export interface ProcessSummary {
+  instance_id: string;
+  device_id: string;
+  pid: number;
+  process_name: string;
+  image_path: string | null;
+  parent_pid: number | null;
+  parent_instance_id: string | null;
+  create_time: string | null;
+  exit_time: string | null;
+  last_event_time: string;
+  event_count: number;
+  status: ProcessRuntimeStatus;
+  /** 是否存在非空命令行；命令行明文永不返回前端。 */
+  command_line_available: boolean;
+  completeness: string[];
+}
+
+export interface ProcessPage {
+  items: ProcessSummary[];
+  start: string;
+  end: string;
+  limit: number;
+  next_cursor: string | null;
+}
+
+export interface ProcessTimelineEntry {
+  event_id: string;
+  event_time: string;
+  action: 'start' | 'exit' | string;
+  source: string;
+}
+
+/** GET /api/v1/processes/{instance_id} */
+export interface ProcessDetail extends ProcessSummary {
+  timeline: ProcessTimelineEntry[];
+}
+
+/** GET /api/v1/network/events */
+export interface NetworkEventRow {
+  event_id: string;
+  event_time: string;
+  process_instance_id: string | null;
+  severity: number;
+  protocol: string;
+  local_addr: string;
+  local_port: number;
+  remote_addr: string;
+  remote_port: number;
+  direction: string;
+  state: string;
+  pid: number | null;
+  completeness: string[];
+}
+
+export interface NetworkEventPage {
+  items: NetworkEventRow[];
+  start: string;
+  end: string;
+  limit: number;
+  next_cursor: string | null;
+}
+
+/** 分布统计中的具名计数项（协议 / IP / 端口 / 域名 / 查询类型 / 状态）。 */
+export interface NamedCount {
+  name: string;
+  count: number;
+}
+
+/** 趋势时间桶。 */
+export interface TrendBucket {
+  bucket: string;
+  count: number;
+}
+
+/** GET /api/v1/network/stats */
+export interface NetworkStatsResponse {
+  start: string;
+  end: string;
+  total: number;
+  by_protocol: NamedCount[];
+  top_remote_ips: NamedCount[];
+  top_remote_ports: NamedCount[];
+  trend: TrendBucket[];
+}
+
+/**
+ * GET /api/v1/dns/events
+ * `query_status` 四态透传：success / no_records / failure / timeout。
+ * `has_response = answer_ips.length > 0`；空数组显示"未采集到应答"。
+ */
+export interface DnsEventRow {
+  event_id: string;
+  event_time: string;
+  process_instance_id: string | null;
+  severity: number;
+  query_name: string;
+  query_type: string;
+  query_status: string;
+  response_code: number;
+  duration_ms: number;
+  answer_ips: string[];
+  has_response: boolean;
+  pid: number | null;
+  completeness: string[];
+}
+
+export interface DnsEventPage {
+  items: DnsEventRow[];
+  start: string;
+  end: string;
+  limit: number;
+  next_cursor: string | null;
+}
+
+/** GET /api/v1/dns/stats */
+export interface DnsStatsResponse {
+  start: string;
+  end: string;
+  total: number;
+  by_query_type: NamedCount[];
+  by_status: NamedCount[];
+  top_domains: NamedCount[];
+  trend: TrendBucket[];
+}

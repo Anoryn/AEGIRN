@@ -51,8 +51,13 @@ function describeFailure(cause: unknown, fallback: string): string {
   return `${fallback}：请求被中断或本地服务未启动`;
 }
 
-export default function RiskEventsPage() {
-  const [level, setLevel] = useState<RiskLevel | undefined>();
+export interface RiskEventsPageProps {
+  /** 由 Overview 告警统计卡片跳转时带入的初始等级筛选（可选，向后兼容）。 */
+  initialLevel?: RiskLevel;
+}
+
+export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
+  const [level, setLevel] = useState<RiskLevel | undefined>(initialLevel);
   const [ruleFilter, setRuleFilter] = useState('');
   const [ipFilter, setIpFilter] = useState('');
   const [domainFilter, setDomainFilter] = useState('');
@@ -144,6 +149,14 @@ export default function RiskEventsPage() {
   }, [loadRules]);
 
   useEffect(() => () => detailController.current?.abort(), []);
+
+  // 从 Overview 统计卡片跳转时带入等级筛选；同步后重置分页，确保列表按该等级加载。
+  useEffect(() => {
+    if (initialLevel) {
+      setLevel(initialLevel);
+      resetPaging();
+    }
+  }, [initialLevel, resetPaging]);
 
   const openDetail = async (row: RiskEventSummary) => {
     detailController.current?.abort();
