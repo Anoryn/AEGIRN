@@ -93,14 +93,16 @@ SHA-256 `8868c9b9…4512c65` 一致，**未被修改、未被提交、未被覆�
 
 ## 7. 交付物与 Commit 清单
 
-（提交执行后填写 Hash）
+7 个独立 Commit，均在本地，**未 Push**。逐文件 `git add`，未使用 `git add -A`。
 
-| 模块 | 文件 | Commit | Message |
+| 模块 | 文件 | Commit Hash | Message |
 | --- | --- | --- | --- |
-| A 遗留审计 | `docs/phase3/m4h/legacy-pipeline-audit.md` | 见 git log | `docs(phase3): document M4-H audit results` |
-| B 队列容量 | `queue-capacity-audit.md`、`tests/m4h_queue_capacity.rs` | 见 git log | `test(pipeline): add queue capacity consistency tests` |
-| C 调度公平性 | `scheduler-fairness-audit.md`、`tests/m4h_scheduler_fairness.rs` | 见 git log | `test(pipeline): verify scheduler fairness` |
-| D 浸泡 | `soak-test-report.md`、`examples/m4h_soak_probe.rs` | 见 git log | `test(pipeline): add long-running soak tests` |
-| E/G 性能与退役 | `performance-comparison.md`、`legacy-retirement-plan.md` | 见 git log | `docs(phase3): correct M4-H performance attribution` |
-| F 缺陷修复 | `persistence.rs`、`tests/m4h_shutdown_timeout.rs`、`defect-fix-regression.md` | 见 git log | `fix(pipeline): abort scheduler task on shutdown timeout` |
-| 验收/清理 | `final-acceptance-report.md`、`docs/testing/test-artifact-cleanup.md` | 见 git log | `docs(phase3): record M4-H final acceptance and cleanup` |
+| A 遗留审计 | `docs/phase3/m4h/legacy-pipeline-audit.md` | `902a218` | `docs(phase3): audit legacy shared pipeline usage in M4-H-A` |
+| B 队列容量 | `queue-capacity-audit.md`、`tests/m4h_queue_capacity.rs` | `8cb4212` | `test(pipeline): add queue capacity consistency tests` |
+| C 调度公平性 | `scheduler-fairness-audit.md`、`tests/m4h_scheduler_fairness.rs` | `910b2d3` | `test(pipeline): verify scheduler fairness and wal ack ordering` |
+| D 浸泡 | `soak-test-report.md`、`examples/m4h_soak_probe.rs` | `54d9229` | `test(pipeline): add long-running soak probe and staged metrics report` |
+| E/G 性能与退役 | `performance-comparison.md`、`legacy-retirement-plan.md` | `9c2786a` | `docs(phase3): correct M4-H performance attribution and review retirement plan` |
+| F 缺陷修复 | `persistence.rs`、`tests/m4h_shutdown_timeout.rs`、`defect-fix-regression.md` | `a8e509f` | `fix(pipeline): abort scheduler task on shutdown timeout` |
+| 验收/清理 | `final-acceptance-report.md`、`docs/testing/test-artifact-cleanup.md` | `42233c4` | `docs(phase3): record M4-H final acceptance and test artifact cleanup` |
+
+注：用户未提交修改 `backend/crates/collector-windows/src/network_collector.rs` 未纳入任何提交，SHA-256 与本轮开始时一致。本报告自身在 `42233c4` 之后回填了上表 Hash，属验收文档的收尾修订。
