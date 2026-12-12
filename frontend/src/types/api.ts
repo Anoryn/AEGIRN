@@ -220,9 +220,16 @@ export interface VersionResponse {
 /** 与后端 RiskLevel::as_str 一致，不做前端重排。 */
 export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
 
-/** GET /api/v1/risk-events 的单条摘要，与后端 RiskEventSummary 一一对应。 */
+/**
+ * GET /api/v1/risk-events 的单条摘要，与后端 RiskEventSummary 一一对应。
+ *
+ * `event_time` 是后端响应中的既有字段（复合主键 `(event_id, event_time)` 与 keyset 所需），
+ * 详情/证据端点必须携带它才能命中主键。此处声明为可选：既有测试 fixture 未包含该字段，
+ * 前端在缺失时明确提示“无法按复合主键读取详情”，不猜测时间。
+ */
 export interface RiskEventSummary {
   event_id: string;
+  event_time?: string;
   rule_id: string;
   rule_version: string;
   risk_level: RiskLevel;
@@ -260,4 +267,17 @@ export interface RiskEventEvidence {
   source_event_ids?: string[];
   process_context?: Record<string, unknown> | null;
   network_context?: Record<string, unknown> | null;
+}
+
+/**
+ * GET /api/v1/risk-events/:event_id?event_time=... 的详情响应。
+ * 后端为摘要字段 + `device_id` / `source` / `severity` / `evidence` / `source_event_ids` 的扁平结构
+ * （见 `backend/crates/app-api/src/risk_events.rs` 的 `RiskEventDetail`）。
+ */
+export interface RiskEventDetail extends RiskEventSummary {
+  device_id?: string | null;
+  source?: string;
+  severity?: number;
+  evidence: Record<string, unknown>;
+  source_event_ids: string[];
 }

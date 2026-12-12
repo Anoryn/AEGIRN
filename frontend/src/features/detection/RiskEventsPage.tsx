@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { CSSProperties } from 'react';
 import {
   Alert,
   Button,
   Card,
   DatePicker,
-  Descriptions,
   Drawer,
   Empty,
   Input,
@@ -16,74 +14,41 @@ import {
   Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { ReloadOutlined } from '@ant-design/icons';
+import { ArrowLeftOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
 import type {
   DetectionRule,
-  RiskEventEvidence,
+  RiskEventDetail as RiskEventDetailModel,
   RiskEventPage,
   RiskEventSummary,
   RiskLevel,
 } from '../../types/api';
 import { describeError, formatTime } from '../../lib/format';
+import RiskEventDetail from './RiskEventDetail';
+import LinkedEventView from './LinkedEventView';
 import {
   DETECTION_RULES_PATH,
-  RISK_LEVELS,
   RISK_LEVEL_META,
+  RISK_LEVELS,
   buildRiskEventQuery,
-  evidencePath,
-  normalizeEvidence,
+  evidenceWindowSeconds,
+  normalizeRiskEventDetail,
   normalizeRules,
+  riskEventDetailPath,
+  riskLevelMeta,
 } from './query';
 
 const PAGE_SIZES = [25, 50, 100];
+
+/** 详情抽屉内的两个视图：风险事件详情 / 原始事件详情。 */
+type DetailView = 'risk' | 'source';
 
 function describeFailure(cause: unknown, fallback: string): string {
   if (cause instanceof ApiError) {
     return describeError(cause.status, cause.code, cause.message, cause.requestId);
   }
   return `${fallback}：请求被中断或本地服务未启动`;
-}
-
-const jsonBoxStyle: CSSProperties = {
-  background: '#1f1f1f',
-  border: '1px solid #303030',
-  borderRadius: 6,
-  padding: 12,
-  marginTop: 8,
-  maxHeight: 260,
-  overflow: 'auto',
-};
-
-/** 结构化 JSON 展示；接口未返回该对象时展示未实现标记，不渲染猜测数据。 */
-function ContextBlock({
-  title,
-  value,
-  missingLabel,
-}: {
-  title?: string;
-  value: Record<string, unknown> | null;
-  missingLabel: string;
-}) {
-  return (
-    <div style={{ marginBottom: 12 }}>
-      {title && <Typography.Text strong>{title}</Typography.Text>}
-      {value && Object.keys(value).length > 0 ? (
-        <pre className="payload-view" style={jsonBoxStyle}>
-          {JSON.stringify(value, null, 2)}
-        </pre>
-      ) : (
-        <Alert
-          type="warning"
-          showIcon
-          message={missingLabel}
-          description="接口未返回该字段；界面不展示推测数据。"
-          style={{ marginTop: 8 }}
-        />
-      )}
-    </div>
-  );
 }
 
 export default function RiskEventsPage() {
@@ -104,9 +69,12 @@ export default function RiskEventsPage() {
   const [rulesError, setRulesError] = useState<string | null>(null);
 
   const [detailOpen, setDetailOpen] = useState(false);
-  const [detail, setDetail] = useState<RiskEventEvidence | null>(null);
+  const [detailView, setDetailView] = useState<DetailView>('risk');
+  const [detailRow, setDetailRow] = useState<RiskEventSummary | null>(null);
+  const [detail, setDetail] = useState<RiskEventDetailModel | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [linkedEventId, setLinkedEventId] = useState<string | null>(null);
 
   const listController = useRef<AbortController | null>(null);
   const rulesController = useRef<AbortController | null>(null);
@@ -178,27 +146,35 @@ export default function RiskEventsPage() {
   useEffect(() => () => detailController.current?.abort(), []);
 
   const openDetail = async (row: RiskEventSummary) => {
+    detailController.current?.abort();
     setDetailOpen(true);
+    setDetailView('risk');
+    setLinkedEventId(null);
+    setDetailRow(row);
     setDetail(null);
     setDetailError(null);
-    detailController.current?.abort();
+
+    // 详情端点以 (event_id, event_time) 为复合主键；缺时间时明确提示，不猜测。
+    if (!row.event_time) {
+      setDetailError('列表响应缺少 event_time（复合主键），无法读取详情；请刷新列表或与后端确认契约。');
+      return;
+    }
+
     const controller = new AbortController();
     detailController.current = controller;
     setDetailLoading(true);
     try {
-      const body = await apiGetSignal<unknown>(evidencePath(row.event_id), controller.signal);
+      const body = await apiGetSignal<unknown>(riskEventDetailPath(row.event_id, row.event_time), controller.signal);
       if (controller.signal.aborted) return;
-      const normalized = normalizeEvidence(body);
-      setDetail({
-        event_id: row.event_id,
-        evidence: normalized.evidence,
-        source_event_ids: normalized.sourceEventIds,
-        process_context: normalized.processContext,
-        network_context: normalized.networkContext,
-      });
+      const normalized = normalizeRiskEventDetail(body);
+      if (!normalized) {
+        setDetailError('详情响应缺少必需字段（event_id / rule_id / risk_level / confidence），已拒绝渲染。');
+        return;
+      }
+      setDetail(normalized);
     } catch (cause) {
       if (controller.signal.aborted) return;
-      setDetailError(describeFailure(cause, '证据详情不可用'));
+      setDetailError(describeFailure(cause, '详情不可用'));
     } finally {
       if (!controller.signal.aborted) setDetailLoading(false);
     }
@@ -207,6 +183,9 @@ export default function RiskEventsPage() {
   const closeDetail = () => {
     detailController.current?.abort();
     setDetailOpen(false);
+    setDetailView('risk');
+    setLinkedEventId(null);
+    setDetailRow(null);
     setDetail(null);
     setDetailError(null);
   };
@@ -235,7 +214,7 @@ export default function RiskEventsPage() {
       dataIndex: 'risk_level',
       width: 100,
       render: (value: RiskLevel) => {
-        const meta = RISK_LEVEL_META[value] ?? { label: value, color: 'default' };
+        const meta = riskLevelMeta(value);
         return <Tag color={meta.color}>{meta.label}</Tag>;
       },
     },
@@ -278,13 +257,14 @@ export default function RiskEventsPage() {
             void openDetail(row);
           }}
         >
-          证据
+          详情
         </Button>
       ),
     },
   ];
 
   const hasNext = Boolean(page?.next_cursor);
+  const drawerTitle = detailView === 'source' ? '原始事件详情' : '风险事件详情';
 
   return (
     <div className="page-shell">
@@ -293,7 +273,7 @@ export default function RiskEventsPage() {
           <Typography.Text className="eyebrow">DETECTION / READ-ONLY</Typography.Text>
           <Typography.Title level={2}>风险事件</Typography.Title>
           <Typography.Text type="secondary">
-            数据来源 /api/v1/risk-events · 只读展示，不修改规则与事件 · 证据与上下文按接口返回呈现
+            数据来源 /api/v1/risk-events · 只读展示，不修改规则与事件 · 详情与证据按接口返回呈现
           </Typography.Text>
         </div>
         <Space>
@@ -470,75 +450,53 @@ export default function RiskEventsPage() {
       </Card>
 
       <Drawer
-        title="风险事件证据详情"
-        width={640}
+        title={
+          <Space size={8}>
+            {detailView === 'source' && (
+              <Button
+                size="small"
+                type="text"
+                icon={<ArrowLeftOutlined />}
+                onClick={() => {
+                  setDetailView('risk');
+                  setLinkedEventId(null);
+                }}
+              >
+                返回
+              </Button>
+            )}
+            <span>{drawerTitle}</span>
+          </Space>
+        }
+        width={detailView === 'source' ? 600 : 680}
         open={detailOpen}
         onClose={closeDetail}
         destroyOnClose
       >
-        {detailLoading && <Card loading bordered={false} />}
-        {detailError && (
-          <Alert type="error" showIcon message="证据详情不可用" description={detailError} />
-        )}
-        {detail && !detailLoading && (
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <Descriptions size="small" column={1} bordered>
-              <Descriptions.Item label="事件 ID">{detail.event_id}</Descriptions.Item>
-              <Descriptions.Item label="关联原始事件数">
-                {detail.source_event_ids?.length ?? 0}
-              </Descriptions.Item>
-            </Descriptions>
-
-            <div>
-              <Typography.Text strong>命中证据（payload.evidence）</Typography.Text>
-              <ContextBlock
-                title=""
-                value={detail.evidence}
-                missingLabel="证据载荷为空"
-              />
-            </div>
-
-            <div>
-              <Typography.Text strong>原始事件关联（source_event_ids）</Typography.Text>
-              {detail.source_event_ids && detail.source_event_ids.length > 0 ? (
-                <>
-                  <ul style={{ marginTop: 8 }}>
-                    {detail.source_event_ids.map((id) => (
-                      <li key={id}>
-                        <Typography.Text code>{id}</Typography.Text>
-                      </li>
-                    ))}
-                  </ul>
-                  <Alert
-                    type="warning"
-                    showIcon
-                    message="关联跳转未实现"
-                    description="当前导航未启用事件详情独立路由，暂不支持点击跳转到原始事件；请复制 ID 后在系统事件中查询。"
-                  />
-                </>
-              ) : (
-                <Alert
-                  type="warning"
-                  showIcon
-                  message="原始事件关联未实现"
-                  description="接口未返回 source_event_ids，界面不展示推测的关联关系。"
-                  style={{ marginTop: 8 }}
-                />
-              )}
-            </div>
-
-            <ContextBlock
-              title="进程上下文（process_context）"
-              value={detail.process_context ?? null}
-              missingLabel="进程上下文未实现"
-            />
-            <ContextBlock
-              title="网络上下文（network_context）"
-              value={detail.network_context ?? null}
-              missingLabel="网络上下文未实现"
-            />
-          </Space>
-        )}
+        {detailOpen && detailView === 'source' && linkedEventId && detailRow ? (
+          <LinkedEventView
+            eventId={linkedEventId}
+            sourceEventTime={detail?.source_event_time ?? detailRow.source_event_time}
+            windowSeconds={evidenceWindowSeconds(detail?.evidence ?? null)}
+            onBack={() => {
+              setDetailView('risk');
+              setLinkedEventId(null);
+            }}
+          />
+        ) : detailOpen && detailRow ? (
+          <RiskEventDetail
+            row={detailRow}
+            detail={detail}
+            loading={detailLoading}
+            error={detailError}
+            rules={rules}
+            rulesError={rulesError}
+            onOpenSourceEvent={(eventId) => {
+              setLinkedEventId(eventId);
+              setDetailView('source');
+            }}
+          />
+        ) : null}
       </Drawer>
     </div>
   );
