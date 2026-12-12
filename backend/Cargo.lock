@@ -2281,6 +2281,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
  "usp-app-common",
  "usp-app-core",
  "usp-auth",
