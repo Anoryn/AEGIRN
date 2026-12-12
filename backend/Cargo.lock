@@ -2286,6 +2286,7 @@ dependencies = [
  "usp-app-core",
  "usp-auth",
  "usp-config",
+ "usp-correlation",
  "usp-detection",
  "usp-diagnostics",
  "usp-event-model",

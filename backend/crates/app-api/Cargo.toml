@@ -15,6 +15,7 @@ usp-storage.workspace = true
 usp-event-model.workspace = true
 usp-event-pipeline.workspace = true
 usp-detection.workspace = true
+usp-correlation.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower.workspace = true

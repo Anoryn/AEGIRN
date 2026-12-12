@@ -70,6 +70,10 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         // DNS 属事件域，沿用 ReadEvents；必须在通配 /api/v1/events 之后单独列出。
         ("GET", "/api/v1/dns/events" | "/api/v1/dns/stats") => Some(Permission::ReadEvents),
         ("GET", p) if p.starts_with("/api/v1/alerts") => Some(Permission::ReadAlerts),
+        // 阶段 4 / M6：关联调查为独立的只读能力，未列出路径仍默认拒绝。
+        ("GET", p) if p.starts_with("/api/v1/correlation") => {
+            Some(Permission::ReadCorrelation)
+        }
         _ => None,
     }
 }
@@ -109,6 +113,32 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/dns/events", get(crate::monitoring_queries::dns_events))
         .route("/api/v1/dns/stats", get(crate::monitoring_queries::dns_stats))
+        // 阶段 4 / M6 关联调查只读端点。
+        .route(
+            "/api/v1/correlation/processes",
+            get(crate::correlation::pid_history),
+        )
+        .route(
+            "/api/v1/correlation/processes/{instance_id}",
+            get(crate::correlation::process_bundle),
+        )
+        .route(
+            "/api/v1/correlation/events/{event_id}",
+            get(crate::correlation::event_process),
+        )
+        .route("/api/v1/correlation/ip/{address}", get(crate::correlation::ip_bundle))
+        .route(
+            "/api/v1/correlation/domains/{domain}",
+            get(crate::correlation::domain_bundle),
+        )
+        .route(
+            "/api/v1/correlation/alerts/{event_id}",
+            get(crate::correlation::alert_bundle),
+        )
+        .route(
+            "/api/v1/correlation/timeline",
+            get(crate::correlation::unified_timeline),
+        )
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/metrics", get(metrics_handler))
         .route("/api/v1/pipeline/status", get(pipeline_status))

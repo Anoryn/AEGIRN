@@ -11,6 +11,8 @@ pub enum Permission {
     ReadFiles,
     ReadNetwork,
     ReadAlerts,
+    /// 只读关联调查（M6）。可读取跨实体关联视图，不含任何写或高风险能力。
+    ReadCorrelation,
     ManageAlerts,
     ManagePolicies,
     KillProcess,
@@ -61,6 +63,7 @@ impl Role {
                 Permission::ReadFiles,
                 Permission::ReadNetwork,
                 Permission::ReadAlerts,
+                Permission::ReadCorrelation,
                 Permission::ManageAlerts,
                 Permission::ManagePolicies,
                 Permission::KillProcess,
@@ -76,6 +79,7 @@ impl Role {
                 Permission::ReadFiles,
                 Permission::ReadNetwork,
                 Permission::ReadAlerts,
+                Permission::ReadCorrelation,
             ],
             // 最小权限只读角色：不含 ReadAlerts，也不含任何写/高风险能力。
             Self::Auditor => &[Permission::ReadHealth, Permission::ReadEvents],
@@ -156,12 +160,20 @@ mod tests {
     }
 
     /// 现有两个角色的能力集不得因新增变体而改变。
+    ///
+    /// M6 新增只读能力 [`Permission::ReadCorrelation`] 后，两个只读以上角色各 +1；
+    /// 除此之外不得有任何变化（新增能力必须显式登记在此，禁止静默扩张）。
     #[test]
     fn existing_roles_keep_their_capabilities() {
-        assert_eq!(Role::Administrator.permissions().len(), 13);
-        assert_eq!(Role::Observer.permissions().len(), 6);
+        assert_eq!(Role::Administrator.permissions().len(), 14);
+        assert_eq!(Role::Observer.permissions().len(), 7);
         assert!(Role::Observer.has(Permission::ReadAlerts));
         assert!(Role::Administrator.has(Permission::ReadAlerts));
         assert!(Role::Administrator.has(Permission::DeleteData));
+        // M6：关联调查为只读能力，授予可读告警的角色，不授予受限审计角色。
+        assert!(Role::Administrator.has(Permission::ReadCorrelation));
+        assert!(Role::Observer.has(Permission::ReadCorrelation));
+        assert!(!Role::Auditor.has(Permission::ReadCorrelation));
+        assert!(!Permission::ReadCorrelation.is_high_risk());
     }
 }
