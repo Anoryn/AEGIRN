@@ -2,11 +2,11 @@
 //!
 //! - 默认：作为 Windows 服务由 SCM 启动。
 //! - 开发/测试：设置环境变量 `USP_CONSOLE_MODE=1` 以控制台模式运行。
+//!
+//! 实际实现在 `lib.rs`（`usp_app` crate），本文件只负责进程入口与运行时编排，
+//! 使集成测试可复用同一 `bootstrap` / `monitoring` 实现。
 
-mod bootstrap;
-mod monitoring;
-#[cfg(windows)]
-mod service;
+use usp_app::bootstrap;
 
 fn main() {
     let console_mode = std::env::var_os("USP_CONSOLE_MODE").is_some();
@@ -18,7 +18,7 @@ fn main() {
 
     #[cfg(windows)]
     {
-        if let Err(err) = service::run_service() {
+        if let Err(err) = usp_app::service::run_service() {
             eprintln!("cannot start USP service: {} ({})", err, err.code());
             std::process::exit(1);
         }

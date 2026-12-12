@@ -630,26 +630,3 @@ fn spawn_collector_health(
         }
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn service_mode_rejects_missing_config() {
-        let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("USP_CONFIG_PATH", dir.path().join("missing.json"));
-        let result = bootstrap(false).await;
-        assert!(result.is_err());
-        std::env::remove_var("USP_CONFIG_PATH");
-    }
-
-    #[tokio::test]
-    async fn shutdown_channel_is_bounded() {
-        let (tx, initial_rx) = broadcast::channel::<()>(4);
-        drop(initial_rx);
-        let mut rx = tx.subscribe();
-        assert_eq!(tx.send(()).unwrap(), 1);
-        assert!(rx.recv().await.is_ok());
-    }
-}

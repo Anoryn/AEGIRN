@@ -18,5 +18,13 @@ export default defineConfig({
     setupFiles: ['./src/test/setup.ts'],
     restoreMocks: true,
     include: ['src/**/*.test.{ts,tsx}'],
+    // 依赖预打包 + 关闭 CJS default 互操作：antd / icons / dayjs 的上千个 ESM 小文件
+    // 每次冷启动都要重新 resolve+transform，`collect` 固定吃掉 5~7 秒；预打包后实测
+    // 降到 ~0.4 秒。interopDefault=false 是必需的：否则 `vi.mock('antd', importOriginal)`
+    // 会因为预打包产物没有 default 导出而直接报 "No default export is defined on the antd mock"。
+    deps: {
+      interopDefault: false,
+      optimizer: { web: { enabled: true, include: ['antd', '@ant-design/icons', 'dayjs'] } },
+    },
   },
 });
