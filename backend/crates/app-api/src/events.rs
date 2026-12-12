@@ -279,6 +279,22 @@ pub(crate) async fn event_query<'a, T, F>(
 where
     F: std::future::Future<Output = usp_app_common::USPResult<T>>,
 {
+    let deadline = QUERY_DEADLINE.min(state.request_timeout / 2);
+    event_query_with_deadline(state, deadline, query).await
+}
+
+/// 与 [`event_query`] 相同的数据库闸门与错误映射，但使用调用方给定的查询截止时间。
+///
+/// 用于监控聚合：其 JOIN/GROUP BY 在真实大库上可能超过事件列表的 2 秒预算，
+/// 但仍是受请求整体超时约束的低频只读查询，不应被列表级短截止时间误伤。
+pub(crate) async fn event_query_with_deadline<'a, T, F>(
+    state: &'a AppState,
+    deadline: std::time::Duration,
+    query: impl FnOnce(&'a Database) -> F,
+) -> Result<T, ApiFailure>
+where
+    F: std::future::Future<Output = usp_app_common::USPResult<T>>,
+{
     let database = state
         .database
         .as_ref()
@@ -286,12 +302,7 @@ where
     let _permit = state.event_queries.try_acquire().map_err(|_| {
         ApiFailure::unavailable(ErrorCode::QueryBusy, "event query is busy, retry shortly")
     })?;
-    match tokio::time::timeout(
-        QUERY_DEADLINE.min(state.request_timeout / 2),
-        query(database),
-    )
-    .await
-    {
+    match tokio::time::timeout(deadline, query(database)).await {
         Ok(Ok(result)) => Ok(result),
         Ok(Err(error)) => {
             tracing::warn!(code = error.code(), "event query failed");

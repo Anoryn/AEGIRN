@@ -323,6 +323,10 @@ async fn dispatch_loop(
     sink: Arc<dyn ResolvedFileEventSink>,
     metrics: Arc<FileCollectorMetrics>,
 ) {
+    // 背压丢弃日志节流：高负载下每个丢弃事件一条 WARN 会在数分钟内写出数百 MB 日志。
+    // 首条立即记录，之后每 10 秒汇总一次累计计数，保留可观测性同时避免日志爆炸。
+    let mut drop_log_count: u64 = 0;
+    let mut last_drop_log = std::time::Instant::now();
     while let Some(signal) = receiver.recv().await {
         let raw = match signal {
             FileSignal::NameObserved {
@@ -355,11 +359,25 @@ async fn dispatch_loop(
             Ok(SubmitOutcome::Accepted) => FileCollectorMetrics::inc(&metrics.submitted),
             Ok(SubmitOutcome::Dropped) => {
                 FileCollectorMetrics::inc(&metrics.pipeline_dropped);
-                warn!("file event dropped by pipeline backpressure");
+                drop_log_count = drop_log_count.saturating_add(1);
+                if drop_log_count == 1
+                    || last_drop_log.elapsed() >= std::time::Duration::from_secs(10)
+                {
+                    warn!(
+                        total_dropped = drop_log_count,
+                        "file events dropped by pipeline backpressure (log throttled)"
+                    );
+                    last_drop_log = std::time::Instant::now();
+                }
             }
             Ok(SubmitOutcome::ProtectionFailed) => {
                 FileCollectorMetrics::inc(&metrics.pipeline_protection_failed);
-                warn!("file event protection failed: pipeline queue full");
+                if drop_log_count == 0
+                    || last_drop_log.elapsed() >= std::time::Duration::from_secs(10)
+                {
+                    warn!("file event protection failed: pipeline queue full");
+                    last_drop_log = std::time::Instant::now();
+                }
             }
             Ok(SubmitOutcome::Closed) => {
                 FileCollectorMetrics::inc(&metrics.pipeline_closed);

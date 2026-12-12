@@ -229,7 +229,7 @@ pub async fn processes_page(
     filter: &ProcessFilter,
 ) -> USPResult<Vec<ProcessInstanceRow>> {
     filter.validate()?;
-    let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+    let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
     query
         .push(PROCESS_AGGREGATE_COLUMNS)
         .push(" FROM security_event WHERE event_type = 'process' \
@@ -258,7 +258,7 @@ pub async fn process_instance(
     end: DateTime<Utc>,
 ) -> USPResult<Option<ProcessInstanceRow>> {
     check_window(start, end)?;
-    let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+    let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
     query
         .push(PROCESS_AGGREGATE_COLUMNS)
         .push(" FROM security_event WHERE event_type = 'process' \
@@ -377,7 +377,7 @@ pub async fn network_events_page(
     filter: &NetworkRowFilter,
 ) -> USPResult<Vec<NetworkEventRow>> {
     filter.validate()?;
-    let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+    let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
     query
         .push(NETWORK_COLUMNS)
         .push(" FROM security_event WHERE event_type = 'network' AND event_time >= ")
@@ -617,7 +617,7 @@ pub async fn dns_events_page(
     filter: &DnsRowFilter,
 ) -> USPResult<Vec<DnsEventRow>> {
     filter.validate()?;
-    let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+    let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
     query
         .push(DNS_COLUMNS)
         .push(" FROM security_event WHERE event_type = 'dns' AND event_time >= ")

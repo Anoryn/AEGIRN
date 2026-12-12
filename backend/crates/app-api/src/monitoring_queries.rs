@@ -11,14 +11,35 @@ use usp_storage::repositories::{
     alert_breakdown, alert_count, dns_by_status, dns_by_type, dns_count, dns_events_page,
     dns_top_domains, dns_trend, network_by_protocol, network_count, network_events_page,
     network_top_ips, network_top_ports, network_trend, process_instance, process_timeline,
-    processes_page, AlertSeverityCount, DnsEventRow, DnsRowFilter, NamedCountRow, NetworkEventRow,
+    processes_page, DnsEventRow, DnsRowFilter, NamedCountRow, NetworkEventRow,
     NetworkRowFilter, ProcessFilter, ProcessInstanceRow, ProcessStatus, ProcessTimelineRow, TrendRow,
 };
 use uuid::Uuid;
 
 use crate::error::{ApiFailure, ErrorCode};
-use crate::events::{event_query, valid_time};
+use crate::events::{event_query_with_deadline, valid_time};
 use crate::state::AppState;
+
+/// 监控聚合的查询截止时间：接近请求整体超时（留 0.5s 余量），但至少 3 秒。
+///
+/// 真实大库上 `GROUP BY JSON 路径` 无索引，单次分组可达数秒；这些是用户主动触发的
+/// 低频只读统计，不应被事件列表的 2 秒预算误伤，但仍受 `request_timeout` 整体约束。
+fn monitor_deadline(state: &AppState) -> std::time::Duration {
+    state
+        .request_timeout
+        .saturating_sub(std::time::Duration::from_millis(500))
+        .max(std::time::Duration::from_secs(3))
+}
+
+async fn monitor_query<'a, T, F>(
+    state: &'a AppState,
+    query: impl FnOnce(&'a usp_storage::Database) -> F,
+) -> Result<T, ApiFailure>
+where
+    F: std::future::Future<Output = usp_app_common::USPResult<T>>,
+{
+    event_query_with_deadline(state, monitor_deadline(state), query).await
+}
 
 const DEFAULT_WINDOW: TimeDelta = TimeDelta::hours(24);
 const MAX_WINDOW: TimeDelta = TimeDelta::days(7);
@@ -196,15 +217,19 @@ pub(crate) async fn risk_stats(
         params.map_err(|_| ApiFailure::invalid("invalid risk stats query parameters"))?;
     let (start, end) = resolve_window(params.from, params.to)?;
     let today_start = utc_day_start(end);
-    let (breakdown, total, today_new) = event_query(&state, |db| async move {
-        let breakdown: Vec<AlertSeverityCount> = alert_breakdown(db, start, end).await?;
-        let total = alert_count(db, start, end).await?;
-        let today_new = if today_start < end {
-            alert_count(db, today_start, end).await?
-        } else {
-            0
-        };
-        Ok((breakdown, total, today_new))
+    let (breakdown, total, today_new) = monitor_query(&state, |db| async move {
+        let (breakdown, total, today_new) = tokio::join!(
+            alert_breakdown(db, start, end),
+            alert_count(db, start, end),
+            async {
+                if today_start < end {
+                    alert_count(db, today_start, end).await
+                } else {
+                    Ok(0)
+                }
+            },
+        );
+        Ok((breakdown?, total?, today_new?))
     })
     .await?;
 
@@ -352,7 +377,7 @@ pub(crate) async fn process_list(
         limit,
         after,
     };
-    let mut rows = event_query(&state, |db| processes_page(db, &filter)).await?;
+    let mut rows = monitor_query(&state, |db| processes_page(db, &filter)).await?;
     let has_more = rows.len() > usize::from(limit);
     rows.truncate(usize::from(limit));
     let next_cursor = if has_more {
@@ -414,7 +439,7 @@ pub(crate) async fn process_detail(
     let Query(params) =
         params.map_err(|_| ApiFailure::invalid("invalid process detail parameters"))?;
     let (start, end) = resolve_window(params.start, params.end)?;
-    let (row, timeline) = event_query(&state, |db| async move {
+    let (row, timeline) = monitor_query(&state, |db| async move {
         let row = process_instance(db, instance_id, start, end).await?;
         let timeline = process_timeline(db, instance_id, start, end).await?;
         Ok((row, timeline))
@@ -516,7 +541,7 @@ pub(crate) async fn network_events(
         limit,
         after,
     };
-    let mut rows = event_query(&state, |db| network_events_page(db, &filter)).await?;
+    let mut rows = monitor_query(&state, |db| network_events_page(db, &filter)).await?;
     let has_more = rows.len() > usize::from(limit);
     rows.truncate(usize::from(limit));
     let next_cursor = if has_more {
@@ -551,13 +576,16 @@ pub(crate) async fn network_stats(
     let Query(params) =
         params.map_err(|_| ApiFailure::invalid("invalid network stats parameters"))?;
     let (start, end) = resolve_window(params.from, params.to)?;
-    let (total, by_protocol, ips, ports, trend_rows) = event_query(&state, |db| async move {
-        let total = network_count(db, start, end).await?;
-        let by_protocol = network_by_protocol(db, start, end).await?;
-        let ips = network_top_ips(db, start, end).await?;
-        let ports = network_top_ports(db, start, end).await?;
-        let trend = network_trend(db, start, end).await?;
-        Ok((total, by_protocol, ips, ports, trend))
+    let (total, by_protocol, ips, ports, trend_rows) = monitor_query(&state, |db| async move {
+        // 三个 JSON 分组无索引、各自可达数秒；并发执行把墙钟压到最慢单项。
+        let (total, by_protocol, ips, ports, trend) = tokio::join!(
+            network_count(db, start, end),
+            network_by_protocol(db, start, end),
+            network_top_ips(db, start, end),
+            network_top_ports(db, start, end),
+            network_trend(db, start, end),
+        );
+        Ok((total?, by_protocol?, ips?, ports?, trend?))
     })
     .await?;
     Ok(Json(NetworkStatsResponse {
@@ -665,7 +693,7 @@ pub(crate) async fn dns_events(
         limit,
         after,
     };
-    let mut rows = event_query(&state, |db| dns_events_page(db, &filter)).await?;
+    let mut rows = monitor_query(&state, |db| dns_events_page(db, &filter)).await?;
     let has_more = rows.len() > usize::from(limit);
     rows.truncate(usize::from(limit));
     let next_cursor = if has_more {
@@ -699,13 +727,15 @@ pub(crate) async fn dns_stats(
 ) -> Result<Json<DnsStatsResponse>, ApiFailure> {
     let Query(params) = params.map_err(|_| ApiFailure::invalid("invalid dns stats parameters"))?;
     let (start, end) = resolve_window(params.from, params.to)?;
-    let (total, by_type, by_status, domains, trend_rows) = event_query(&state, |db| async move {
-        let total = dns_count(db, start, end).await?;
-        let by_type = dns_by_type(db, start, end).await?;
-        let by_status = dns_by_status(db, start, end).await?;
-        let domains = dns_top_domains(db, start, end).await?;
-        let trend = dns_trend(db, start, end).await?;
-        Ok((total, by_type, by_status, domains, trend))
+    let (total, by_type, by_status, domains, trend_rows) = monitor_query(&state, |db| async move {
+        let (total, by_type, by_status, domains, trend) = tokio::join!(
+            dns_count(db, start, end),
+            dns_by_type(db, start, end),
+            dns_by_status(db, start, end),
+            dns_top_domains(db, start, end),
+            dns_trend(db, start, end),
+        );
+        Ok((total?, by_type?, by_status?, domains?, trend?))
     })
     .await?;
     Ok(Json(DnsStatsResponse {
