@@ -1,6 +1,10 @@
 //! 批量持久化集成测试（需要真实 MySQL，通过 USP_DATABASE_URL 启用）。
 //!
 //! 未设置 USP_DATABASE_URL 时自动跳过，不影响无数据库环境的测试。
+//!
+//! 自清理：本文件写入的行全部以 `source = 'integration.test'` 标记，测试结束前按
+//! **本次创建的 event_id** 精确删除并复核归零。历史上这里没有清理，反复运行在真实
+//! 库里累积了 88 行，并导致按时间窗精确计数的其他测试长期失败。
 
 use std::time::Duration;
 
@@ -8,6 +12,41 @@ use chrono::Utc;
 use usp_app_common::DeviceId;
 use usp_event_model::{EventType, Severity, UnifiedEvent};
 use usp_storage::{BatchWriter, BatchWriterConfig, Database};
+
+/// 按 event_id 精确删除本次测试写入的行，并返回剩余行数（应为 0）。
+///
+/// 只删除本测试创建的 ID，不用 `source` 做宽泛条件：`source` 无索引，
+/// 在数百万行的表上会退化为全分区扫描。
+async fn cleanup_rows(url: &str, ids: &[String]) -> i64 {
+    if ids.is_empty() {
+        return 0;
+    }
+    let pool = match sqlx::mysql::MySqlPool::connect(url).await {
+        Ok(pool) => pool,
+        Err(_) => return -1,
+    };
+    for id in ids {
+        let _ = sqlx::query("DELETE FROM security_event WHERE event_id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    }
+    let placeholders = ids
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT COUNT(*) FROM security_event WHERE event_id IN ({placeholders})"
+    );
+    let mut query = sqlx::query_scalar::<_, i64>(&sql);
+    for id in ids {
+        query = query.bind(id);
+    }
+    let left = query.fetch_one(&pool).await.unwrap_or(-1);
+    pool.close().await;
+    left
+}
 
 fn make_event(event_type: EventType, severity: Severity, label: &str) -> UnifiedEvent {
     UnifiedEvent::new(
@@ -60,6 +99,8 @@ async fn batch_insert_is_idempotent() {
         "duplicate write should report 2 duplicates"
     );
 
+    let created: Vec<String> = events.iter().map(|e| e.event_id.to_string()).collect();
+
     let metrics = writer.metrics();
     assert_eq!(metrics.batches_succeeded, 2);
     assert_eq!(metrics.event_persisted, 2);
@@ -73,6 +114,10 @@ async fn batch_insert_is_idempotent() {
     assert_eq!(metrics.event_retry, 3);
     assert_eq!(metrics.event_persisted, 2);
     assert_eq!(metrics.write_latency.unwrap().count, 3);
+
+    // 自清理：本次创建的行必须全部删除，且只删除自己创建的行
+    let left = cleanup_rows(&url, &created).await;
+    assert_eq!(left, 0, "integration test rows must be removed");
 }
 
 #[tokio::test]
