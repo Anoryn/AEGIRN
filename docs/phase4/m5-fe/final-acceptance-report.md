@@ -47,7 +47,7 @@
 | 95ab6fc | feat(ui): add system health dashboard |
 | ba12d9b | feat(ui): add process monitoring page |
 | 8365696 | feat(ui): add network and DNS monitoring pages |
-| （文档）| docs(phase4): add M5-FE documentation |
+| 21960fa | docs(phase4): add M5-FE SOC frontend documentation |
 
 ## 未解决问题 / 已知限制
 1. "当前未处理告警"无真实数据源（`security_alert` 无写入），显示"暂不可用"。
