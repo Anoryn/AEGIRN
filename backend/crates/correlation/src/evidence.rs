@@ -126,6 +126,11 @@ pub enum CorrelationBasis {
     DnsPrecedesConnection,
     /// 域名规范化后相同（小写、去尾点）。
     SameNormalizedDomain,
+    /// 同一进程实例（作为上下文依据，不单独证明具体行为）。
+    ///
+    /// 与 [`Self::InstanceIdMatch`] 的区别：实例相同能证明"同一实体"，
+    /// 但不能证明"该实体执行了这条具体连接/查询"，因此不作为唯一标识级证据。
+    SameProcessInstance,
     /// 风险事件显式携带该事件的 `event_id` 作为证据。
     AlertReferencesEvent,
     /// 风险事件与事件共享 `correlation_id`。
@@ -150,6 +155,7 @@ impl CorrelationBasis {
             Self::DnsAnswerContainsRemote => "dns_answer_contains_remote",
             Self::DnsPrecedesConnection => "dns_precedes_connection",
             Self::SameNormalizedDomain => "same_normalized_domain",
+            Self::SameProcessInstance => "same_process_instance",
             Self::AlertReferencesEvent => "alert_references_event",
             Self::SameCorrelationId => "same_correlation_id",
             Self::SameParentPid => "same_parent_pid",
@@ -171,6 +177,7 @@ impl CorrelationBasis {
             Self::DnsAnswerContainsRemote => "DNS 响应地址包含该连接目标地址",
             Self::DnsPrecedesConnection => "DNS 查询时间早于连接事件且处于允许窗口内",
             Self::SameNormalizedDomain => "域名规范化后一致",
+            Self::SameProcessInstance => "同一进程实例",
             Self::AlertReferencesEvent => "风险事件显式引用了该事件 ID",
             Self::SameCorrelationId => "与风险事件共享关联标识",
             Self::SameParentPid => "父进程 PID 相同",
@@ -196,7 +203,8 @@ impl CorrelationBasis {
             | Self::SameConnectionId
             | Self::DnsAnswerContainsRemote
             | Self::DnsPrecedesConnection
-            | Self::ParentLifetimeCoversChild => EvidenceLevel::Strong,
+            | Self::ParentLifetimeCoversChild
+            | Self::SameProcessInstance => EvidenceLevel::Strong,
             Self::AlertReferencesEvent | Self::SameCorrelationId => EvidenceLevel::Exact,
         }
     }
@@ -220,13 +228,36 @@ impl CorrelationReason {
     /// 由显式依据构造关联理由，并按依据组合推导证据等级。
     ///
     /// 等级推导规则（可审计、确定）：
-    /// - 含 [`CorrelationBasis::InstanceIdMatch`] → [`EvidenceLevel::Exact`]
+    /// - 含任一"本身即唯一标识"的依据 → [`EvidenceLevel::Exact`]
     /// - 否则若含任一 [`EvidenceLevel::Strong`] 级依据 **且** 至少两个依据 → `Strong`
     /// - 否则若含 Strong 级依据或采集器归因 → `Probable`
     /// - 否则若存在依据 → `Weak`
     /// - 空依据 → `Unconfirmed`（不得建立关联）
     pub fn new(kind: CorrelationKind, basis: Vec<CorrelationBasis>) -> Self {
         let level = derive_level(&basis);
+        Self::finish(kind, level, basis)
+    }
+
+    /// 在上限约束下构造关联理由。
+    ///
+    /// `cap` **只能降低**等级，永远不能提升：最终等级取推导值与上限中较弱的一个。
+    /// 用于领域规则比通用推导更保守的场景（例如 DNS 响应含目标 IP 也不足以证明
+    /// "该进程使用了该域名"，必须把上限压到 `Probable`）。
+    pub fn new_capped(
+        kind: CorrelationKind,
+        basis: Vec<CorrelationBasis>,
+        cap: EvidenceLevel,
+    ) -> Self {
+        // 枚举值越大越弱，故取 max 即为"较弱者"。
+        let level = derive_level(&basis).max(cap);
+        Self::finish(kind, level, basis)
+    }
+
+    fn finish(
+        kind: CorrelationKind,
+        level: EvidenceLevel,
+        basis: Vec<CorrelationBasis>,
+    ) -> Self {
         let summary = build_summary(level, &basis);
         Self {
             kind,
@@ -453,5 +484,40 @@ mod tests {
             vec![CorrelationBasis::AlertReferencesEvent],
         );
         assert_eq!(reason.level(), EvidenceLevel::Exact);
+    }
+
+    #[test]
+    fn cap_can_only_lower_evidence_never_raise_it() {
+        let basis = vec![
+            CorrelationBasis::DnsAnswerContainsRemote,
+            CorrelationBasis::DnsPrecedesConnection,
+            CorrelationBasis::SameProcessInstance,
+        ];
+        let derived = CorrelationReason::new(CorrelationKind::DnsAnswerToConnection, basis.clone());
+        assert_eq!(derived.level(), EvidenceLevel::Strong);
+
+        let capped = CorrelationReason::new_capped(
+            CorrelationKind::DnsAnswerToConnection,
+            basis.clone(),
+            EvidenceLevel::Probable,
+        );
+        assert_eq!(capped.level(), EvidenceLevel::Probable);
+        assert!(capped.level().is_speculative());
+
+        // 上限比推导值更强时不得提升等级
+        let not_raised = CorrelationReason::new_capped(
+            CorrelationKind::DnsAnswerToConnection,
+            vec![CorrelationBasis::SamePid],
+            EvidenceLevel::Exact,
+        );
+        assert_eq!(not_raised.level(), EvidenceLevel::Weak);
+    }
+
+    #[test]
+    fn same_process_instance_alone_is_not_exact() {
+        let reason =
+            CorrelationReason::new(CorrelationKind::ProcessDns, vec![CorrelationBasis::SameProcessInstance]);
+        assert_eq!(reason.level(), EvidenceLevel::Probable);
+        assert!(reason.level().is_speculative());
     }
 }

@@ -11,11 +11,16 @@
 //!    [`EvidenceLevel::Unconfirmed`] 在类型层面即可被调用方识别并降级展示。
 //! 3. **PID 永不作唯一标识**：所有基于 PID 的匹配必须附带时间窗判定。
 
+pub mod attribution;
 pub mod evidence;
 pub mod instance;
 pub mod lineage;
 pub mod temporal;
 
+pub use attribution::{
+    attribute_by_instance_id, attribute_by_pid, link_dns_to_connection, Attribution,
+    CollectorAttribution, DnsConnectionInput,
+};
 pub use evidence::{
     CorrelationBasis, CorrelationKind, CorrelationReason, EvidenceLevel, ALGORITHM_VERSION,
 };
