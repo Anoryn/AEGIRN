@@ -117,3 +117,28 @@
 历史产物判定（沿用上文原则）：`docs/phase3/m4/` 与 `docs/phase3/m3/` 报告引用的取证探针、旧日志、迁移 SQL、正式测试与 fixture 均为正式产物，**保留**；未删除任何用户文件或其他模块在用文件。
 
 清理后复核：`grep unbounded_channel` 无命中；workspace 内无 `*.wal`/`.wal.lock`/`dead_letter` 残留；`m4h_*` 进程为 0；受保护文件 `network_collector.rs`、`docs/testing/test-artifact-cleanup.md`（本追加前）、`.workbuddy/memory/2026-12-10.md` 的 SHA-256 与本轮开始时一致，未被覆盖。
+---
+
+# M5 本轮（2026-12-12）清理复核
+
+范围：阶段 4 / M5 审计、规则引擎、API、前端、真实 MySQL/WAL 测试期间新建或使用的临时资源。
+
+| 资源 | 创建方式 | 清理/复核 | 状态 |
+| --- | --- | --- | --- |
+| 真实 MySQL fixture 行（risk_events_api 测试） | `BatchWriter` 写入 3 条 alert + 1 条 network 噪声 | 测试末尾按精确 `event_id` DELETE 并断言 `remaining==0`；失败运行遗留的 8 行已用一次性清理程序删除并复核 | 已清理 |
+| 一次性清理/调试探针 | `app-api/tests/zz_cleanup_probe.rs`（临时创建） | 用完立即删除 | 已删除 |
+| API 源码临时备份 | `/tmp/risk_events_backup.rs`（定位过滤问题的调试备份） | 恢复源码后删除 | 已删除 |
+| 前端 vitest 缓存/临时 | `node_modules/.vite`、`node_modules/.vitest` 缓存 | 属依赖缓存，保留（其他测试共用） | 保留 |
+| 新增正式测试与 fixture | `detection/tests/engine.rs`、`app-api/tests/risk_events_api.rs`、`storage/tests/m5_risk_event_idempotency.rs`、`frontend/.../detection/*.test.*`、`frontend/src/test/fixtures.ts` | 正式回归测试，**保留** | 保留 |
+| 取证/设计文档 | `docs/phase4/m5/*.md` | 正式文档，保留 | 保留 |
+| WAL / ETW / 后台进程 | 真实 MySQL 用例仅用短连接；无 ETW；无后台进程 | 复核无残留 | 无残留 |
+| 既有 `usp-service.exe`（PID 5536） | 用户/系统管理，M5 全程未触碰 | 仍在运行，未终止 | 保持原状 |
+
+历史产物判定：`docs/phase3/`、`docs/phase4/m5/` 引用的探针、迁移 SQL、日志、正式测试与 fixture 均为正式产物，保留；未删除任何用户文件或其他模块在用文件；未执行任何数据库迁移。
+
+清理后复核（2026-12-12）：
+- `grep -rn unbounded_channel backend/crates` 无命中。
+- workspace 内无 `*.wal` / `.wal.lock` / `dead_letter` 残留（`find` 无命中）。
+- 真实 MySQL 测试 fixture 行按 event_id 删除后复核归零（`risk_events_api` 断言 `remaining==0`；遗留 8 行清理后 0）。
+- 无 `zz_cleanup_probe`、`/tmp/*_backup.rs` 等临时文件。
+- 受保护文件 `network_collector.rs`（SHA-256 `8868c9b9…4512c65`）与 `.workbuddy/memory/2026-12-10.md`（SHA-256 `12af6ff7…f81ef8`）与本轮开始时一致，未被覆盖或提交。
