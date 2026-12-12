@@ -23,7 +23,7 @@ const MAX_TREND_BUCKETS: u32 = 168;
 /// 只有具备全部必需字段的 `alert` 事件才计入统计，畸形旧载荷不冒充风险事件。
 const RISK_PATHS: &str = "'all', '$.rule_id', '$.rule_version', '$.risk_level', '$.reason', '$.confidence', '$.evidence', '$.source_event_ids', '$.detected_at', '$.source_event_time'";
 
-fn check_window(start: DateTime<Utc>, end: DateTime<Utc>) -> Result<(), USPError> {
+pub(super) fn check_window(start: DateTime<Utc>, end: DateTime<Utc>) -> Result<(), USPError> {
     if start >= end || end - start > chrono::Duration::days(MAX_WINDOW_DAYS) {
         return Err(USPError::InvalidInput(
             "monitor time window must increase and span at most 7 days".into(),
@@ -42,7 +42,7 @@ fn check_limit(limit: u16) -> Result<(), USPError> {
 }
 
 /// `LIKE` 通配符转义（`%` / `_` / `\`），避免子串搜索的用户输入变成模式匹配。
-fn escape_like(value: &str) -> String {
+pub(super) fn escape_like(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 8);
     for character in value.chars() {
         match character {
@@ -55,7 +55,7 @@ fn escape_like(value: &str) -> String {
     escaped
 }
 
-fn printable(value: Option<&str>, label: &'static str, max: usize) -> Result<(), USPError> {
+pub(super) fn printable(value: Option<&str>, label: &'static str, max: usize) -> Result<(), USPError> {
     if let Some(value) = value {
         if value.trim().is_empty()
             || value.len() > max
@@ -69,7 +69,7 @@ fn printable(value: Option<&str>, label: &'static str, max: usize) -> Result<(),
     Ok(())
 }
 
-fn valid_cursor(cursor: &Option<(DateTime<Utc>, Uuid)>, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<(), USPError> {
+pub(super) fn valid_cursor(cursor: &Option<(DateTime<Utc>, Uuid)>, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<(), USPError> {
     if let Some((time, _)) = cursor {
         if *time < start || *time >= end {
             return Err(USPError::InvalidInput("cursor must fall inside the time window".into()));
@@ -358,7 +358,7 @@ pub struct NetworkEventRow {
 
 // 注意：MySQL 8.4 的 JSON_UNQUOTE(JSON_EXTRACT(...)) 返回 LONGBLOB，
 // 所有字符串投影必须 CAST(... AS CHAR CHARACTER SET utf8mb4) 才能被 sqlx 解码为 String。
-const NETWORK_COLUMNS: &str =
+pub(super) const NETWORK_COLUMNS: &str =
     "event_id, event_time, \
      CAST(process_instance_id AS CHAR CHARACTER SET utf8mb4) AS process_instance_id, \
      severity, \
@@ -596,7 +596,7 @@ pub struct DnsEventRow {
     pub completeness_json: Option<String>,
 }
 
-const DNS_COLUMNS: &str =
+pub(super) const DNS_COLUMNS: &str =
     "event_id, event_time, \
      CAST(process_instance_id AS CHAR CHARACTER SET utf8mb4) AS process_instance_id, \
      severity, \

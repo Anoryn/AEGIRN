@@ -14,6 +14,10 @@ pub mod wal;
 #[cfg(test)]
 mod audit_m6;
 
+/// M6 关联仓储的真实 MySQL 集成测试（仅测试构建可见）。
+#[cfg(test)]
+mod m6_mysql_tests;
+
 pub use batch_writer::{BatchMetrics, BatchWriteResult, BatchWriter, BatchWriterConfig};
 pub use database::{Database, DatabaseMetrics};
 pub use dead_letter::DeadLetter;

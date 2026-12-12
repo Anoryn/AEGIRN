@@ -1,11 +1,19 @@
 //! 仓储接口集合。所有数据访问必须经过本模块。
 
+mod correlation_repo;
 mod event_repo;
 mod ingest_stat_repo;
 mod monitor_repo;
 mod process_repo;
 mod risk_repo;
 
+pub use correlation_repo::{
+    alert_timeline, alerts_referencing, dns_events_for_correlation, domain_timeline, event_facts,
+    instance_event_ids, instance_timeline, instances_with_parent_pid, instances_with_pid,
+    ip_timeline, network_events_for_correlation, process_facts, process_facts_many,
+    referenced_event_ids, CorrDnsFilter, CorrNetworkFilter, CorrPage, EventFactsRow,
+    ProcessFactsRow, TimelineRow, FACTS_LOOKBACK, MAX_FACTS_BATCH, MAX_REFERENCED_IDS,
+};
 pub use event_repo::{
     EventDetailRow, EventOrder, EventRepository, EventSummary, EventWindow, FileEventFilter,
     NetworkEventFilter, NetworkFilterKind,
