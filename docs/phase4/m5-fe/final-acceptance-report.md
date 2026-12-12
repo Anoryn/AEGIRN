@@ -48,6 +48,8 @@
 | ba12d9b | feat(ui): add process monitoring page |
 | 8365696 | feat(ui): add network and DNS monitoring pages |
 | 21960fa | docs(phase4): add M5-FE SOC frontend documentation |
+| c9b4a1f | docs(phase4): fill M5-FE doc commit hash in acceptance report |
+| d95234e | test(ui): add app integration smoke test for SOC page mount |
 
 ## 未解决问题 / 已知限制
 1. "当前未处理告警"无真实数据源（`security_alert` 无写入），显示"暂不可用"。
