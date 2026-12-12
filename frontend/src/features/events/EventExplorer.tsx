@@ -20,6 +20,7 @@ import { ApiError, apiGetSignal } from '../../services/http';
 import type { EventDetail, EventPage, EventSummary } from '../../types/api';
 import { describeError, formatTime, severityMeta } from '../../lib/format';
 import { MAX_WINDOW_DAYS, buildEventQuery, eventDetailPath, validateWindow } from './query';
+import { ActivitySection } from './activity/ActivityPanel';
 
 const REFRESH_INTERVAL_MS = 15000;
 const EVENT_TYPES = ['process', 'file', 'network', 'dns', 'system', 'api', 'security', 'alert', 'audit'];
@@ -206,6 +207,8 @@ export default function EventExplorer() {
           style={{ marginBottom: 16 }}
         />
       )}
+
+      <ActivitySection onOpenRawDetail={(row) => void openDetail(row)} />
 
       <Card>
         <Space wrap className="filter-bar">
