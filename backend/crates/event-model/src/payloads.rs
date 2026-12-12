@@ -306,6 +306,34 @@ pub struct AlertPayload {
     pub evidence: Option<serde_json::Value>,
 }
 
+/// `alert` 事件中的风险检测载荷（阶段 4 / M5-D）。
+///
+/// 风险事件是标准 `UnifiedEvent`（`EventType::Alert`），payload 携带规则与证据，
+/// 经既有流水线 → WAL → MySQL 落库，不新开持久化路径、不改数据库结构。
+/// 所有字段均为具体值或显式空值，禁止用占位值伪装命中。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct RiskEventPayload {
+    /// 命中的规则 ID（稳定标识，如 `net.high_conn_rate.v1`）。
+    pub rule_id: String,
+    /// 命中时的规则版本（可追踪，如 `1.0.0`）。
+    pub rule_version: String,
+    /// 风险等级文本（`low` / `medium` / `high` / `critical`）。
+    pub risk_level: String,
+    /// 人类可读的命中原因。
+    pub reason: String,
+    /// 置信度（0.0..=1.0），低置信度必须显式标注，不得当作确定结论。
+    pub confidence: f64,
+    /// 证据字段：时间窗口、计数、阈值、被观测到的目标/域名样本等。
+    pub evidence: serde_json::Value,
+    /// 触发该命中的原始事件 ID（可多条，如窗口聚合）。
+    pub source_event_ids: Vec<String>,
+    /// 检测时间（UTC，规则执行时刻）。
+    pub detected_at: DateTime<Utc>,
+    /// 原始事件时间（UTC，窗口内最早/代表事件时间）。
+    pub source_event_time: DateTime<Utc>,
+}
+
 /// `audit` 事件载荷。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

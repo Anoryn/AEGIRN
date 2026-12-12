@@ -14,7 +14,8 @@ pub use model::{EventBatch, EventType, Severity, UnifiedEvent, SCHEMA_VERSION};
 pub use payloads::{
     AlertPayload, ApiPayload, AuditPayload, DnsCollectorMetadata, DnsPayload,
     FileCollectorMetadata, FileOperation, FilePayload, NetworkCollectorMetadata, NetworkPayload,
-    ProcessAction, ProcessCollectorMetadata, ProcessPayload, SecurityPayload, SystemPayload,
+    ProcessAction, ProcessCollectorMetadata, ProcessPayload, RiskEventPayload, SecurityPayload,
+    SystemPayload,
 };
 pub use batch::{BatchEventSink, BatchPersistOutcome, StagedBatch};
 pub use sink::{ConsumeOutcome, EventSink};
