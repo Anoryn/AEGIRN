@@ -71,6 +71,7 @@ impl ErrorCode {
 }
 
 /// 统一的 API 失败响应。
+#[derive(Debug)]
 pub(crate) struct ApiFailure {
     pub(crate) code: ErrorCode,
     pub(crate) message: &'static str,

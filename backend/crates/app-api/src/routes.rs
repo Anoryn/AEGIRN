@@ -59,6 +59,7 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         (
             "GET",
             "/api/v1/risk-events"
+                | "/api/v1/risk-events/stats"
                 | "/api/v1/risk-events/{event_id}"
                 | "/api/v1/risk-events/{event_id}/evidence"
                 | "/api/v1/detection/rules",
@@ -66,6 +67,8 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ("GET", p) if p.starts_with("/api/v1/processes") => Some(Permission::ReadProcesses),
         ("GET", p) if p.starts_with("/api/v1/file-events") => Some(Permission::ReadFiles),
         ("GET", p) if p.starts_with("/api/v1/network") => Some(Permission::ReadNetwork),
+        // DNS 属事件域，沿用 ReadEvents；必须在通配 /api/v1/events 之后单独列出。
+        ("GET", "/api/v1/dns/events" | "/api/v1/dns/stats") => Some(Permission::ReadEvents),
         ("GET", p) if p.starts_with("/api/v1/alerts") => Some(Permission::ReadAlerts),
         _ => None,
     }
@@ -80,6 +83,7 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::event_detail::detail),
         )
         .route("/api/v1/risk-events", get(crate::risk_events::list))
+        .route("/api/v1/risk-events/stats", get(crate::monitoring_queries::risk_stats))
         .route(
             "/api/v1/risk-events/{event_id}",
             get(crate::risk_events::detail),
@@ -89,6 +93,22 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::risk_events::evidence),
         )
         .route("/api/v1/detection/rules", get(crate::risk_events::rules))
+        // 阶段 4 / M5-FE 监控展示只读端点。
+        .route("/api/v1/processes", get(crate::monitoring_queries::process_list))
+        .route(
+            "/api/v1/processes/{instance_id}",
+            get(crate::monitoring_queries::process_detail),
+        )
+        .route(
+            "/api/v1/network/events",
+            get(crate::monitoring_queries::network_events),
+        )
+        .route(
+            "/api/v1/network/stats",
+            get(crate::monitoring_queries::network_stats),
+        )
+        .route("/api/v1/dns/events", get(crate::monitoring_queries::dns_events))
+        .route("/api/v1/dns/stats", get(crate::monitoring_queries::dns_stats))
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/metrics", get(metrics_handler))
         .route("/api/v1/pipeline/status", get(pipeline_status))
