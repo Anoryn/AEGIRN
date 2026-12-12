@@ -252,3 +252,7 @@ git status --porcelain
 | 主服务（8787） | 仍在运行，未受干扰 |
 | `security_event` 中 `dedup_key LIKE 'm6:%'` | 0 行 |
 | `security_event` 中 `source='integration.test'` | 0 行 |
+
+### 第三批唯一文件补证
+
+辅助核验通过标准输入运行，未生成临时文件、测试数据或进程常驻资源。候选及历史回收站别名保留，实收 0 B。现场 target 分配 8,517,775,600 B，审计文档落盘前 D 盘可用空间为 167,913,496,576 B。 [专项审计](../PROJECT_AUDIT.md) · [证据账本](../audit/third-batch-dependency-evidence.md)
