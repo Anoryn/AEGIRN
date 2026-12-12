@@ -12,9 +12,15 @@
 //! 3. **PID 永不作唯一标识**：所有基于 PID 的匹配必须附带时间窗判定。
 
 pub mod evidence;
+pub mod instance;
+pub mod lineage;
 pub mod temporal;
 
 pub use evidence::{
     CorrelationBasis, CorrelationKind, CorrelationReason, EvidenceLevel, ALGORITHM_VERSION,
+};
+pub use instance::{InstanceCompleteness, InstanceFacts};
+pub use lineage::{
+    resolve_children, resolve_parent, ChildrenResolution, ParentResolution, MAX_PARENT_CANDIDATES,
 };
 pub use temporal::{WindowPolicy, DEFAULT_CONTEXT_WINDOW};
