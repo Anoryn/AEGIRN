@@ -90,7 +90,12 @@ function NamedCountList({
 
 type DetailView = 'dns' | 'source';
 
-export default function DnsMonitor() {
+export interface DnsMonitorProps {
+  /** 跳转到统一关联调查页（携带真实域名）。 */
+  onInvestigate?: (target: { entity: 'domain'; entityId: string; start?: string; end?: string }) => void;
+}
+
+export default function DnsMonitor({ onInvestigate }: DnsMonitorProps = {}) {
   const [range, setRange] = useState<[Dayjs, Dayjs]>([dayjs().subtract(1, 'day'), dayjs()]);
   const [queryName, setQueryName] = useState('');
   const [queryType, setQueryType] = useState<string | undefined>();
@@ -333,11 +338,29 @@ export default function DnsMonitor() {
     {
       title: '操作',
       key: 'action',
-      width: 80,
+      width: 130,
       render: (_value: unknown, row) => (
-        <Button type="link" size="small" onClick={() => openDetail(row)}>
-          详情
-        </Button>
+        <Space size={0}>
+          <Button type="link" size="small" onClick={() => openDetail(row)}>
+            详情
+          </Button>
+          <Button
+            type="link"
+            size="small"
+            disabled={!onInvestigate || !row.query_name}
+            title={row.query_name ? '以该域名为中心进行关联分析' : '该事件没有查询名'}
+            onClick={() =>
+              onInvestigate?.({
+                entity: 'domain',
+                entityId: row.query_name,
+                start: range[0].toISOString(),
+                end: range[1].toISOString(),
+              })
+            }
+          >
+            关联分析
+          </Button>
+        </Space>
       ),
     },
   ];

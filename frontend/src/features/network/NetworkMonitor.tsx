@@ -97,7 +97,12 @@ function NamedCountList({
   );
 }
 
-export default function NetworkMonitor() {
+export interface NetworkMonitorProps {
+  /** 跳转到统一关联调查页（携带真实实体标识）。 */
+  onInvestigate?: (target: { entity: 'ip'; entityId: string; start?: string; end?: string }) => void;
+}
+
+export default function NetworkMonitor({ onInvestigate }: NetworkMonitorProps = {}) {
   // 默认最近 1 小时：网络事件量大，24h 的 JSON 聚合在真实库上可达数秒；
   // 实时监控默认短窗口可即时呈现，用户可手动扩展到 ≤7 天（契约上限）。
   const [range, setRange] = useState<[Dayjs, Dayjs]>([dayjs().subtract(1, 'hour'), dayjs()]);
@@ -340,15 +345,29 @@ export default function NetworkMonitor() {
     {
       title: '操作',
       key: 'action',
-      width: 80,
+      width: 130,
       render: (_value: unknown, row) => (
-        <Button
-          type="link"
-          size="small"
-          onClick={() => openDetail(row)}
-        >
-          详情
-        </Button>
+        <Space size={0}>
+          <Button type="link" size="small" onClick={() => openDetail(row)}>
+            详情
+          </Button>
+          <Button
+            type="link"
+            size="small"
+            disabled={!onInvestigate || !row.remote_addr}
+            title={row.remote_addr ? '以该远端 IP 为中心进行关联分析' : '该事件没有远端地址'}
+            onClick={() =>
+              onInvestigate?.({
+                entity: 'ip',
+                entityId: row.remote_addr,
+                start: range[0].toISOString(),
+                end: range[1].toISOString(),
+              })
+            }
+          >
+            关联分析
+          </Button>
+        </Space>
       ),
     },
   ];
