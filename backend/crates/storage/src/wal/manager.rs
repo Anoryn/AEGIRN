@@ -452,15 +452,23 @@ impl WalManager {
 
     /// Confirm one committed event. Events behind a gap stay replayable.
     pub async fn ack(&self, sequence: u64) -> USPResult<Durability> {
-        self.confirm(sequence, false).await
+        self.confirm(sequence, sequence).await
     }
 
     /// Confirm a prefix whose events have all been committed by the caller.
     pub async fn ack_prefix(&self, sequence: u64) -> USPResult<Durability> {
-        self.confirm(sequence, true).await
+        self.confirm(0, sequence).await
     }
 
-    async fn confirm(&self, sequence: u64, prefix: bool) -> USPResult<Durability> {
+    /// Mark only the events in this committed batch. Earlier gaps remain replayable.
+    pub(crate) async fn ack_batch(&self, first: u64, last: u64) -> USPResult<Durability> {
+        if first == 0 || first > last {
+            return Err(USPError::InvalidInput("invalid WAL batch range".into()));
+        }
+        self.confirm(first, last).await
+    }
+
+    async fn confirm(&self, first: u64, sequence: u64) -> USPResult<Durability> {
         let this = self.clone();
         let started = Instant::now();
         let result = spawn_blocking(move || {
@@ -474,11 +482,7 @@ impl WalManager {
                     "unknown WAL event sequence".to_string(),
                 ));
             }
-            if prefix {
-                for (_, committed) in inner.pending.range_mut(..=sequence) {
-                    *committed = true;
-                }
-            } else if let Some(committed) = inner.pending.get_mut(&sequence) {
+            for (_, committed) in inner.pending.range_mut(first..=sequence) {
                 *committed = true;
             }
             let Some((&confirmed, _)) = inner.pending.iter().take_while(|(_, done)| **done).last()
@@ -1085,6 +1089,11 @@ mod tests {
         let (_, second_seq) = wal.append(&second).await.unwrap();
         let (_, third_seq) = wal.append(&third).await.unwrap();
 
+        assert_eq!(
+            wal.ack_batch(second_seq, third_seq).await.unwrap(),
+            Durability::Buffered
+        );
+        assert_eq!(wal.acked_sequence(), 0);
         let (second_ack, third_ack) = tokio::join!(wal.ack(second_seq), wal.ack(third_seq));
         assert_eq!(second_ack.unwrap(), Durability::Buffered);
         assert_eq!(third_ack.unwrap(), Durability::Buffered);

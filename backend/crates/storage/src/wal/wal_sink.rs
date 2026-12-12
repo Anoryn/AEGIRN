@@ -402,15 +402,15 @@ impl WalBatchSink {
 
     /// 前缀 Ack。失败时事件已入 WAL（可重放），但事务已提交——
     /// 不能当作成功返回，否则调度器会丢掉"未确认"这一事实。
-    async fn ack_prefix(&self, staged: &StagedBatch) -> USPResult<()> {
-        match self.wal.ack_prefix(staged.last_sequence).await {
+    async fn ack_batch(&self, staged: &StagedBatch) -> USPResult<()> {
+        match self.wal.ack_batch(staged.first_sequence, staged.last_sequence).await {
             Ok(_) => Ok(()),
             Err(error) => {
                 self.counters.fail();
                 error!(
                     code = error.code(),
                     last_sequence = staged.last_sequence,
-                    "wal ack_prefix failed after mysql commit; events remain replayable"
+                    "wal batch acknowledgement failed after mysql commit; events remain replayable"
                 );
                 Err(error)
             }
@@ -478,7 +478,7 @@ impl BatchEventSink for WalBatchSink {
             }
         };
 
-        self.ack_prefix(staged).await?;
+        self.ack_batch(staged).await?;
         self.counters.record(&outcome);
         info!(
             events = events.len(),
