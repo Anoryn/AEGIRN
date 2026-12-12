@@ -168,3 +168,87 @@
 - workspace 内无 `*.wal` / `.wal.lock` / `dead_letter` 残留。
 - 真实 MySQL 测试 fixture 按 event_id 删除后归零。
 - 受保护文件 `network_collector.rs`（SHA-256 `8868c9b9…4512c65`）与 `.workbuddy/memory/2026-12-10.md`（SHA-256 `12af6ff7…f81ef8`）与本轮开始时一致，未被覆盖或提交。
+
+---
+
+# 阶段 4 / M6 测试临时产物清理记录
+
+日期：2026-12-12
+范围：本次任务（阶段 4 / M6）新建的临时资源，以及因测试中断而遗留的测试数据行。
+
+---
+
+## 1. 本次新建并已清理的资源
+
+| 资源 | 类型 | 处理 | 验证 |
+| --- | --- | --- | --- |
+| `var/m6-e2e/`（`config.json`、`run.log`） | 临时配置与日志 | 已删除 | 目录不存在 |
+| `%LOCALAPPDATA%\USP\var\m6-e2e\`（`log/`、`wal/`） | 隔离实例产生的日志与 WAL | 已删除 | 目录不存在 |
+| 隔离只读 API 实例（端口 18787） | 临时进程 | 已停止 | 端口无监听；主服务进程（PID 7632）未受影响 |
+| `D:/tmp/new_process_bundle.rs`、`D:/tmp/two_phase.rs` | 代码片段临时文件（用于分块编辑） | 已随编辑完成失效 | 不再被任何路径引用 |
+| `/tmp` 下探针日志（`m6_audit*.log`） | 临时日志 | 已删除/无需保留 | — |
+
+**未创建**：临时数据库、临时测试目录、临时安装包、临时 ETW 会话（隔离实例采集器已关闭）。
+
+---
+
+## 2. 数据库测试数据
+
+### 2.1 本次任务自建行
+
+| 标记 | 用途 | 清理方式 | 结果 |
+| --- | --- | --- | --- |
+| `dedup_key LIKE 'm6:%'` | M6 真实库集成测试种子（7 条/次） | 按 `event_id` 主键删除并复核 | 剩余 0 行 |
+| `dedup_key LIKE 'm6:%'`（历史遗留 26 行） | 清理逻辑实现前失败运行遗留 | 按前缀一次性删除 | 删除 26 行，复核 0 |
+
+### 2.2 其他模块测试遗留（本次一并清理）
+
+| 标记 | 遗留行数 | 原因 | 结果 |
+| --- | --- | --- | --- |
+| `source='integration.test'`（`event_type='system'`） | 88 | `batch_writer_integration` 无清理逻辑，反复运行累积 | 已删除 |
+| `source IN ('m5fe.monitoring.api.test','m5.risk.test','m5fe.test','m6.correlation.test','m9.pipeline.test')` | 0 | 复核确认无遗留 | 无需处理 |
+
+清理时的关键教训：`DELETE ... WHERE source = ?` 在 4.5M 行、无 `source` 索引的表上
+会全分区扫描（实测 >5 分钟无结果）。必须叠加 `event_type` 条件以命中 `idx_type_time`
+（同条件 2.94 s 完成）。
+
+---
+
+## 3. 保留项（明确不清理）
+
+| 资源 | 理由 |
+| --- | --- |
+| `backend/crates/storage/src/audit_m6.rs` | 正式审计工具代码（`#[cfg(test)]`，`#[ignore]`），是 M6-A 结论的可复现证据 |
+| `backend/crates/storage/src/m6_mysql_tests.rs` | 正式真实 MySQL 集成测试代码 |
+| `backend/crates/correlation/**` 全部测试 | 正式单元测试 |
+| `frontend/src/features/investigation/*.test.*` | 正式前端测试 |
+| `crates/storage/examples/m4_wal_batch_probe.rs` | 既有正式探针，非本次产物 |
+| 既有 WAL（`%LOCALAPPDATA%\USP\var\wal`）与历史日志 | 任务书明确禁止擅自清理 |
+| `.workbuddy/backup/network_collector.rs.user-uncommitted-*` | 用户未提交修改的备份，保护用户工作 |
+| `backend/crates/collector-windows/src/network_collector.rs` 的未提交修改 | **用户自有改动，全程未提交、未覆盖**（已核验仍存在） |
+
+---
+
+## 4. 用户文件保护核验
+
+```bash
+git status --porcelain
+ M backend/crates/collector-windows/src/network_collector.rs   # 用户原始未提交修改，保持不变
+```
+
+- 全程未执行 `git reset --hard` / `git checkout --`；
+- 两次使用 `git stash push` 做 A/B 对比，均**立即 `pop` 恢复**并经 `git status` 复核；
+- M6 的所有提交均未包含该文件。
+
+---
+
+## 5. 清理后状态复核
+
+| 检查 | 结果 |
+| --- | --- |
+| `var/m6-e2e` 目录 | 不存在 |
+| `%LOCALAPPDATA%\USP\var\m6-e2e` 目录 | 不存在 |
+| 端口 18787 | 无监听 |
+| 主服务（8787） | 仍在运行，未受干扰 |
+| `security_event` 中 `dedup_key LIKE 'm6:%'` | 0 行 |
+| `security_event` 中 `source='integration.test'` | 0 行 |
