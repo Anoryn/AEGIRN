@@ -688,19 +688,29 @@ impl PersistenceHandle {
     }
 
     /// 优雅关闭：停止组批、排空 lane、落盘后退出。
+    ///
+    /// M4-H-F：超时后必须显式取消调度任务。`tokio::time::timeout`
+    /// 所有权形式会在超时丢弃 `JoinHandle` 时被 Tokio 当作 detach，任务
+    /// 仍在后台持有 lane 接收端/在途批次，而下方 `running` 已被置为 false，
+    /// 造成“已关闭但仍在写入”的状态不一致。改为可变借用并在超时分支
+    /// `abort()`，使 `running=false` 与任务实际停止保持一致。事件已在此前
+    /// stage 写入 WAL，取消仅发生在 commit 路径，崩溃恢复可幂等重放。
     pub async fn shutdown(&mut self, timeout: Duration) -> USPResult<()> {
         self.close.send_replace(true);
-        let Some(handle) = self.handle.take() else {
+        let Some(mut handle) = self.handle.take() else {
             return Ok(());
         };
-        let result = match tokio::time::timeout(timeout, handle).await {
+        let result = match tokio::time::timeout(timeout, &mut handle).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(USPError::Pipeline(format!(
                 "persistence scheduler task failed: {error}"
             ))),
-            Err(_) => Err(USPError::Pipeline(
-                "persistence scheduler drain timed out".to_string(),
-            )),
+            Err(_) => {
+                handle.abort();
+                Err(USPError::Pipeline(
+                    "persistence scheduler drain timed out".to_string(),
+                ))
+            }
         };
         self.running.store(false, Relaxed);
         result
