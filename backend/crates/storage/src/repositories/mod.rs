@@ -3,6 +3,7 @@
 mod event_repo;
 mod ingest_stat_repo;
 mod process_repo;
+mod risk_repo;
 
 pub use event_repo::{
     EventDetailRow, EventOrder, EventRepository, EventSummary, EventWindow, FileEventFilter,
@@ -10,3 +11,4 @@ pub use event_repo::{
 };
 pub use ingest_stat_repo::{IngestStat, IngestStatRepository};
 pub use process_repo::{ProcessRecord, ProcessRepository};
+pub use risk_repo::{RiskEventFilter, RiskEventRepository, RiskEventRow};

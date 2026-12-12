@@ -27,7 +27,7 @@
 | 参数 | 类型 | 约束 | 下推位置 |
 | --- | --- | --- | --- |
 | `level` | enum | `low/medium/high/critical`，映射 `Severity` 1..4 | SQL `severity` |
-| `rule_id` | string | 可打印 ASCII，≤256 字节 | 应用层（见 §4） |
+| `rule_id` | string | 可打印 ASCII，≤256 字节 | SQL 精确等值（M5-H-A 下推，`CAST(... AS BINARY)`） |
 | `process_instance_id` | UUID | 合法 UUID | SQL `process_instance_id` |
 | `ip` | string | 可打印 ASCII，≤256 字节；对 evidence / payload 全部字符串叶子做等值（忽略大小写） | 应用层 |
 | `domain` | string | 同上；等值或子域后缀匹配，忽略大小写与末尾点 | 应用层 |
@@ -99,7 +99,9 @@
 
 - 只用既有 `security_event` 表；复用 `EventRepository::page` / `detail` 与 `event_query()`（API 层并发闸门 + 2 秒查询截止）。
 - `EventWindow` 固定 `event_type = Alert`，叠加 `severity`、`process_instance_id`、`from/to`、`after`、`limit`，命中现有索引 `idx_type_time` / `idx_severity_time` / `idx_event_time_id`，**不绕开 pipeline/WAL**，不新增连接池。
-- `rule_id` / `ip` / `domain` 属于 `payload` JSON 内部字段。当前 `EventWindow` 没有对应字段，且 storage crate 不在本模块写入范围内，因此这三项在 API 层对**已通过索引收窄的候选行**反序列化后做精确匹配（IP/域名匹配复用 `NetworkEventFilter` 的大小写与后缀口径）。未在 SQL 里使用 `JSON_EXTRACT`：这样可以复用仓储层的参数化 QueryBuilder，保持与既有事件查询一致的安全边界，避免在本模块拼接 SQL。
+- **M5-H-A 已下推**：`rule_id` / `severity` / `process_instance_id` / 时间窗 / keyset 全部下推到 `RiskEventRepository`（`security_event` 表，沿用既有索引），SQL 一律 `push_bind` 参数化。
+- `ip` / `domain`：SQL 侧用 `JSON_SEARCH(LOWER(CAST(payload AS CHAR)), 'one', ...)` 做**粗筛**（大小写折叠 + 通配符转义），把候选集收窄到匹配子集；反序列化后再按旧 `json_contains` 口径做一次精确复核（因 MySQL `JSON_SEARCH` 区分大小写、需末尾点归一，无法单条 SQL 精确表达等值/子域/末尾点的并集语义）。
+- 已知分页取舍：粗筛命中被精确复核剔除时，单页可能少于 `limit`（`has_more` 按原始候选行数计算），但游标始终前进，**不漏行、不死循环**；详见 `docs/phase4/m5h/api-storage-optimization.md`。
 - 分页语义：仓储返回 `limit+1` 行判断 `has_more`；应用层过滤后再截断到 `limit`，`next_cursor` 取最后一条实际返回行的 `(event_time, event_id)`。当某页候选全部被应用层过滤掉但仍有后续行时，回退到最后一条候选行的键，避免游标停滞。
 - 复合主键详情经 `EventRepository::detail` 读取（内部 `MAX_EXECUTION_TIME(750)` + 65KB payload 上限），非 alert 或 payload 非 `RiskEventPayload` 一律视为 404，不外泄内部细节。
 
@@ -136,7 +138,7 @@
 ## 7. 未实现项 / 已知限制
 
 1. `GET /api/v1/detection/rules` 已接入 `usp_detection::default_rules()` 的真实规则元数据（非零 `enabled` 由 detection crate 自身决定，API 只读透传，不做启用/禁用判断）。为此在 `app-api/Cargo.toml` 增加了一行 `usp-detection.workspace = true`；依赖方向符合 module-contract §1。本模块未修改 detection crate 源码。
-2. `rule_id` / `ip` / `domain` 未下推到 SQL（原因与改进项见 §4）。
+2. `rule_id`/`severity`/`process`/时间窗/keyset 已下推 SQL；`ip`/`domain` 为 SQL 粗筛 + 应用层精确复核（原因与取舍见 §4）。
 3. 无数据库连接时列表/详情返回 503；规则清单不依赖数据库，始终可用。
 4. 角色 403 路径由中间件统一处理；内置 Administrator/Observer 均含 `ReadAlerts`，故测试中仅断言映射与 401/400，未构造缺权角色（auth crate 不在写入范围）。
 
@@ -158,4 +160,4 @@
 
 主会话最终真实验证（编译单独计，执行均 <15 秒）：`--lib` 35 passed、`--test m9_pipeline_query` 1 passed、`--test risk_events_api` 5 passed（其中真实 MySQL 用例 `mysql_risk_events_support_contract_filters_and_keyset` 实际执行 0.16s 通过，非 SKIP）。测试后数据库 fixture 行归零。
 
-限制（如实保留）：`rule_id`/`ip`/`domain` 过滤在 API 层对索引收窄后的候选做 JSON 匹配，未下推 SQL；角色 403 端到端路径未构造缺权角色（两种内置角色均含 `ReadAlerts`），仅断言权限映射与 401/400。
+限制（如实保留）：`rule_id`/`ip`/`domain` 过滤已在 M5-H-A 下推（rule_id/severity/process/时间窗/keyset 全 SQL；ip/domain 为 SQL 粗筛 + 精确复核），详见 `docs/phase4/m5h/api-storage-optimization.md`；403 端到端在 M5-H-C 通过新增受限只读角色 `Auditor` 已覆盖，详见 `docs/phase4/m5h/rbac-security-validation.md`。

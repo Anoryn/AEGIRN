@@ -1,13 +1,14 @@
 //! 阶段 4 / M5-E：风险事件查询 API（只读）。
 //!
 //! 风险事件就是 `event_type = 'alert'` 的标准 `UnifiedEvent`，其 payload 为
-//! [`RiskEventPayload`]。本模块只通过 [`EventRepository`] 访问既有 `security_event`
-//! 表：不新增表、不改 schema、不新增连接池、不绕过流水线 / WAL。
+//! [`RiskEventPayload`]。列表查询的过滤条件下推到 [`RiskEventRepository`]：
+//! `event_type`、时间窗、`severity`、`process_instance_id`、`payload.rule_id` 以及
+//! payload 字符串叶子上的 IP / 域名匹配全部在 SQL 中完成，命中既有
+//! `idx_type_time` 等索引；不再把候选行整行加载后逐条过滤。
 //!
-//! 已知限制（见 `docs/phase4/m5/api-design.md`）：`EventWindow` 没有 rule_id / ip /
-//! domain 字段，而 storage  crate 不在本模块写入范围内，因此这三类条件在 API 层对
-//! 已反序列化 payload 做精确匹配；时间窗、`event_type`、`severity`、
-//! `process_instance_id` 与 keyset 仍全部下推到 `event_type + event_time` 索引。
+//! IP / 域名仍保留一次应用层精确校验：SQL 侧用大小写折叠 + 包含匹配做粗筛（覆盖等值、
+//! 子域后缀与末尾点等旧语义的并集），反序列化后再按旧 `json_contains` 口径判定，
+//! 保证结果与下推前完全一致。详见 `docs/phase4/m5h/api-storage-optimization.md`。
 
 use axum::extract::{
     rejection::{PathRejection, QueryRejection},
@@ -18,7 +19,7 @@ use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use usp_event_model::{EventType, RiskEventPayload, Severity};
-use usp_storage::repositories::{EventOrder, EventWindow};
+use usp_storage::repositories::{EventOrder, RiskEventFilter, RiskEventRepository, RiskEventRow};
 use usp_storage::EventRepository;
 use uuid::Uuid;
 
@@ -118,19 +119,18 @@ pub(crate) struct RulesResponse {
     pub(crate) rules: Vec<RuleMetaResponse>,
 }
 
+/// SQL 粗筛之后的精确校验维度。
+///
+/// `rule_id` / `severity` / 时间窗 / 进程实例已完全下推，不需要应用层再判断。
 #[derive(Debug, Clone, Copy)]
-struct Filters<'a> {
-    level: Option<&'a str>,
-    rule_id: Option<&'a str>,
+struct RefineFilters<'a> {
     ip: Option<&'a str>,
     domain: Option<&'a str>,
 }
 
-impl<'a> From<&'a RiskListParams> for Filters<'a> {
+impl<'a> From<&'a RiskListParams> for RefineFilters<'a> {
     fn from(params: &'a RiskListParams) -> Self {
         Self {
-            level: params.level.as_deref(),
-            rule_id: params.rule_id.as_deref(),
             ip: params.ip.as_deref(),
             domain: params.domain.as_deref(),
         }
@@ -151,9 +151,7 @@ fn validate_text(value: Option<&str>, label: &'static str) -> Result<(), ApiFail
     if let Some(value) = value {
         if value.trim().is_empty()
             || value.len() > MAX_FILTER_BYTES
-            || value
-                .bytes()
-                .any(|byte| byte < 0x21 || byte > 0x7e)
+            || value.bytes().any(|byte| byte < 0x21 || byte > 0x7e)
         {
             return Err(ApiFailure::invalid(label));
         }
@@ -204,11 +202,11 @@ fn format_after(time: DateTime<Utc>, id: &str) -> String {
     format!("{}|{}", time.to_rfc3339(), id)
 }
 
-/// 纯函数：构造下推到 `EventRepository` 的窗口。参数校验全部在此完成。
-fn build_window(
+/// 纯函数：构造下推到 `RiskEventRepository` 的过滤器。参数校验全部在此完成。
+fn build_filter(
     params: &RiskListParams,
     now: DateTime<Utc>,
-) -> Result<EventWindow, ApiFailure> {
+) -> Result<RiskEventFilter, ApiFailure> {
     let now = now
         .with_nanosecond(now.nanosecond() / 1000 * 1000)
         .unwrap_or(now);
@@ -219,11 +217,7 @@ fn build_window(
             .checked_sub_signed(DEFAULT_WINDOW)
             .ok_or_else(|| ApiFailure::invalid("invalid time window"))?,
     };
-    if !valid_time(start)
-        || !valid_time(end)
-        || start >= end
-        || end - start > MAX_WINDOW
-    {
+    if !valid_time(start) || !valid_time(end) || start >= end || end - start > MAX_WINDOW {
         return Err(ApiFailure::invalid(
             "time window must be increasing, microsecond-aligned, and at most seven days",
         ));
@@ -239,7 +233,10 @@ fn build_window(
     if !(1..=100).contains(&limit) {
         return Err(ApiFailure::invalid("limit must be between 1 and 100"));
     }
-    validate_text(params.rule_id.as_deref(), "rule_id must be a printable identifier")?;
+    validate_text(
+        params.rule_id.as_deref(),
+        "rule_id must be a printable identifier",
+    )?;
     validate_text(params.ip.as_deref(), "ip must be a printable address")?;
     validate_domain(params.domain.as_deref())?;
     let after = params.after.as_deref().map(parse_after).transpose()?;
@@ -248,18 +245,15 @@ fn build_window(
             "after must fall inside the requested time window",
         ));
     }
-    Ok(EventWindow {
+    Ok(RiskEventFilter {
         start,
         end,
-        // 风险事件 = alert；该条件走 idx_type_time，绝不扫描其他事件类型。
-        event_type: Some(EventType::Alert),
+        // 风险事件固定 event_type='alert'，该条件走 idx_type_time，绝不扫描其他事件类型。
+        rule_id: params.rule_id.clone(),
         severity,
-        device_id: None,
         process_instance_id: params.process_instance_id,
-        event_id: None,
-        payload_pid: None,
-        process_action: None,
-        file: Default::default(),
+        ip: params.ip.clone(),
+        domain: params.domain.clone(),
         order: EventOrder::Desc,
         limit,
         after,
@@ -289,17 +283,10 @@ fn json_contains(value: &Value, needle: &str, domain: bool) -> bool {
     }
 }
 
-fn matches_payload(payload: &RiskEventPayload, filters: &Filters<'_>) -> bool {
-    if let Some(level) = filters.level {
-        if !payload.risk_level.eq_ignore_ascii_case(level) {
-            return false;
-        }
-    }
-    if let Some(rule_id) = filters.rule_id {
-        if payload.rule_id != rule_id {
-            return false;
-        }
-    }
+/// SQL 粗筛后的精确判定：在 payload（含 evidence）所有字符串叶子上做 IP 等值 /
+/// 域名等值或子域后缀匹配。域名比较忽略大小写与末尾点，与 `NetworkEventFilter` 的
+/// DNS 口径一致。未指定 ip/domain 时直接通过。
+fn refine_ip_domain(payload: &RiskEventPayload, filters: &RefineFilters<'_>) -> bool {
     if filters.ip.is_none() && filters.domain.is_none() {
         return true;
     }
@@ -317,10 +304,15 @@ fn matches_payload(payload: &RiskEventPayload, filters: &Filters<'_>) -> bool {
     true
 }
 
-fn to_summary(row: &usp_storage::repositories::EventSummary, payload: &RiskEventPayload) -> RiskEventSummary {
+fn to_summary(
+    event_id: &str,
+    event_time: DateTime<Utc>,
+    process_instance_id: Option<Uuid>,
+    payload: &RiskEventPayload,
+) -> RiskEventSummary {
     RiskEventSummary {
-        event_id: row.event_id.clone(),
-        event_time: row.event_time,
+        event_id: event_id.to_string(),
+        event_time,
         rule_id: payload.rule_id.clone(),
         rule_version: payload.rule_version.clone(),
         risk_level: payload.risk_level.clone(),
@@ -328,8 +320,18 @@ fn to_summary(row: &usp_storage::repositories::EventSummary, payload: &RiskEvent
         confidence: payload.confidence,
         source_event_time: payload.source_event_time,
         detected_at: payload.detected_at,
-        process_instance_id: row.process_instance_id.uuid().map(|id| id.to_string()),
+        process_instance_id: process_instance_id.map(|id| id.to_string()),
     }
+}
+
+/// 从下推查询返回的行构造摘要。
+fn risk_row_summary(row: &RiskEventRow, payload: &RiskEventPayload) -> RiskEventSummary {
+    to_summary(
+        &row.event_id,
+        row.event_time,
+        row.process_instance_id.uuid(),
+        payload,
+    )
 }
 
 async fn load_risk_event(
@@ -364,34 +366,31 @@ pub(crate) async fn list(
 ) -> Result<Json<RiskEventPage>, ApiFailure> {
     let Query(params) =
         params.map_err(|_| ApiFailure::invalid("invalid risk event query parameters"))?;
-    let window = build_window(&params, Utc::now())?;
-    let limit = window.limit;
-    let start = window.start;
-    let end = window.end;
-    let filters = Filters::from(&params);
+    let filter = build_filter(&params, Utc::now())?;
+    let limit = filter.limit;
+    let start = filter.start;
+    let end = filter.end;
+    let refine = RefineFilters::from(&params);
 
     let page = event_query(&state, |db| async move {
-        // page() 本身返回 limit+1 行，用于判断是否还有下一页。
-        let rows = EventRepository::page(db, &window).await?;
+        // 过滤全部在 SQL 完成；page() 返回 limit+1 行用于判断是否还有下一页。
+        let rows = RiskEventRepository::page(db, &filter).await?;
         let mut summaries = Vec::new();
         let mut last_raw: Option<(DateTime<Utc>, String)> = None;
         for row in &rows {
-            let event_id = Uuid::parse_str(&row.event_id).unwrap_or_default();
             last_raw = Some((row.event_time, row.event_id.clone()));
-            // 摘要不含 payload，按复合主键回读；仅对索引收窄后的候选行执行。
-            let Some(detail) = EventRepository::detail(db, event_id, row.event_time).await? else {
-                continue;
-            };
-            let Some(payload) = detail
-                .payload
-                .as_ref()
-                .and_then(|payload| serde_json::from_value::<RiskEventPayload>(payload.0.clone()).ok())
+            let Some(payload) = row
+                .payload_json()
+                .and_then(|value| serde_json::from_value::<RiskEventPayload>(value.clone()).ok())
             else {
-                // 旧版 alert payload 不是 RiskEventPayload：不暴露为风险事件。
+                // 旧版 alert payload 不是 RiskEventPayload，或载荷超过传输上限：
+                // 不暴露为风险事件（与详情端点一致）。
                 continue;
             };
-            if matches_payload(&payload, &filters) {
-                summaries.push(to_summary(row, &payload));
+            // SQL 已按 rule_id / severity / 时间窗 / 进程实例收窄；ip/domain 的粗筛
+            // 再在此做精确判定，保证与下推前的 json_contains 结果一致。
+            if refine_ip_domain(&payload, &refine) {
+                summaries.push(risk_row_summary(row, &payload));
             }
         }
         let has_more = rows.len() > usize::from(limit);
@@ -400,9 +399,7 @@ pub(crate) async fn list(
             summaries
                 .last()
                 .map(|item| format_after(item.event_time, &item.event_id))
-                .or_else(|| {
-                    last_raw.map(|(time, id)| format_after(time, &id))
-                })
+                .or_else(|| last_raw.map(|(time, id)| format_after(time, &id)))
         } else {
             None
         };
@@ -424,14 +421,20 @@ pub(crate) async fn detail(
     params: Result<Query<TimeParam>, QueryRejection>,
 ) -> Result<Json<RiskEventDetail>, ApiFailure> {
     let Path(event_id) = id.map_err(|_| ApiFailure::invalid("event_id must be a UUID"))?;
-    let Query(params) =
-        params.map_err(|_| ApiFailure::invalid("event_time is required"))?;
+    let Query(params) = params.map_err(|_| ApiFailure::invalid("event_time is required"))?;
     if !valid_time(params.event_time) {
-        return Err(ApiFailure::invalid("event_time must be microsecond-aligned"));
+        return Err(ApiFailure::invalid(
+            "event_time must be microsecond-aligned",
+        ));
     }
     let (row, payload) = load_risk_event(&state, event_id, params.event_time).await?;
     Ok(Json(RiskEventDetail {
-        summary: to_summary(&row.event, &payload),
+        summary: to_summary(
+            &row.event.event_id,
+            row.event.event_time,
+            row.event.process_instance_id.uuid(),
+            &payload,
+        ),
         device_id: serde_json::to_value(&row.event.device_id).unwrap_or(Value::Null),
         source: row.event.source,
         severity: row.event.severity,
@@ -446,10 +449,11 @@ pub(crate) async fn evidence(
     params: Result<Query<TimeParam>, QueryRejection>,
 ) -> Result<Json<EvidenceResponse>, ApiFailure> {
     let Path(event_id) = id.map_err(|_| ApiFailure::invalid("event_id must be a UUID"))?;
-    let Query(params) =
-        params.map_err(|_| ApiFailure::invalid("event_time is required"))?;
+    let Query(params) = params.map_err(|_| ApiFailure::invalid("event_time is required"))?;
     if !valid_time(params.event_time) {
-        return Err(ApiFailure::invalid("event_time must be microsecond-aligned"));
+        return Err(ApiFailure::invalid(
+            "event_time must be microsecond-aligned",
+        ));
     }
     let (_, payload) = load_risk_event(&state, event_id, params.event_time).await?;
     Ok(Json(EvidenceResponse {
@@ -526,25 +530,24 @@ mod tests {
 
     /// 超时限制说明：纯内存断言，无 I/O，单项远小于 15 秒。
     #[test]
-    fn window_is_bounded_aligned_and_indexed_for_alerts() {
+    fn filter_is_bounded_aligned_and_pushes_alert_dimensions() {
         let now = Utc::now();
         let now = now.with_nanosecond(now.nanosecond() / 1000 * 1000).unwrap();
-        let window = match build_window(&params("level=high&limit=10"), now) {
-            Ok(window) => window,
-            Err(_) => panic!("valid parameters must build a window"),
+        let filter = match build_filter(&params("level=high&limit=10"), now) {
+            Ok(filter) => filter,
+            Err(_) => panic!("valid parameters must build a filter"),
         };
-        assert_eq!(window.event_type, Some(EventType::Alert));
-        assert_eq!(window.severity, Some(Severity::High));
-        assert_eq!(window.limit, 10);
-        assert!(matches!(window.order, EventOrder::Desc));
-        assert_eq!(window.end - window.start, DEFAULT_WINDOW);
+        assert_eq!(filter.severity, Some(Severity::High));
+        assert_eq!(filter.limit, 10);
+        assert!(matches!(filter.order, EventOrder::Desc));
+        assert_eq!(filter.end - filter.start, DEFAULT_WINDOW);
 
         let long = format!(
             "from={}&to={}",
             (now - TimeDelta::days(8)).to_rfc3339(),
             now.to_rfc3339()
         );
-        assert!(build_window(&params(&long), now).is_err());
+        assert!(build_filter(&params(&long), now).is_err());
         for query in [
             "level=info",
             "level=HIGH",
@@ -557,8 +560,27 @@ mod tests {
             "from=2026-12-10T00:00:00Z&to=2026-12-01T00:00:00Z",
             "from=2026-12-01T00:00:00.0000001Z&to=2026-12-02T00:00:00Z",
         ] {
-            assert!(build_window(&params(query), now).is_err(), "{query}");
+            assert!(build_filter(&params(query), now).is_err(), "{query}");
         }
+    }
+
+    /// 超时限制说明：纯内存断言，无 I/O，单项远小于 15 秒。
+    #[test]
+    fn filter_maps_rule_process_and_payload_dimensions() {
+        let now = Utc::now();
+        let now = now.with_nanosecond(now.nanosecond() / 1000 * 1000).unwrap();
+        let id = Uuid::new_v4();
+        let query = format!(
+            "rule_id=dns.abnormal_query.v1&process_instance_id={id}&ip=203.0.113.9&domain=EXAMPLE.com"
+        );
+        let filter = match build_filter(&params(&query), now) {
+            Ok(filter) => filter,
+            Err(_) => panic!("valid parameters must build a filter"),
+        };
+        assert_eq!(filter.rule_id.as_deref(), Some("dns.abnormal_query.v1"));
+        assert_eq!(filter.process_instance_id, Some(id));
+        assert_eq!(filter.ip.as_deref(), Some("203.0.113.9"));
+        assert_eq!(filter.domain.as_deref(), Some("EXAMPLE.com"));
     }
 
     /// 超时限制说明：纯内存断言，无 I/O，单项远小于 15 秒。
@@ -594,7 +616,7 @@ mod tests {
             end.to_rfc3339(),
             outside
         );
-        assert!(build_window(&params(&query), now).is_err());
+        assert!(build_filter(&params(&query), now).is_err());
     }
 
     /// 超时限制说明：纯内存断言，无 I/O，单项远小于 15 秒。
@@ -612,36 +634,43 @@ mod tests {
 
     /// 超时限制说明：纯内存断言，无 I/O，单项远小于 15 秒。
     #[test]
-    fn payload_filters_apply_all_contract_dimensions() {
+    fn refine_checks_ip_and_domain_after_sql_pushdown() {
         let payload = payload();
-        let rule = payload.rule_id.clone();
-        let all = Filters {
-            level: Some("medium"),
-            rule_id: Some(&rule),
+        let all = RefineFilters {
             ip: Some("203.0.113.9"),
             domain: Some("a.example.com"),
         };
-        assert!(matches_payload(&payload, &all));
-        let wrong_level = Filters {
-            level: Some("high"),
-            ..all
-        };
-        assert!(!matches_payload(&payload, &wrong_level));
-        let wrong_rule = Filters {
-            rule_id: Some("net.high_conn_rate.v1"),
-            ..all
-        };
-        assert!(!matches_payload(&payload, &wrong_rule));
-        let wrong_ip = Filters {
+        assert!(refine_ip_domain(&payload, &all));
+        // 未指定 ip/domain 时不再做任何应用层过滤（rule_id / severity 已完全下推）。
+        assert!(refine_ip_domain(
+            &payload,
+            &RefineFilters {
+                ip: None,
+                domain: None
+            }
+        ));
+        let wrong_ip = RefineFilters {
             ip: Some("203.0.113.8"),
             ..all
         };
-        assert!(!matches_payload(&payload, &wrong_ip));
-        let wrong_domain = Filters {
+        assert!(!refine_ip_domain(&payload, &wrong_ip));
+        let wrong_domain = RefineFilters {
             domain: Some("example.org"),
             ..all
         };
-        assert!(!matches_payload(&payload, &wrong_domain));
+        assert!(!refine_ip_domain(&payload, &wrong_domain));
+        // SQL 侧 `%.example.com%` 粗筛会命中 `x.a.example.com`；精确判定同样应命中。
+        let nested = RiskEventPayload {
+            evidence: json!({"sample_domains": ["x.a.example.com"]}),
+            ..payload.clone()
+        };
+        assert!(refine_ip_domain(
+            &nested,
+            &RefineFilters {
+                ip: None,
+                domain: Some("A.EXAMPLE.COM.")
+            }
+        ));
     }
 
     /// 超时限制说明：纯内存映射 usp-detection 规则元数据，无 I/O，单项远小于 15 秒。
