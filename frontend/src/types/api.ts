@@ -428,3 +428,223 @@ export interface DnsStatsResponse {
   top_domains: NamedCount[];
   trend: TrendBucket[];
 }
+
+// ---------------------------------------------------------------------------
+// 阶段 4 / M6 关联调查（/api/v1/correlation/*）
+// ---------------------------------------------------------------------------
+
+/** 证据等级。exact/strong 可作为确定事实；probable/weak 必须标注为推测。 */
+export type EvidenceLevel = 'exact' | 'strong' | 'probable' | 'weak' | 'unconfirmed';
+
+export interface CorrelationEvidence {
+  level: EvidenceLevel;
+  basis: string[];
+  summary: string;
+  algorithm_version: string;
+  /** 服务端判定：是否可作为确定事实展示。前端不得自行改写。 */
+  conclusive: boolean;
+  /** 服务端判定：是否属推测性关联。 */
+  speculative: boolean;
+}
+
+export interface CorrelationWindow {
+  start: string;
+  end: string;
+}
+
+export interface CorrelationGap {
+  code: string;
+  message: string;
+}
+
+export interface CorrelationEntity {
+  type: 'process_instance' | 'ip' | 'domain' | 'alert';
+  id: string;
+  label: string | null;
+}
+
+export interface CorrelationLink {
+  relation: string;
+  target_type: string;
+  target_id: string;
+  label: string | null;
+  evidence: CorrelationEvidence;
+  occurrence_count: number;
+  first_seen: string | null;
+  last_seen: string | null;
+}
+
+export interface CorrelationTimelineEntry {
+  event_id: string;
+  event_time: string;
+  event_type: string;
+  severity: number;
+  source: string;
+  process_instance_id: string | null;
+  related_entity: string | null;
+  evidence: CorrelationEvidence;
+}
+
+export interface CorrelationTimelinePage {
+  items: CorrelationTimelineEntry[];
+  limit: number;
+  next_cursor: string | null;
+}
+
+export interface CorrelationProcessRef {
+  instance_id: string;
+  pid: number | null;
+  process_name: string | null;
+  create_time: string | null;
+  exit_time: string | null;
+}
+
+export interface CorrelationProcessFacts {
+  instance_id: string;
+  pid: number | null;
+  process_name: string | null;
+  image_path: string | null;
+  create_time: string | null;
+  exit_time: string | null;
+  last_observed: string;
+  /** exited=观测到退出；unclosed=未观测到退出（**不代表仍在运行**）。 */
+  status: 'exited' | 'unclosed';
+  completeness: 'complete' | 'missing_create' | 'missing_exit' | 'missing_both';
+  event_count: number;
+  process_event_count: number;
+}
+
+export interface CorrelationLineage {
+  state: 'resolved' | 'ambiguous' | 'missing' | 'unresolved';
+  evidence: CorrelationEvidence;
+  candidates: CorrelationProcessRef[];
+}
+
+/** GET /api/v1/correlation/processes/{instance_id} */
+export interface CorrelationProcessBundle {
+  entity: CorrelationEntity;
+  device_id: string | null;
+  window: CorrelationWindow;
+  process: CorrelationProcessFacts;
+  parent: CorrelationLineage;
+  children: CorrelationLineage;
+  links: CorrelationLink[];
+  timeline: CorrelationTimelinePage;
+  gaps: CorrelationGap[];
+  generated_at: string;
+}
+
+export interface PidHistoryResponse {
+  device_id: string | null;
+  pid: number;
+  window: CorrelationWindow;
+  instances: CorrelationProcessRef[];
+  gaps: CorrelationGap[];
+  generated_at: string;
+}
+
+export interface CorrelationEventFacts {
+  event_id: string;
+  event_time: string;
+  event_type: string;
+  device_id: string;
+  severity: number;
+  source: string;
+  pid: number | null;
+  process_instance_id: string | null;
+  remote_addr: string | null;
+  remote_port: number | null;
+  protocol: string | null;
+  local_addr: string | null;
+  local_port: number | null;
+  query_name: string | null;
+  query_type: string | null;
+  query_status: string | null;
+  answer_ips: string[];
+  conn_id: string | null;
+  collector_attribution: string | null;
+}
+
+/** GET /api/v1/correlation/events/{event_id}?event_time= */
+export interface CorrelationEventProcess {
+  event: CorrelationEventFacts;
+  attribution: 'exact' | 'attributed' | 'ambiguous' | 'unattributable';
+  evidence: CorrelationEvidence;
+  candidates: CorrelationProcessRef[];
+  connections: CorrelationLink[];
+  gaps: CorrelationGap[];
+  generated_at: string;
+}
+
+export interface CorrelationIpSummary {
+  network_event_count: number;
+  dns_query_count: number;
+  distinct_process_instances: number;
+  protocols: NamedCount[];
+  remote_ports: NamedCount[];
+}
+
+/** GET /api/v1/correlation/ip/{address} */
+export interface CorrelationIpBundle {
+  entity: CorrelationEntity;
+  device_id: string | null;
+  window: CorrelationWindow;
+  summary: CorrelationIpSummary;
+  processes: CorrelationProcessRef[];
+  dns_evidence: CorrelationLink[];
+  timeline: CorrelationTimelinePage;
+  gaps: CorrelationGap[];
+  generated_at: string;
+}
+
+export interface CorrelationDomainSummary {
+  dns_query_count: number;
+  status_breakdown: Record<string, number>;
+  answer_ips: string[];
+  queries_with_response: number;
+}
+
+/** GET /api/v1/correlation/domains/{domain} */
+export interface CorrelationDomainBundle {
+  entity: CorrelationEntity;
+  device_id: string | null;
+  window: CorrelationWindow;
+  summary: CorrelationDomainSummary;
+  processes: CorrelationProcessRef[];
+  ips: CorrelationLink[];
+  timeline: CorrelationTimelinePage;
+  gaps: CorrelationGap[];
+  generated_at: string;
+}
+
+export interface CorrelationAlertDetail {
+  rule_id: string | null;
+  risk_level: string | null;
+  reason: string | null;
+  confidence: number | null;
+  severity: number;
+  evidence_event_count: number;
+}
+
+/** GET /api/v1/correlation/alerts/{event_id} */
+export interface CorrelationAlertBundle {
+  entity: CorrelationEntity;
+  device_id: string | null;
+  window: CorrelationWindow;
+  alert: CorrelationAlertDetail;
+  processes: CorrelationProcessRef[];
+  referenced_events: CorrelationTimelineEntry[];
+  timeline: CorrelationTimelinePage;
+  gaps: CorrelationGap[];
+  generated_at: string;
+}
+
+/** GET /api/v1/correlation/timeline */
+export interface CorrelationUnifiedTimeline {
+  entity: CorrelationEntity;
+  device_id: string | null;
+  window: CorrelationWindow;
+  timeline: CorrelationTimelinePage;
+  gaps: CorrelationGap[];
+  generated_at: string;
+}

@@ -24,6 +24,8 @@ import SystemHealth from '../features/health/SystemHealth';
 import ProcessesPage from '../features/processes/ProcessesPage';
 import NetworkMonitor from '../features/network/NetworkMonitor';
 import DnsMonitor from '../features/dns/DnsMonitor';
+import InvestigationPage from '../features/investigation/InvestigationPage';
+import type { InvestigationTarget } from '../features/investigation/InvestigationPage';
 import type { RiskLevel } from '../types/api';
 
 const { Header, Sider, Content } = Layout;
@@ -140,6 +142,13 @@ const iconFor = (key: string) => {
 export default function App() {
   const [selected, setSelected] = useState('overview');
   const [riskLevel, setRiskLevel] = useState<RiskLevel | undefined>();
+  // 从进程/网络/DNS 页面跳转到调查分析时携带真实实体标识，交由调查页重建请求。
+  const [investigationTarget, setInvestigationTarget] = useState<InvestigationTarget | null>(null);
+
+  const navigateToInvestigation = (target: InvestigationTarget) => {
+    setInvestigationTarget(target);
+    setSelected('investigation');
+  };
 
   // 从 Overview 告警统计卡片跳转：切到风险事件页并带入等级筛选。
   const navigateToAlerts = (level: RiskLevel) => {
@@ -154,12 +163,15 @@ export default function App() {
     if (selected === 'system-health') return <SystemHealth />;
     if (selected === 'system-events') return <EventExplorer />;
     if (selected === 'risk-events') return <RiskEventsPage initialLevel={riskLevel} />;
-    if (selected === 'processes') return <ProcessesPage />;
-    if (selected === 'network') return <NetworkMonitor />;
-    if (selected === 'dns') return <DnsMonitor />;
+    if (selected === 'processes') return <ProcessesPage onInvestigate={navigateToInvestigation} />;
+    if (selected === 'network') return <NetworkMonitor onInvestigate={navigateToInvestigation} />;
+    if (selected === 'dns') return <DnsMonitor onInvestigate={navigateToInvestigation} />;
+    if (selected === 'investigation') {
+      return <InvestigationPage target={investigationTarget} />;
+    }
     if (selected === 'pipeline') return <PipelineDashboard />;
     return <NotImplemented title={LABELS[selected] ?? selected} />;
-  }, [selected, riskLevel]);
+  }, [selected, riskLevel, investigationTarget]);
 
   return (
     <ConfigProvider

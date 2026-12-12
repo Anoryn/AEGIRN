@@ -51,10 +51,20 @@ function describeFailure(cause: unknown, fallback: string): string {
   return `${fallback}：请求被中断或本地服务未启动`;
 }
 
+export interface ProcessesPageProps {
+  /** 跳转到统一关联调查页（携带真实实例标识与当前时间窗）。 */
+  onInvestigate?: (target: {
+    entity: 'process';
+    entityId: string;
+    start?: string;
+    end?: string;
+  }) => void;
+}
+
 type DetailView = 'summary' | 'raw';
 
 /** 进程实例列表 + 详情抽屉（只读）。实例唯一标识为 instance_id，PID 仅为属性且可复用。 */
-export default function ProcessesPage() {
+export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}) {
   const [range, setRange] = useState<[Dayjs, Dayjs]>(() => [dayjs().subtract(24, 'hour'), dayjs()]);
   const [pidInput, setPidInput] = useState('');
   const [nameInput, setNameInput] = useState('');
@@ -482,6 +492,23 @@ export default function ProcessesPage() {
         open={detailOpen}
         onClose={closeDetail}
         destroyOnClose
+        extra={
+          onInvestigate && detailRow ? (
+            <Button
+              size="small"
+              onClick={() =>
+                onInvestigate({
+                  entity: 'process',
+                  entityId: detailRow.instance_id,
+                  start: range[0].toISOString(),
+                  end: range[1].toISOString(),
+                })
+              }
+            >
+              关联分析
+            </Button>
+          ) : null
+        }
       >
         {detailOpen && detailView === 'raw' && rawEvent ? (
           <RawEventView
