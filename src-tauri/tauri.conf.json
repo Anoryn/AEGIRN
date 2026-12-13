@@ -18,12 +18,11 @@
         "height": 900,
         "minWidth": 1024,
         "minHeight": 640,
-        "theme": "Dark",
         "resizable": true
       }
     ],
     "security": {
-      "csp": "default-src 'self' ipc: http://ipc.localhost; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:8787; img-src 'self' data:"
+      "csp": "default-src 'self' ipc: http://ipc.localhost; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:8787; img-src 'self' data:; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {
