@@ -16,12 +16,15 @@ export default function RiskTrendChart({ timestamps, values }: Props) {
       return;
     }
 
-    const chart = echarts.init(containerRef.current, 'dark');
+    const styles = getComputedStyle(containerRef.current);
+    const muted = styles.getPropertyValue('--muted').trim() || '#52646e';
+    const line = styles.getPropertyValue('--line').trim() || '#d7e0e3';
+    const chart = echarts.init(containerRef.current, undefined, { renderer: 'canvas' });
     chart.setOption({
       backgroundColor: 'transparent',
-      xAxis: { type: 'category', data: timestamps },
-      yAxis: { type: 'value', min: 0 },
-      series: [{ type: 'line', smooth: true, data: values }],
+      xAxis: { type: 'category', data: timestamps, axisLabel: { color: muted }, axisLine: { lineStyle: { color: line } } },
+      yAxis: { type: 'value', min: 0, axisLabel: { color: muted }, splitLine: { lineStyle: { color: line } } },
+      series: [{ type: 'line', smooth: true, data: values, itemStyle: { color: muted }, lineStyle: { color: muted } }],
     });
 
     const resize = () => chart.resize();

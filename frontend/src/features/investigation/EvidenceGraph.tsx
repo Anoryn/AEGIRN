@@ -5,10 +5,10 @@ import { evidenceMeta, relationLabel } from './query';
 import type { CorrelationLink } from '../../types/api';
 
 const NODE_COLOR: Record<string, string> = {
-  process_instance: '#4da3ff',
-  ip: '#7ec699',
-  domain: '#c792ea',
-  alert: '#ff7b72',
+  process_instance: '#548fba',
+  ip: '#3e8f67',
+  domain: '#8b70ac',
+  alert: '#bd5b5e',
 };
 
 /**
@@ -27,11 +27,11 @@ function canvasAvailable(): boolean {
 }
 
 const LEVEL_COLOR: Record<string, string> = {
-  exact: '#3ddc97',
-  strong: '#3ba7d8',
-  probable: '#e0b341',
-  weak: '#e07b39',
-  unconfirmed: '#6b7280',
+  exact: '#3e8f67',
+  strong: '#548fba',
+  probable: '#aa7a37',
+  weak: '#bd7040',
+  unconfirmed: '#78858d',
 };
 
 interface Props {
@@ -66,7 +66,7 @@ export default function EvidenceGraph({
         name: entityLabel ? `${entityLabel}` : entityId,
         category: 0,
         symbolSize: 46,
-        itemStyle: { color: NODE_COLOR[entityType] ?? '#8ab4f8' },
+        itemStyle: { color: NODE_COLOR[entityType] ?? '#548fba' },
       },
     ];
     const edges: Array<Record<string, unknown>> = [];
@@ -92,11 +92,11 @@ export default function EvidenceGraph({
         label: {
           show: true,
           formatter: `${relationLabel(link.relation)}\n${meta.label}`,
-          color: '#c9d6e4',
+          color: '#e8f0f2',
           fontSize: 10,
         },
         lineStyle: {
-          color: LEVEL_COLOR[link.evidence.level] ?? '#6b7280',
+          color: LEVEL_COLOR[link.evidence.level] ?? '#78858d',
           width: meta.speculative ? 1 : 2,
           type: meta.speculative ? 'dashed' : 'solid',
         },
@@ -132,7 +132,7 @@ export default function EvidenceGraph({
           roam: true,
           draggable: true,
           force: { repulsion: 240, edgeLength: [90, 160] },
-          label: { show: true, color: '#c9d6e4', fontSize: 11, position: 'bottom' },
+          label: { show: true, color: '#e8f0f2', fontSize: 11, position: 'bottom' },
           edgeSymbol: ['none', 'arrow'],
           edgeSymbolSize: 8,
           data: graph.nodes,
@@ -171,7 +171,7 @@ export default function EvidenceGraph({
         data-testid="correlation-graph"
         data-ready={ready ? 'true' : 'false'}
       />
-      <div style={{ color: '#7186a6', fontSize: 12, marginTop: 8 }}>
+      <div className="graph-caption">
         实线=确定/强证据，虚线=推测性关联；连线颜色对应证据等级，不补全不存在的关系。
       </div>
     </div>
