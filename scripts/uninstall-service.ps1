@@ -1,11 +1,11 @@
-# USP core service uninstaller.
+# AEGIRN core service uninstaller.
 # Must be run as Administrator.
 # User data under var/ is preserved.
 
 $ErrorActionPreference = 'Stop'
 $ServiceName = 'USPCoreService'
 
-Write-Host "=== USP core service uninstaller ===" -ForegroundColor Cyan
+Write-Host "=== AEGIRN core service uninstaller ===" -ForegroundColor Cyan
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)

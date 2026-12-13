@@ -1,14 +1,14 @@
-# USP core service installer.
+# AEGIRN core service installer.
 # Must be run as Administrator (right-click PowerShell -> Run as Administrator).
 # Usage: powershell.exe -ExecutionPolicy Bypass -File .\install-service.ps1
 
 $ErrorActionPreference = 'Stop'
 
 $ServiceName = 'USPCoreService'
-$DisplayName = 'Unified Security Platform Core Service'
+$DisplayName = 'AEGIRN Core Service'
 $BinaryPath = Join-Path $PSScriptRoot '..\backend\target\debug\usp-service.exe'
 
-Write-Host "=== USP core service installer ===" -ForegroundColor Cyan
+Write-Host "=== AEGIRN core service installer ===" -ForegroundColor Cyan
 
 # 1. Check administrator privileges
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -46,7 +46,7 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "[OK] Service created" -ForegroundColor Green
 
 # 5. Configure description and recovery policy
-& sc.exe description $ServiceName "USP local security monitoring core service. Runs continuously; closing the desktop console does not stop collection." | Out-Null
+& sc.exe description $ServiceName "AEGIRN local security monitoring core service. Runs continuously; closing the desktop console does not stop collection." | Out-Null
 & sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
 
 # 6. Set automatic start and start service

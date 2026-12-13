@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Unified Security Platform",
+  "productName": "AEGIRN",
   "version": "0.1.0",
   "identifier": "com.usp.console",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Unified Security Platform",
+        "title": "AEGIRN 安全中枢",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,

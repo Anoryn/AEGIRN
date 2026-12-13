@@ -49,7 +49,7 @@ export default function App() {
         <aside className="desktop-rail">
           <div className="desktop-brand">
             <span className="brand-symbol"><ApartmentOutlined /></span>
-            <div><strong>USP 安全中枢</strong><small>个人数字安全</small></div>
+            <div><strong>AEGIRN 安全中枢</strong><small>个人数字安全</small></div>
           </div>
           <nav className="desktop-nav" aria-label="主导航">
             {navigation.map(({ key, label, icon: Icon }) => (

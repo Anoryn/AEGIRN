@@ -66,7 +66,7 @@ export function healthResponse(overrides: Partial<HealthResponse> = {}): HealthR
     database_ok: true,
     pipeline: healthSnapshot(),
     version: {
-      product: 'Unified Security Platform',
+      product: 'AEGIRN',
       version: '0.1.0',
       build: 'test',
       schema_version: 1,

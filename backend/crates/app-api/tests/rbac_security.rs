@@ -148,7 +148,7 @@ async fn restricted_role_is_allowed_on_health_and_events_routes() {
     let auth = format!("Bearer {TOKEN}");
     let (status, body, _, _) = call(&router, Method::GET, "/api/v1/version", Some(&auth)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["product"], "Unified Security Platform");
+    assert_eq!(body["product"], "AEGIRN");
 
     let (status, _, _, _) = call(&router, Method::GET, "/api/v1/health", Some(&auth)).await;
     assert_eq!(status, StatusCode::OK);

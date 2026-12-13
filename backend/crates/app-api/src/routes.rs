@@ -289,7 +289,7 @@ async fn version_handler() -> Json<VersionResponse> {
 
 fn version() -> VersionResponse {
     VersionResponse {
-        product: "Unified Security Platform",
+        product: "AEGIRN",
         version: env!("CARGO_PKG_VERSION"),
         build: "phase3-m1",
         schema_version: usp_event_model::SCHEMA_VERSION,

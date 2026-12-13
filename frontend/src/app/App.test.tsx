@@ -14,7 +14,7 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-const version = { product: 'USP', version: '1.0.0', build: 'b1', schema_version: 1 };
+const version = { product: 'AEGIRN', version: '1.0.0', build: 'b1', schema_version: 1 };
 const health = {
   status: 'healthy',
   generated_at: '2026-12-12T16:00:00.000000Z',
@@ -79,6 +79,7 @@ describe('App 集成冒烟', () => {
     render(<App />);
     const nav = within(screen.getByRole('navigation', { name: '主导航' }));
     expect(nav.getAllByRole('button')).toHaveLength(5);
+    expect(screen.getByText('AEGIRN 安全中枢')).toBeInTheDocument();
     expect(await screen.findByText('安全服务运行正常')).toBeInTheDocument();
     fireEvent.click(nav.getByRole('button', { name: /安全提醒/ }));
     expect(await screen.findByText('当前条件下没有风险事件')).toBeInTheDocument();
