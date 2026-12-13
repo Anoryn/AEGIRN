@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
 
 // ECharts 在 jsdom 下无 canvas，桩掉以避免渲染细节（不改变页面逻辑）。
@@ -65,6 +65,8 @@ function route(url: string): Response {
 }
 
 beforeEach(() => {
+  const values = new Map<string, string>();
+  vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value) });
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => route(String(input))));
 });
 afterEach(() => {
@@ -73,15 +75,23 @@ afterEach(() => {
 });
 
 describe('App 集成冒烟', () => {
-  it('默认进入总览并渲染告警统计区（不崩溃）', async () => {
+  it('五个入口可进入，文件活动请求使用已有文件类型筛选', async () => {
     render(<App />);
-    // 侧边栏与标题都可能含"安全总览"，用 getAllByText 容错。
-    await waitFor(() =>
-      expect(screen.getAllByText('安全总览').length).toBeGreaterThan(0),
-    );
+    const nav = within(screen.getByRole('navigation', { name: '主导航' }));
+    expect(nav.getAllByRole('button')).toHaveLength(5);
+    expect(await screen.findByText('安全服务运行正常')).toBeInTheDocument();
+    fireEvent.click(nav.getByRole('button', { name: /安全提醒/ }));
+    expect(await screen.findByText('当前条件下没有风险事件')).toBeInTheDocument();
+    fireEvent.click(nav.getByRole('button', { name: /安全洞察/ }));
+    fireEvent.click(screen.getByRole('tab', { name: '文件活动' }));
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([path]) => String(path).includes('event_type=file'))).toBe(true));
+    fireEvent.click(nav.getByRole('button', { name: /智能安全/ }));
+    expect(screen.getByLabelText('常用环境')).toBeInTheDocument();
+    fireEvent.click(nav.getByRole('button', { name: /设置/ }));
+    expect(screen.getByRole('switch', { name: '首页高风险提示' })).toBeChecked();
+    fireEvent.click(screen.getByRole('switch', { name: '首页高风险提示' }));
+    expect(localStorage.getItem('usp.priority-reminders')).toBe('false');
+    fireEvent.click(nav.getByRole('button', { name: /首页/ }));
+    expect(screen.getByRole('heading', { name: '安全总览' })).toBeInTheDocument();
   });
-
-  // 说明：antd Menu 在 jsdom 中只渲染已展开分组的子项，未展开分组的子项文本不进入 DOM，
-  // 因此"逐菜单切换"不适合作为断言。六个页面的挂载正确性由各模块组件测试 + tsc/vite build
-  // （import 全部解析成功）共同保证；此处只验证应用根可渲染、不崩溃。
 });
