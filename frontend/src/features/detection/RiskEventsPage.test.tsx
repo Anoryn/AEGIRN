@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import dayjs from 'dayjs';
 import RiskEventsPage from './RiskEventsPage';
 import { detectionRules, riskEventPage, riskEventSummary } from '../../test/fixtures';
 
@@ -41,8 +40,6 @@ function defaultFetch(list: Handler = () => json(riskEventPage([riskEventSummary
 const listCalls = (mock: ReturnType<typeof stubFetch>) =>
   mock.mock.calls.filter(([url]) => String(url).includes('/api/v1/risk-events?'));
 
-const expectedTime = (value: string) => dayjs(value).format('YYYY-MM-DD HH:mm:ss');
-
 describe('RiskEventsPage 列表与筛选', () => {
   afterEach(() => {
     cleanup();
@@ -55,7 +52,9 @@ describe('RiskEventsPage 列表与筛选', () => {
 
     expect(await screen.findAllByText('net.high_conn_rate.v1')).not.toHaveLength(0);
     expect(screen.getAllByText('高').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(expectedTime(riskEventSummary().detected_at))).toBeInTheDocument();
+    expect(Array.from(document.querySelectorAll('time')).some(
+      (time) => time.getAttribute('datetime') === riskEventSummary().detected_at,
+    )).toBe(true);
     expect(screen.getByText(/60 秒内连接数 321/)).toBeInTheDocument();
     expect(screen.getByText(/第 1 页 · 本页 1 条/)).toBeInTheDocument();
     // 规则启用状态来自 /api/v1/detection/rules，不展示内置规则冒充真实状态

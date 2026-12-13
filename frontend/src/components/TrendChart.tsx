@@ -1,7 +1,6 @@
 import { useEffect, useRef } from 'react';
 import * as echarts from 'echarts';
 import { Empty } from 'antd';
-
 export interface TrendSeries {
   name: string;
   data: Array<number | null>;
@@ -18,9 +17,6 @@ interface Props {
   yAxisName?: [string, string];
 }
 
-const AXIS_COLOR = '#7186a6';
-const SPLIT_COLOR = '#1e2a3b';
-
 /** 真实历史采样折线图。无历史点时显示空状态，不生成模拟数据。 */
 export default function TrendChart({ categories, series, height = 240, emptyText, yAxisName }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -28,34 +24,37 @@ export default function TrendChart({ categories, series, height = 240, emptyText
 
   useEffect(() => {
     if (!containerRef.current || !hasData) return;
+    const styles = getComputedStyle(containerRef.current);
+    const muted = styles.getPropertyValue('--muted').trim() || '#52646e';
+    const line = styles.getPropertyValue('--line').trim() || '#d7e0e3';
     const chart = echarts.init(containerRef.current, undefined, { renderer: 'canvas' });
     chart.setOption({
       backgroundColor: 'transparent',
       animation: false,
       grid: { left: 52, right: 52, top: 36, bottom: 28 },
       tooltip: { trigger: 'axis' },
-      legend: { top: 0, textStyle: { color: AXIS_COLOR }, icon: 'roundRect', itemHeight: 8 },
+      legend: { top: 0, textStyle: { color: muted }, icon: 'roundRect', itemHeight: 8 },
       xAxis: {
         type: 'category',
         data: categories,
         boundaryGap: false,
-        axisLine: { lineStyle: { color: SPLIT_COLOR } },
-        axisLabel: { color: AXIS_COLOR, fontSize: 11 },
+        axisLine: { lineStyle: { color: line } },
+        axisLabel: { color: muted, fontSize: 11 },
       },
       yAxis: [
         {
           type: 'value',
           name: yAxisName?.[0],
-          nameTextStyle: { color: AXIS_COLOR, fontSize: 11 },
-          axisLabel: { color: AXIS_COLOR, fontSize: 11 },
-          splitLine: { lineStyle: { color: SPLIT_COLOR } },
+          nameTextStyle: { color: muted, fontSize: 11 },
+          axisLabel: { color: muted, fontSize: 11 },
+          splitLine: { lineStyle: { color: line } },
         },
         {
           type: 'value',
           name: yAxisName?.[1],
           show: series.some((item) => item.axis === 1),
-          nameTextStyle: { color: AXIS_COLOR, fontSize: 11 },
-          axisLabel: { color: AXIS_COLOR, fontSize: 11 },
+          nameTextStyle: { color: muted, fontSize: 11 },
+          axisLabel: { color: muted, fontSize: 11 },
           splitLine: { show: false },
         },
       ],
