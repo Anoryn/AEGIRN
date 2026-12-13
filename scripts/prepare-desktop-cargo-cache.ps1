@@ -90,8 +90,25 @@ elseif (Test-Path -LiteralPath $CacheRoot) {
 }
 else {
     New-Item -ItemType Directory -Path $CacheRoot | Out-Null
-    [IO.File]::WriteAllText($OwnerFile, $OwnerText, [Text.UTF8Encoding]::new($false))
-    New-Item -ItemType Junction -Path $TargetPath -Target $CachedTarget | Out-Null
+    try {
+        New-Item -ItemType Directory -Path $CachedTarget | Out-Null
+        [IO.File]::WriteAllText($OwnerFile, $OwnerText, [Text.UTF8Encoding]::new($false))
+        New-Item -ItemType Junction -Path $TargetPath -Target $CachedTarget | Out-Null
+    }
+    catch {
+        if (Test-Path -LiteralPath $OwnerFile) {
+            Remove-Item -LiteralPath $OwnerFile
+        }
+        if ((Test-Path -LiteralPath $CachedTarget) -and
+            (Get-ChildItem -LiteralPath $CachedTarget -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $CachedTarget
+        }
+        if ((Test-Path -LiteralPath $CacheRoot) -and
+            (Get-ChildItem -LiteralPath $CacheRoot -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $CacheRoot
+        }
+        throw
+    }
 }
 
 Write-Output "Desktop Cargo cache ready at $CachedTarget"
