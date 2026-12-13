@@ -115,3 +115,4 @@ button { font: inherit; }
 .preference-rows small { display: block; color: var(--muted); font-size: 13px; font-weight: 400; margin-top: 3px; }
 .preference-rows dd { margin: 0; color: var(--muted); }
 .appearance-select { min-width: 130px; }
+.graph-caption { margin-top: 8px; color: var(--muted); font-size: 12px; }
