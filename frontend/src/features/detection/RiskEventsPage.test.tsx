@@ -55,9 +55,7 @@ describe('RiskEventsPage 列表与筛选', () => {
 
     expect(await screen.findAllByText('net.high_conn_rate.v1')).not.toHaveLength(0);
     expect(screen.getAllByText('高').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('0.82')).toBeInTheDocument();
-    expect(screen.getByText(expectedTime('2026-12-10T11:30:00.000000Z'))).toBeInTheDocument();
-    expect(screen.getByText('bbbbbbbb')).toBeInTheDocument();
+    expect(screen.getByText(expectedTime(riskEventSummary().detected_at))).toBeInTheDocument();
     expect(screen.getByText(/60 秒内连接数 321/)).toBeInTheDocument();
     expect(screen.getByText(/第 1 页 · 本页 1 条/)).toBeInTheDocument();
     // 规则启用状态来自 /api/v1/detection/rules，不展示内置规则冒充真实状态

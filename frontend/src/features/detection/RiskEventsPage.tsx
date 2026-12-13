@@ -8,13 +8,12 @@ import {
   Empty,
   Input,
   Select,
+  Skeleton,
   Space,
-  Table,
   Tag,
   Typography,
 } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
-import { ArrowLeftOutlined, ReloadOutlined } from '@ant-design/icons';
+import { ArrowLeftOutlined, ArrowRightOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
 import type {
@@ -27,6 +26,10 @@ import type {
 import { describeError, formatTime } from '../../lib/format';
 import RiskEventDetail from './RiskEventDetail';
 import LinkedEventView from './LinkedEventView';
+import type { ReviewPreferences } from './Alerts';
+import { reviewId, reviewLabel } from './review';
+import type { ReviewStatus } from './review';
+import './alerts.css';
 import {
   DETECTION_RULES_PATH,
   RISK_LEVEL_META,
@@ -54,9 +57,12 @@ function describeFailure(cause: unknown, fallback: string): string {
 export interface RiskEventsPageProps {
   /** 由 Overview 告警统计卡片跳转时带入的初始等级筛选（可选，向后兼容）。 */
   initialLevel?: RiskLevel;
+  initialEvent?: RiskEventSummary;
+  reviews?: ReviewPreferences;
+  onInvestigate?: (event: RiskEventSummary) => void;
 }
 
-export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
+export default function RiskEventsPage({ initialLevel, initialEvent, reviews, onInvestigate }: RiskEventsPageProps) {
   const [level, setLevel] = useState<RiskLevel | undefined>(initialLevel);
   const [ruleFilter, setRuleFilter] = useState('');
   const [ipFilter, setIpFilter] = useState('');
@@ -158,7 +164,7 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
     }
   }, [initialLevel, resetPaging]);
 
-  const openDetail = async (row: RiskEventSummary) => {
+  const openDetail = useCallback(async (row: RiskEventSummary) => {
     detailController.current?.abort();
     setDetailOpen(true);
     setDetailView('risk');
@@ -166,6 +172,7 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
     setDetailRow(row);
     setDetail(null);
     setDetailError(null);
+    setDetailLoading(false);
 
     // 详情端点以 (event_id, event_time) 为复合主键；缺时间时明确提示，不猜测。
     if (!row.event_time) {
@@ -191,7 +198,11 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
     } finally {
       if (!controller.signal.aborted) setDetailLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (initialEvent) void openDetail(initialEvent);
+  }, [initialEvent, openDetail]);
 
   const closeDetail = () => {
     detailController.current?.abort();
@@ -203,90 +214,26 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
     setDetailError(null);
   };
 
-  const columns: ColumnsType<RiskEventSummary> = [
-    {
-      title: '事件 ID',
-      dataIndex: 'event_id',
-      width: 130,
-      render: (value: string) => <Typography.Text code copyable>{value.slice(0, 8)}</Typography.Text>,
-    },
-    {
-      title: '命中规则',
-      dataIndex: 'rule_id',
-      width: 180,
-      ellipsis: true,
-      render: (value: string, row) => (
-        <Space size={4}>
-          <span>{value}</span>
-          <Typography.Text type="secondary">v{row.rule_version}</Typography.Text>
-        </Space>
-      ),
-    },
-    {
-      title: '风险等级',
-      dataIndex: 'risk_level',
-      width: 100,
-      render: (value: RiskLevel) => {
-        const meta = riskLevelMeta(value);
-        return <Tag color={meta.color}>{meta.label}</Tag>;
-      },
-    },
-    {
-      title: '置信度',
-      dataIndex: 'confidence',
-      width: 90,
-      render: (value: number) => value.toFixed(2),
-    },
-    { title: '命中原因（reason）', dataIndex: 'reason', ellipsis: true },
-    {
-      title: '源事件时间',
-      dataIndex: 'source_event_time',
-      width: 170,
-      render: (value: string) => formatTime(value),
-    },
-    {
-      title: '检测时间',
-      dataIndex: 'detected_at',
-      width: 170,
-      render: (value: string) => formatTime(value),
-    },
-    {
-      title: '进程实例',
-      dataIndex: 'process_instance_id',
-      width: 130,
-      render: (value: string | null) =>
-        value ? <Typography.Text code>{value.slice(0, 8)}</Typography.Text> : '—',
-    },
-    {
-      title: '操作',
-      key: 'action',
-      width: 90,
-      render: (_value: unknown, row) => (
-        <Button
-          type="link"
-          size="small"
-          onClick={(event) => {
-            event.stopPropagation();
-            void openDetail(row);
-          }}
-        >
-          详情
-        </Button>
-      ),
-    },
-  ];
+  function updateReview(status?: ReviewStatus) {
+    if (!detailRow || !reviews) return;
+    const id = reviewId(detailRow);
+    const next = { ...reviews.value };
+    if (status) next[id] = status;
+    else delete next[id];
+    reviews.save(next);
+  }
 
-  const hasNext = Boolean(page?.next_cursor);
+  const review = detailRow && reviews?.value[reviewId(detailRow)];
+   const hasNext = Boolean(page?.next_cursor);
   const drawerTitle = detailView === 'source' ? '原始事件详情' : '风险事件详情';
 
   return (
     <div className="page-shell">
       <div className="page-heading">
         <div>
-          <Typography.Text className="eyebrow">DETECTION / READ-ONLY</Typography.Text>
           <Typography.Title level={2}>风险事件</Typography.Title>
           <Typography.Text type="secondary">
-            数据来源 /api/v1/risk-events · 只读展示，不修改规则与事件 · 详情与证据按接口返回呈现
+            使用风险等级和时间筛选提醒。阅览状态仅保存在本机。
           </Typography.Text>
         </div>
         <Space>
@@ -296,46 +243,13 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
         </Space>
       </div>
 
-      <Card
-        title="规则状态"
-        size="small"
-        style={{ marginBottom: 16 }}
-        loading={rulesLoading && rules.length === 0 && !rulesError}
-        extra={
-          <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadRules()}>
-            刷新规则
-          </Button>
-        }
-      >
-        {rulesError || rules.length === 0 ? (
-          <Alert
-            type="warning"
-            showIcon
-            message="规则信息未加载"
-            description={
-              rulesError ??
-              'GET /api/v1/detection/rules 未返回规则清单；界面不展示本地内置规则冒充真实启用状态。'
-            }
-          />
-        ) : (
-          <Space wrap>
-            {rules.map((rule) => (
-              <Tag key={rule.id} color={rule.enabled ? 'green' : 'default'}>
-                {rule.name}（{rule.id} v{rule.version}）· {rule.enabled ? '已启用' : '未启用'}
-              </Tag>
-            ))}
-          </Space>
-        )}
-      </Card>
-
       {error && (
         <Alert
           type="error"
           showIcon
           message={page ? '刷新失败，列表为上一次成功查询的结果' : '风险事件查询失败'}
           description={error}
-          closable
-          onClose={() => setError(null)}
+          action={<Button size="small" onClick={() => void load()}>重试</Button>}
           style={{ marginBottom: 16 }}
         />
       )}
@@ -354,6 +268,31 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
             }}
             options={RISK_LEVELS.map((value) => ({ label: RISK_LEVEL_META[value].label, value }))}
           />
+          <DatePicker.RangePicker
+            showTime
+            placeholder={['起始时间', '结束时间']}
+            value={range}
+            onChange={(value) => {
+              const start = value?.[0];
+              const end = value?.[1];
+              setRange(start && end ? [start, end] : null);
+              resetPaging();
+            }}
+          />
+          <Select
+            aria-label="每页条数"
+            style={{ width: 120 }}
+            value={pageSize}
+            onChange={(value) => {
+              setPageSize(value);
+              resetPaging();
+            }}
+            options={PAGE_SIZES.map((value) => ({ label: `每页 ${value} 条`, value }))}
+          />
+        </Space>
+        <details className="secondary-disclosure">
+          <summary>高级筛选</summary>
+          <Space wrap className="filter-bar">
           <Input
             allowClear
             placeholder="规则 ID"
@@ -387,28 +326,8 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
               resetPaging();
             }}
           />
-          <DatePicker.RangePicker
-            showTime
-            placeholder={['起始时间', '结束时间']}
-            value={range}
-            onChange={(value) => {
-              const start = value?.[0];
-              const end = value?.[1];
-              setRange(start && end ? [start, end] : null);
-              resetPaging();
-            }}
-          />
-          <Select
-            aria-label="每页条数"
-            style={{ width: 120 }}
-            value={pageSize}
-            onChange={(value) => {
-              setPageSize(value);
-              resetPaging();
-            }}
-            options={PAGE_SIZES.map((value) => ({ label: `每页 ${value} 条`, value }))}
-          />
-        </Space>
+          </Space>
+        </details>
 
         {page === null && !loading && !error && (
           <Empty description="当前条件下没有风险事件" image={Empty.PRESENTED_IMAGE_SIMPLE} />
@@ -416,18 +335,26 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
 
         {(page !== null || loading) && (
           <>
-            <Table<RiskEventSummary>
-              rowKey={(row) => row.event_id}
-              loading={loading}
-              dataSource={page?.items ?? []}
-              columns={columns}
-              pagination={false}
-              size="middle"
-              locale={{ emptyText: <Empty description="当前条件下没有风险事件" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
-              onRow={(record) => ({ onClick: () => void openDetail(record), style: { cursor: 'pointer' } })}
-              scroll={{ x: 1240 }}
-            />
-            <div className="pager">
+            {loading && !page ? <div role="status" aria-label="正在加载"><Skeleton active /></div> :
+              !page?.items.length ? <Empty description="当前条件下没有风险事件" image={Empty.PRESENTED_IMAGE_SIMPLE} /> :
+                <ul className="reminder-list" aria-label="风险提醒列表" aria-busy={loading}>
+                  {page.items.map((row) => {
+                    const risk = riskLevelMeta(row.risk_level);
+                    const status = reviews?.value[reviewId(row)];
+                    return (
+                      <li key={reviewId(row)} data-priority={!status && ['high', 'critical'].includes(row.risk_level)}>
+                        <Tag color={risk.color}>{risk.label}</Tag>
+                        <div className="reminder-copy">
+                          <strong>{row.reason || '检测到风险事件'}</strong>
+                          <span><time dateTime={row.detected_at}>{formatTime(row.detected_at)}</time> · <span>{row.rule_id}</span></span>
+                        </div>
+                        {reviews && <Tag>{reviewLabel(status)}</Tag>}
+                        <Button type="link" aria-label="详情" icon={<ArrowRightOutlined />} onClick={() => void openDetail(row)}>详情</Button>
+                      </li>
+                    );
+                  })}
+                </ul>}
+             <div className="pager">
               <Typography.Text type="secondary">
                 第 {pageNumber} 页 · 本页 {page?.items.length ?? 0} 条
               </Typography.Text>
@@ -454,13 +381,48 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
                   下一页
                 </Button>
                 <Button disabled={pageNumber === 1 || loading} onClick={resetPaging}>
-                  回到首页
+                  第一页
                 </Button>
               </Space>
             </div>
           </>
         )}
       </Card>
+
+      <details className="secondary-disclosure">
+        <summary>查看检测规则状态</summary>
+      <Card
+        title="规则状态"
+        size="small"
+        style={{ marginBottom: 16 }}
+        loading={rulesLoading && rules.length === 0 && !rulesError}
+        extra={
+          <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadRules()}>
+            刷新规则
+          </Button>
+        }
+      >
+        {rulesError || rules.length === 0 ? (
+          <Alert
+            type="warning"
+            showIcon
+            message="规则信息未加载"
+            description={
+              rulesError ??
+              'GET /api/v1/detection/rules 未返回规则清单；界面不展示本地内置规则冒充真实启用状态。'
+            }
+          />
+        ) : (
+          <Space wrap>
+            {rules.map((rule) => (
+              <Tag key={rule.id} color={rule.enabled ? 'green' : 'default'}>
+                {rule.name}（{rule.id} v{rule.version}）· {rule.enabled ? '已启用' : '未启用'}
+              </Tag>
+            ))}
+          </Space>
+        )}
+      </Card>
+      </details>
 
       <Drawer
         title={
@@ -481,10 +443,10 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
             <span>{drawerTitle}</span>
           </Space>
         }
-        width={detailView === 'source' ? 600 : 680}
+        width="min(680px, 100vw)"
         open={detailOpen}
         onClose={closeDetail}
-        destroyOnClose
+        destroyOnHidden
       >
         {detailOpen && detailView === 'source' && linkedEventId && detailRow ? (
           <LinkedEventView
@@ -497,7 +459,23 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
             }}
           />
         ) : detailOpen && detailRow ? (
-          <RiskEventDetail
+          <>
+            {reviews && (
+              <div className="review-actions">
+                <Space wrap>
+                  <Tag>{reviewLabel(review || undefined)}</Tag>
+                  <Button size="small" onClick={() => updateReview(review === 'read' ? undefined : 'read')}>
+                    {review === 'read' ? '标为未读' : '标为已读'}
+                  </Button>
+                  <Button size="small" onClick={() => updateReview(review === 'ignored' ? undefined : 'ignored')}>
+                    {review === 'ignored' ? '取消忽略' : '忽略提醒'}
+                  </Button>
+                </Space>
+                {reviews.storageError && <Alert type="error" showIcon message="无法保存阅览状态，请重试。" />}
+              </div>
+            )}
+            {detailError && detailRow.event_time && <Button onClick={() => void openDetail(detailRow)}>重试详情</Button>}
+            <RiskEventDetail
             row={detailRow}
             detail={detail}
             loading={detailLoading}
@@ -509,6 +487,14 @@ export default function RiskEventsPage({ initialLevel }: RiskEventsPageProps) {
               setDetailView('source');
             }}
           />
+            {reviews && (
+              <section className="risk-guidance">
+                <h3>分析与处理建议</h3>
+                <p>AI 分析服务未接入。可先核对事件时间、关联应用和网络地址，再与自己的操作记录比对。</p>
+                {onInvestigate && <Button onClick={() => onInvestigate(detailRow)}>在安全洞察中调查</Button>}
+              </section>
+            )}
+          </>
         ) : null}
       </Drawer>
     </div>
