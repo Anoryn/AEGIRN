@@ -60,15 +60,33 @@ export async function apiGetSignal<T>(path: string, signal: AbortSignal): Promis
   const token = await resolveToken();
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`${API_BASE}${path}`, { headers, signal });
-  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!response.ok) {
-    throw new ApiError(
-      response.status,
-      typeof body.code === 'string' ? body.code : 'E_HTTP',
-      typeof body.message === 'string' ? body.message : `HTTP ${response.status}`,
-      requestIdOf(response),
-    );
+  // The service allows one event query at a time. Independently loaded panels share that slot.
+  for (const delay of [150, 350, 700, 0]) {
+    signal.throwIfAborted();
+    const response = await fetch(`${API_BASE}${path}`, { headers, signal });
+    const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    if (response.ok) return body as T;
+    if (response.status === 503 && body.code === 'E_QUERY_BUSY' && delay) {
+      await waitForQuerySlot(delay, signal);
+      continue;
+    }
+    throw new ApiError(response.status, typeof body.code === 'string' ? body.code : 'E_HTTP',
+      typeof body.message === 'string' ? body.message : `HTTP ${response.status}`, requestIdOf(response));
   }
-  return body as T;
+  throw new Error('Event query retry exhausted');
+}
+
+function waitForQuerySlot(delay: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    function abort() {
+      window.clearTimeout(timer);
+      reject(signal.reason);
+    }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, delay);
+    signal.addEventListener('abort', abort, { once: true });
+  });
 }

@@ -32,6 +32,16 @@ describe('apiGetSignal', () => {
     });
   });
 
+  it('事件查询繁忙时重试同一个只读请求', async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json({ code: 'E_QUERY_BUSY' }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ items: [] }));
+    vi.stubGlobal('fetch', fetcher);
+    await expect(apiGetSignal('/api/v1/events', signal)).resolves.toEqual({ items: [] });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls[1]).toEqual(fetcher.mock.calls[0]);
+  });
+
   it('非 JSON 错误响应也保持可诊断', async () => {
     stubFetch('<html>gateway</html>', 502);
     await expect(apiGetSignal('/api/v1/events', signal)).rejects.toMatchObject({ status: 502, code: 'E_HTTP' });
