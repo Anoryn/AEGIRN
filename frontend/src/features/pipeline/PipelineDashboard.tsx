@@ -115,7 +115,6 @@ export default function PipelineDashboard() {
     <div className="page-shell">
       <div className="page-heading">
         <div>
-          <Typography.Text className="eyebrow">PIPELINE / TELEMETRY</Typography.Text>
           <Typography.Title level={2}>流水线监控</Typography.Title>
           <Typography.Text type="secondary">
             数据来源 /api/v1/pipeline/status 与 /api/v1/pipeline/metrics · 每 5 秒刷新 · 可随时停止

@@ -166,7 +166,6 @@ export default function SystemHealth() {
     <div className="page-shell">
       <div className="page-heading">
         <div>
-          <Typography.Text className="eyebrow">SYSTEM / HEALTH MONITOR</Typography.Text>
           <Typography.Title level={2}>系统健康监控</Typography.Title>
           <Typography.Text type="secondary">
             数据来源 /api/v1/health · /api/v1/pipeline/metrics · /api/v1/pipeline/status · 每 5 秒刷新 · 可随时停止
