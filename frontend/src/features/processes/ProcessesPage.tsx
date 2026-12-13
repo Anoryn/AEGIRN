@@ -315,7 +315,6 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
     <div className="page-shell">
       <div className="page-heading">
         <div>
-          <Typography.Text className="eyebrow">MONITORING / PROCESSES / READ-ONLY</Typography.Text>
           <Typography.Title level={2}>进程监控</Typography.Title>
           <Typography.Text type="secondary">
             按 instance_id 聚合进程实例（最长 {MAX_WINDOW_DAYS} 天窗口）· PID 仅为属性，复用不合并 · 只读展示，不获取命令行明文

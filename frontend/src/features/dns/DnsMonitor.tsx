@@ -372,7 +372,6 @@ export default function DnsMonitor({ onInvestigate }: DnsMonitorProps = {}) {
     <div className="page-shell">
       <div className="page-heading">
         <div>
-          <Typography.Text className="eyebrow">DNS / READ-ONLY</Typography.Text>
           <Typography.Title level={2}>DNS 查询</Typography.Title>
           <Typography.Text type="secondary">
             数据来源 /api/v1/dns/events 与 /api/v1/dns/stats · 时间窗最长 {MAX_WINDOW_DAYS} 天 · keyset 游标分页

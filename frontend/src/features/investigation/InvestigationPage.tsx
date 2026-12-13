@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Alert, Card, DatePicker, Empty, Input, Segmented, Space, Typography } from 'antd';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Button, Card, DatePicker, Empty, Input, Segmented, Space, Typography } from 'antd';
 import dayjs, { type Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
 import { describeError } from '../../lib/format';
@@ -228,7 +228,7 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [controller, setController] = useState<AbortController | null>(null);
+  const controller = useRef<AbortController | null>(null);
 
   const windowError = validateWindow(range[0], range[1]);
   const trimmed = input.trim();
@@ -244,9 +244,9 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
   const load = useCallback(
     async (cursor: string | undefined, mode: 'initial' | 'refresh' | 'more') => {
       if (windowError || inputError || !trimmed) return;
-      controller?.abort();
+      controller.current?.abort();
       const next = new AbortController();
-      setController(next);
+      controller.current = next;
       if (mode === 'initial') setLoading(true);
       if (mode === 'refresh') setRefreshing(true);
       setError(null);
@@ -256,6 +256,7 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
           path,
           next.signal,
         );
+        if (next.signal.aborted) return;
         const kind: Bundle['kind'] = entity === 'process' ? 'process' : entity === 'ip' ? 'ip' : entity === 'domain' ? 'domain' : 'alert';
         const wrapped = { kind, data } as Bundle;
         if (mode === 'more') {
@@ -280,30 +281,35 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
           setBundle(wrapped);
         }
       } catch (cause) {
-        if ((cause as { name?: string })?.name === 'AbortError') return;
+        if (next.signal.aborted) return;
         setError(describeFailure(cause, '无法读取关联数据'));
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (controller.current === next) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [controller, entity, inputError, range, trimmed, windowError],
+    [entity, inputError, range, trimmed, windowError],
   );
 
   useEffect(() => {
-    return () => controller?.abort();
-  }, [controller]);
+    return () => controller.current?.abort();
+  }, []);
 
-  // 外部跳转带入目标：同步表单并自动发起一次真实请求。
+  const initialLoad = useRef(load);
   useEffect(() => {
-    if (!target) return;
-    setEntity(target.entity);
-    setInput(target.entityId);
-    setAfter(undefined);
-    if (target.start && target.end) {
-      setRange([dayjs(target.start), dayjs(target.end)]);
-    }
+    if (target) void initialLoad.current(undefined, 'initial');
   }, [target]);
+
+  function clearResult() {
+    controller.current?.abort();
+    setBundle(null);
+    setError(null);
+    setAfter(undefined);
+    setLoading(false);
+    setRefreshing(false);
+  }
 
   const model = bundle ? viewModel(bundle) : null;
 
@@ -315,8 +321,7 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
             value={entity}
             onChange={(value) => {
               setEntity(value);
-              setBundle(null);
-              setAfter(undefined);
+              clearResult();
             }}
             options={[
               { label: entityTypeLabel('process'), value: 'process' },
@@ -341,7 +346,7 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
             value={input}
             onChange={(event) => {
               setInput(event.target.value);
-              setBundle(null);
+              clearResult();
             }}
           />
           <DatePicker.RangePicker
@@ -351,14 +356,13 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
             onChange={(value) => {
               if (value?.[0] && value[1]) {
                 setRange([value[0], value[1]]);
-                setBundle(null);
-                setAfter(undefined);
+                clearResult();
               }
             }}
           />
-          <button
-            type="button"
-            className="ant-btn ant-btn-primary"
+          <Button
+            type="primary"
+            loading={loading}
             onClick={() => {
               setAfter(undefined);
               void load(undefined, 'initial');
@@ -366,7 +370,7 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
             disabled={Boolean(windowError || inputError || !trimmed)}
           >
             调查
-          </button>
+          </Button>
         </Space>
 
         {windowError && <Alert type="warning" showIcon message={windowError} style={{ marginTop: 12 }} />}

@@ -241,7 +241,6 @@ export default function ActivityPanel({ enabled = true, onOpenRawDetail }: Activ
     <section className="page-shell" style={{ padding: 0, marginBottom: 16 }}>
       <div className="page-heading" style={{ marginBottom: 10 }}>
         <div>
-          <div className="eyebrow">LIVE ACTIVITY / EVENT STREAM</div>
           <h2 style={{ margin: '6px 0', fontSize: 18, color: '#e6edf3' }}>安全事件实时动态</h2>
           <div style={{ color: '#8da5bd', fontSize: 12 }}>
             进程 / 文件 / 网络 / DNS / 告警五类事件同源来自 GET /api/v1/events · 最长 7 天窗口 ·

@@ -32,9 +32,9 @@ function describeFailure(cause: unknown, fallback: string): string {
   return `${fallback}：请求被中断或本地服务未启动`;
 }
 
-export default function EventExplorer() {
+export default function EventExplorer({ filesOnly = false }: { filesOnly?: boolean }) {
   const [range, setRange] = useState<[Dayjs, Dayjs]>([dayjs().subtract(1, 'hour'), dayjs()]);
-  const [eventType, setEventType] = useState<string | undefined>();
+  const [eventType, setEventType] = useState<string | undefined>(filesOnly ? 'file' : undefined);
   const [severity, setSeverity] = useState<number | undefined>();
   const [order, setOrder] = useState<'asc' | 'desc'>('desc');
   const [pageSize, setPageSize] = useState(25);
@@ -177,10 +177,9 @@ export default function EventExplorer() {
     <div className="page-shell">
       <div className="page-heading">
         <div>
-          <Typography.Text className="eyebrow">EVENTS / READ-ONLY</Typography.Text>
-          <Typography.Title level={2}>系统事件</Typography.Title>
+          <Typography.Title level={2}>{filesOnly ? '文件活动' : '系统事件'}</Typography.Title>
           <Typography.Text type="secondary">
-            固定时间窗口（最长 {MAX_WINDOW_DAYS} 天）· 复合游标分页 · 载荷按事件类型脱敏
+            {filesOnly ? '按时间查看本机已采集的文件事件。' : `查看活动记录与原始证据。最长可查询 ${MAX_WINDOW_DAYS} 天。`}
           </Typography.Text>
         </div>
         <Space>
@@ -208,7 +207,7 @@ export default function EventExplorer() {
         />
       )}
 
-      <ActivitySection onOpenRawDetail={(row) => void openDetail(row)} />
+      {!filesOnly && <ActivitySection onOpenRawDetail={(row) => void openDetail(row)} />}
 
       <Card>
         <Space wrap className="filter-bar">
@@ -223,6 +222,7 @@ export default function EventExplorer() {
               }
             }}
           />
+          {!filesOnly && (
           <Select
             allowClear
             placeholder="事件类型"
@@ -235,6 +235,7 @@ export default function EventExplorer() {
             }}
             options={EVENT_TYPES.map((value) => ({ label: value, value }))}
           />
+          )}
           <Select
             allowClear
             placeholder="严重程度"

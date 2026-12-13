@@ -379,7 +379,6 @@ export default function NetworkMonitor({ onInvestigate }: NetworkMonitorProps = 
     <div className="page-shell">
       <div className="page-heading">
         <div>
-          <Typography.Text className="eyebrow">NETWORK / READ-ONLY</Typography.Text>
           <Typography.Title level={2}>网络监控</Typography.Title>
           <Typography.Text type="secondary">
             数据来源 /api/v1/network/events 与 /api/v1/network/stats · 时间窗最长 {MAX_WINDOW_DAYS} 天 · keyset 游标分页
