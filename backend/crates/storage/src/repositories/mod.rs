@@ -6,6 +6,7 @@ mod ingest_stat_repo;
 mod monitor_repo;
 mod process_repo;
 mod risk_repo;
+mod trust_repo;
 
 pub use correlation_repo::{
     alert_brief, alert_timeline, alerts_referencing, correlation_timeline,
@@ -33,3 +34,4 @@ pub use monitor_repo::{
 };
 pub use process_repo::{ProcessRecord, ProcessRepository, ProcessTreeNode, MAX_TREE_DEPTH, MAX_TREE_NODES};
 pub use risk_repo::{RiskEventFilter, RiskEventRepository, RiskEventRow};
+pub use trust_repo::{TrustRepository, TrustRow};

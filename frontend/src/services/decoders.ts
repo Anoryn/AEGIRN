@@ -25,6 +25,7 @@ import { normalizeRiskEventPage, normalizeRiskStats } from '../features/dashboar
 import { normalizeRiskEventDetail } from '../features/detection/query';
 import { normalizeEvidence, normalizeRules } from '../features/detection/query';
 import type { QuarantineRecord } from './quarantine';
+import type { TrustItem } from './trust';
 
 export function decodeHealth(value: unknown): HealthResponse {
   const health = value as HealthResponse | null;
@@ -173,4 +174,12 @@ export function decodeCorrelationBundle(value: unknown): CorrelationBundle {
     throw new Error('关联调查响应缺少实体信息。');
   }
   return bundle as unknown as CorrelationBundle;
+}
+
+export function decodeTrustList(value: unknown): TrustItem[] {
+  const response = value as { items?: TrustItem[] } | null;
+  if (!response || !Array.isArray(response.items)) {
+    throw new Error('信任名单响应不完整。');
+  }
+  return response.items;
 }

@@ -8,6 +8,7 @@ pub mod middleware;
 pub mod process_kill;
 pub mod routes;
 pub mod state;
+pub mod trust;
 mod storage_settings;
 pub mod quarantine;
 

@@ -57,6 +57,8 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ("GET", "/api/v1/system/status")
         | ("GET", "/api/v1/settings/storage-backend") => Some(Permission::ReadHealth),
         ("POST", "/api/v1/settings/storage-backend") => Some(Permission::DeleteData),
+        ("GET", "/api/v1/settings/trust") => Some(Permission::ReadHealth),
+        ("POST" | "DELETE", "/api/v1/settings/trust") => Some(Permission::DeleteData),
         // 响应处置：防火墙进程网络阻断为高风险写操作，需 ModifyNetworkAccess。
         (
             "POST",
@@ -159,6 +161,12 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::correlation::unified_timeline),
         )
         .route("/api/v1/health", get(health_handler))
+        .route(
+            "/api/v1/settings/trust",
+            get(crate::trust::list)
+                .post(crate::trust::add)
+                .delete(crate::trust::delete),
+        )
         .route(
             "/api/v1/response/quarantine",
             get(crate::quarantine::list_handler).post(crate::quarantine::quarantine_handler),
@@ -391,6 +399,21 @@ mod tests {
             aegirn_auth::Role::Administrator,
             std::time::Duration::from_secs(5),
         )
+    }
+
+    #[test]
+    fn trust_routes_map_to_expected_permissions() {
+        assert_eq!(
+            required_permission(&Method::GET, "/api/v1/settings/trust"),
+            Some(Permission::ReadHealth)
+        );
+        for method in [Method::POST, Method::DELETE] {
+            assert_eq!(
+                required_permission(&method, "/api/v1/settings/trust"),
+                Some(Permission::DeleteData),
+                "{method} must require admin write permission"
+            );
+        }
     }
 
     #[tokio::test]

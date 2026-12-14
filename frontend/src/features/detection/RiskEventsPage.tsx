@@ -32,6 +32,7 @@ import type {
 } from '../../types/api';
 import { describeError, formatTime } from '../../lib/format';
 import RiskEventDetail from './RiskEventDetail';
+import TrustAlertButton from './TrustAlertButton';
 import LinkedEventView from './LinkedEventView';
 import type { ReviewPreferences } from './Alerts';
 import { reviewId, reviewLabel } from './review';
@@ -304,6 +305,7 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
                         {drop && <Button size="small" danger={drop.kind === 'malicious'}
                           onClick={() => void requestFileDropQuarantine(row, (input) => quarantineFile.mutateAsync(input), () => void listQuery.refetch())}>移至隔离区</Button>}
                         {reviews && <Tag>{reviewLabel(status)}</Tag>}
+                        <TrustAlertButton row={row} onTrusted={() => void listQuery.refetch()} />
                         <Button type="link" aria-label="详情" icon={<ArrowRightOutlined />} onClick={() => void openDetail(row)}>详情</Button>
                       </li>
                     );

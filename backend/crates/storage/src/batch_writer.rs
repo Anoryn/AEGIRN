@@ -75,6 +75,8 @@ pub struct BatchWriteResult {
     pub retries: u32,
     /// 容量保护丢弃的普通事件数。
     pub dropped_by_capacity: u64,
+    /// 命中信任名单被抑制的告警数。
+    pub suppressed_by_trust: u64,
 }
 
 /// 批量写入器。
@@ -327,6 +329,25 @@ impl BatchWriter {
             )));
         }
 
+        // 信任名单抑制：只对告警生效，发生在落库之前 —— 历史告警不受影响，
+        // 删除信任项后新告警立即恢复。读取失败时保守放行（宁可多报，不静默丢告警）。
+        // 只有批次内含告警时才读信任表，避免普通事件批承担额外查询。
+        let (trusted_filtered, suppressed_by_trust) = if events
+            .iter()
+            .any(|event| event.event_type == EventType::Alert)
+        {
+            match crate::repositories::TrustRepository::list(db).await {
+                Ok(entries) => crate::trust::filter_trusted_alerts(events, &entries),
+                Err(error) => {
+                    warn!(%error, "trust list unavailable; alerts pass through");
+                    (events.to_vec(), 0)
+                }
+            }
+        } else {
+            (events.to_vec(), 0)
+        };
+        let events = trusted_filtered.as_slice();
+
         // 证据固定与容量准入：告警引用的原始事件先登记，再进入准入 —— 否则同批到达的
         // 证据会被 Protect 先丢掉，形成「告警留下了、证据不见了」的悬空引用。
         let (events, capacity_dropped) = self.screen(events);
@@ -340,12 +361,14 @@ impl BatchWriter {
             }
             return Ok(BatchWriteResult {
                 dropped_by_capacity: capacity_dropped as u64,
+                suppressed_by_trust,
                 ..BatchWriteResult::default()
             });
         }
 
         let mut result = BatchWriteResult::default();
         result.dropped_by_capacity = capacity_dropped as u64;
+        result.suppressed_by_trust = suppressed_by_trust;
         if capacity_dropped > 0 {
             self.operations
                 .dropped_by_capacity

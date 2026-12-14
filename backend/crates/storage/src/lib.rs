@@ -12,6 +12,7 @@ pub mod evidence_pins;
 pub mod migrate;
 pub mod repositories;
 pub mod retention;
+pub mod trust;
 pub mod wal;
 
 /// M6-A 关联数据审计探针（仅测试构建可见，不进入生产 API 表面）。
@@ -49,6 +50,7 @@ pub use evidence_pins::{
     HydrationReport,
 };
 pub use migrate::run_migrations;
+pub use trust::{filter_trusted_alerts, TrustEntry, TrustKind};
 pub use repositories::{EventRepository, IngestStatRepository, ProcessRepository, ProcessTreeNode};
 pub use retention::{
     evaluate_capacity, is_protected, next_capacity_state, CapacityGuard, CapacityState, CycleReport,

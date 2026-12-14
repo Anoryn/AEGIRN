@@ -9,6 +9,7 @@ import { PageHeading } from '../../app/presentation';
 import type { ThemePreference } from '../../app/presentation';
 import SystemHealth from '../health/SystemHealth';
 import PipelineDashboard from '../pipeline/PipelineDashboard';
+import TrustManager from './TrustManager';
 
 const storageOptions = [
   { value: 'sqlite', label: 'SQLite（默认，零配置）' },
@@ -57,6 +58,7 @@ export default function Settings({ appearance, notifications, openHealth }: {
       ]} />
       <div className="embedded-page">
         {view === 'preferences' && (
+          <>
           <section className="surface preference-panel">
             <h2 className="section-title">应用偏好</h2>
             <dl className="preference-rows">
@@ -90,6 +92,8 @@ export default function Settings({ appearance, notifications, openHealth }: {
             )}
             <Typography.Text type="secondary">切换后端后必须重启本机 AegirnService 才会生效。</Typography.Text>
           </section>
+          <TrustManager />
+          </>
         )}
         {view === 'health' && <SystemHealth />}
         {view === 'pipeline' && <PipelineDashboard />}

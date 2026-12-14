@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiPost } from './http';
 import { queryKeys } from './queryKeys';
+import { addTrust, deleteTrust, type AddTrustInput, type TrustItem } from './trust';
 import {
   blockProcessNetwork,
   terminateProcess,
@@ -72,6 +73,32 @@ export function useStorageBackendMutation() {
     onSuccess: async (response) => {
       client.setQueryData(queryKeys.settings.storageBackend(), response);
       await client.invalidateQueries({ queryKey: queryKeys.settings.storageBackend() });
+    },
+  });
+}
+
+export function useAddTrustMutation() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: AddTrustInput): Promise<TrustItem> => addTrust(input),
+    onSuccess: async () => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: queryKeys.settings.trustList() }),
+        client.invalidateQueries({ queryKey: queryKeys.riskEvents.all() }),
+      ]);
+    },
+  });
+}
+
+export function useDeleteTrustMutation() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => deleteTrust(id),
+    onSuccess: async () => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: queryKeys.settings.trustList() }),
+        client.invalidateQueries({ queryKey: queryKeys.riskEvents.all() }),
+      ]);
     },
   });
 }

@@ -20,6 +20,7 @@ import {
   decodeRiskStats,
   decodeRules,
   decodeStorageBackend,
+  decodeTrustList,
 } from './decoders';
 import { fetchBackendStatus } from './backendStatus';
 import { linkedEventQuery, riskEventEvidencePath } from '../features/detection/query';
@@ -316,4 +317,8 @@ export function useCorrelationBundleQuery(path: string, enabled = true) {
   return useApiQuery(queryKeys.correlation.bundle(path), path, decodeCorrelationBundle, {
     enabled,
   });
+}
+
+export function useTrustListQuery() {
+  return useApiQuery(queryKeys.settings.trustList(), '/api/v1/settings/trust', decodeTrustList);
 }

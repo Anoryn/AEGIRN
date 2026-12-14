@@ -35,6 +35,7 @@ export const queryKeys = {
   settings: {
     all: (): QueryKey => ['settings'],
     storageBackend: (): QueryKey => ['settings', 'storageBackend'],
+    trustList: (): QueryKey => ['settings', 'trustList'],
   },
   events: {
     all: (): QueryKey => ['events'],
