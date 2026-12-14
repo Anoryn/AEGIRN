@@ -124,7 +124,7 @@ pub async fn unblock_handler(
 #[cfg(windows)]
 mod imp {
     use windows::core::BSTR;
-    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, VARIANT_BOOL};
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, VARIANT_TRUE};
     use windows::Win32::NetworkManagement::WindowsFirewall::{
         INetFwPolicy2, INetFwRule, NetFwPolicy2, NetFwRule, NET_FW_ACTION_BLOCK,
         NET_FW_PROFILE2_ALL, NET_FW_RULE_DIR_OUT,
@@ -178,7 +178,7 @@ mod imp {
                 .map_err(|error| format!("SetDirection failed: {error}"))?;
             rule.SetAction(NET_FW_ACTION_BLOCK)
                 .map_err(|error| format!("SetAction failed: {error}"))?;
-            rule.SetEnabled(VARIANT_BOOL(1))
+            rule.SetEnabled(VARIANT_TRUE)
                 .map_err(|error| format!("SetEnabled failed: {error}"))?;
             rule.SetProfiles(NET_FW_PROFILE2_ALL.0)
                 .map_err(|error| format!("SetProfiles failed: {error}"))?;
