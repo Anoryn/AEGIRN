@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  ApartmentOutlined, BellOutlined, DesktopOutlined, HomeOutlined,
+  ApartmentOutlined, BellOutlined, ClusterOutlined, DesktopOutlined, HomeOutlined,
   LockOutlined, ScanOutlined, SettingOutlined, ThunderboltOutlined,
 } from '@ant-design/icons';
 import Overview from '../features/dashboard/Overview';
@@ -12,6 +12,7 @@ import QuarantinePage from '../features/quarantine/QuarantinePage';
 import type { InvestigationTarget } from '../features/investigation/InvestigationPage';
 import type { InsightsContext } from '../features/insights/navigation';
 import SmartSecurity from '../features/smart/SmartSecurity';
+import ThreatBoardPage from '../features/threatboard/ThreatBoardPage';
 import Settings from '../features/settings/Settings';
 import type { RiskEventSummary, RiskLevel } from '../types/api';
 import { decodeTheme, ProductTheme, useLocalPreference } from './presentation';
@@ -22,6 +23,7 @@ import BackendStatusAlert from '../features/diagnostics/BackendStatusAlert';
 
 const navigation = [
   { key: 'overview', label: '首页', icon: HomeOutlined },
+  { key: 'board', label: '态势大屏', icon: ClusterOutlined },
   { key: 'alerts', label: '安全提醒', icon: BellOutlined },
   { key: 'quarantine', label: '隔离区', icon: LockOutlined },
   { key: 'insights', label: '安全洞察', icon: ScanOutlined },
@@ -109,13 +111,13 @@ export default function App() {
           <div className="desktop-context" aria-hidden="true">个人安全工作区 <span>／</span> {navigation.find(({ key }) => selected === key)?.label}</div>
           <div className="desktop-inner">
             <BackendStatusAlert />
-            {selected === 'overview' && <Overview reviews={reviews.value} showPriority={notifications.value} onNavigateToAlerts={(level, event, statistics) => {
-              setAlerts({ level, event, statistics });
+            {selected === 'overview' && <Overview reviews={reviews.value} showPriority={notifications.value} onNavigateToAlerts={(level, event, statistics) => {              setAlerts({ level, event, statistics });
               navigate('alerts');
             }} onNavigateToHealth={() => {
               setOpenHealth(true);
               navigate('settings');
             }} />}
+            {selected === 'board' && <ThreatBoardPage />}
             {selected === 'alerts' && <Alerts entry={alerts} reviews={reviews} onOpenContext={openInsightsContext}
               onInvestigate={(event) => {
                 const window = sourceEventWindow(event.event_time ?? event.detected_at, null);

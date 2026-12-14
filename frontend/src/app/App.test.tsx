@@ -3,8 +3,9 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '../test/ren
 import App from './App';
 
 // ECharts 在 jsdom 下无 canvas，桩掉以避免渲染细节（不改变页面逻辑）。
+// on/off 供 ThreatGraph 注册节点点击回调使用。
 vi.mock('echarts', () => ({
-  init: () => ({ setOption: vi.fn(), resize: vi.fn(), dispose: vi.fn() }),
+  init: () => ({ setOption: vi.fn(), resize: vi.fn(), dispose: vi.fn(), on: vi.fn(), off: vi.fn() }),
 }));
 
 function json(body: unknown, status = 200): Response {
@@ -56,6 +57,7 @@ function route(url: string): Response {
   if (url.includes('/api/v1/dns/stats'))
     return json({ start: stats.start, end: stats.end, total: 0, by_query_type: [], by_status: [], top_domains: [], trend: [] });
   if (url.includes('/api/v1/dns/events')) return json({ items: [], start: stats.start, end: stats.end, limit: 25, next_cursor: null });
+  if (url.includes('/api/v1/response/quarantine')) return json({ items: [] });
   if (url.includes('/api/v1/events')) return json({ items: [], start: stats.start, end: stats.end, page_size: 25, next_cursor: null });
   if (url.includes('/api/v1/pipeline/status'))
     return json({ health: {}, queue: null, consumers: null, database_connected: true });
@@ -97,12 +99,14 @@ describe('App 集成冒烟', () => {
     expect(localStorage.getItem('usp.priority-reminders')).toBeNull();
   });
 
-  it('六个入口可进入，文件活动请求使用已有文件类型筛选', async () => {
+  it('七个入口可进入，文件活动请求使用已有文件类型筛选', async () => {
     render(<App />);
     const nav = within(screen.getByRole('navigation', { name: '主导航' }));
-    expect(nav.getAllByRole('button')).toHaveLength(6);
+    expect(nav.getAllByRole('button')).toHaveLength(7);
     expect(screen.getByText('AEGIRN 安全中枢')).toBeInTheDocument();
     expect(await screen.findByText('安全服务运行正常')).toBeInTheDocument();
+    fireEvent.click(nav.getByRole('button', { name: /态势大屏/ }));
+    expect(await screen.findByRole('heading', { name: '态势大屏' })).toBeInTheDocument();
     fireEvent.click(nav.getByRole('button', { name: /安全提醒/ }));
     expect(await screen.findByText('当前条件下没有风险事件')).toBeInTheDocument();
     fireEvent.click(nav.getByRole('button', { name: /安全洞察/ }));
