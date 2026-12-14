@@ -8,6 +8,8 @@ import {
   Drawer,
   Empty,
   Input,
+  message,
+  Modal,
   Select,
   Space,
   Table,
@@ -19,6 +21,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { ReloadOutlined } from '@ant-design/icons';
 import dayjs, { type Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
+import { blockProcessNetwork, defaultRuleName, unblockProcessNetwork } from '../../services/response';
 import type {
   ProcessDetail,
   ProcessPage,
@@ -76,6 +79,10 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(false);
+
+  // 响应处置：本会话内已添加的防火墙阻断规则（规则名集合）。
+  const [blocking, setBlocking] = useState(false);
+  const [blockedRules, setBlockedRules] = useState<Set<string>>(new Set());
 
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailView, setDetailView] = useState<DetailView>('summary');
@@ -202,6 +209,82 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
     setRawEvent(null);
   };
 
+  // 响应处置：确认后调用防火墙阻断/解除接口。规则名由镜像路径派生。
+  const confirmBlockNetwork = useCallback((row: ProcessSummary) => {
+    const path = row.image_path;
+    if (!path) return;
+    const ruleName = defaultRuleName(path);
+    Modal.confirm({
+      title: '确认阻断该进程的网络访问？',
+      content: (
+        <Space direction="vertical" size={4}>
+          <Typography.Text code>{path}</Typography.Text>
+          <Typography.Text type="secondary">
+            将添加 Windows 防火墙出站 Block 规则（{ruleName}），该进程将无法发起任何出站连接。
+          </Typography.Text>
+        </Space>
+      ),
+      okText: '确认阻断',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        setBlocking(true);
+        try {
+          await blockProcessNetwork(path, ruleName);
+          setBlockedRules((current) => new Set(current).add(ruleName));
+          message.success('已阻断该进程网络');
+        } catch (cause) {
+          const detail =
+            cause instanceof ApiError
+              ? describeFailure(cause, '阻断失败')
+              : '阻断失败：请求被中断或本地服务未启动';
+          message.error(detail);
+          throw cause; // 保持确认框错误状态，便于用户重试
+        } finally {
+          setBlocking(false);
+        }
+      },
+    });
+  }, []);
+
+  const confirmUnblockNetwork = useCallback((row: ProcessSummary) => {
+    const path = row.image_path;
+    if (!path) return;
+    const ruleName = defaultRuleName(path);
+    Modal.confirm({
+      title: '确认解除该进程的网络阻断？',
+      content: (
+        <Space direction="vertical" size={4}>
+          <Typography.Text code>{path}</Typography.Text>
+          <Typography.Text type="secondary">将移除防火墙规则 {ruleName}，恢复该进程的出站网络访问。</Typography.Text>
+        </Space>
+      ),
+      okText: '确认解除',
+      cancelText: '取消',
+      onOk: async () => {
+        setBlocking(true);
+        try {
+          await unblockProcessNetwork(ruleName);
+          setBlockedRules((current) => {
+            const next = new Set(current);
+            next.delete(ruleName);
+            return next;
+          });
+          message.success('已解除该进程网络阻断');
+        } catch (cause) {
+          const detail =
+            cause instanceof ApiError
+              ? describeFailure(cause, '解除阻断失败')
+              : '解除阻断失败：请求被中断或本地服务未启动';
+          message.error(detail);
+          throw cause;
+        } finally {
+          setBlocking(false);
+        }
+      },
+    });
+  }, []);
+
   const columns = useMemo<ColumnsType<ProcessSummary>>(() => [
     {
       title: 'PID',
@@ -290,21 +373,60 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
     {
       title: '操作',
       key: 'action',
-      width: 80,
-      render: (_value: unknown, row: ProcessSummary) => (
-        <Button
-          type="link"
-          size="small"
-          onClick={(event) => {
-            event.stopPropagation();
-            void openDetail(row);
-          }}
-        >
-          详情
-        </Button>
-      ),
+      width: 150,
+      render: (_value: unknown, row: ProcessSummary) => {
+        const ruleName = row.image_path ? defaultRuleName(row.image_path) : null;
+        const blocked = ruleName !== null && blockedRules.has(ruleName);
+        return (
+          <Space size={0} onClick={(event) => event.stopPropagation()}>
+            <Button
+              type="link"
+              size="small"
+              onClick={(event) => {
+                event.stopPropagation();
+                void openDetail(row);
+              }}
+            >
+              详情
+            </Button>
+            {ruleName ? (
+              blocked ? (
+                <Button
+                  type="link"
+                  size="small"
+                  danger
+                  loading={blocking}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    confirmUnblockNetwork(row);
+                  }}
+                >
+                  解除阻断
+                </Button>
+              ) : (
+                <Button
+                  type="link"
+                  size="small"
+                  danger
+                  loading={blocking}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    confirmBlockNetwork(row);
+                  }}
+                >
+                  阻断网络
+                </Button>
+              )
+            ) : (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                路径不可用
+              </Typography.Text>
+            )}
+          </Space>
+        );
+      },
     },
-  ], [openDetail]);
+  ], [openDetail, confirmBlockNetwork, confirmUnblockNetwork, blocking, blockedRules]);
 
   const rowProps = useCallback(
     (record: ProcessSummary) => ({ onClick: () => void openDetail(record), style: { cursor: 'pointer' } }),
@@ -442,7 +564,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
                 emptyText: <Empty description="当前条件下没有进程实例" image={Empty.PRESENTED_IMAGE_SIMPLE} />,
               }}
               onRow={rowProps}
-              scroll={{ x: 1680 }}
+              scroll={{ x: 1750 }}
             />
             <div className="pager">
               <Typography.Text type="secondary">

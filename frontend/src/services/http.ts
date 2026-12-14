@@ -132,3 +132,33 @@ function waitForQuerySlot(delay: number, signal: AbortSignal): Promise<void> {
     signal.addEventListener('abort', abort, { once: true });
   });
 }
+
+/** 通用 POST：JSON 请求体 + Bearer 令牌，响应同样走 ApiError 归一化。 */
+export async function apiPost<T>(path: string, body: unknown): Promise<T> {
+  const token = await resolveToken();
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const response = await throttledFetch(`${API_BASE}${path}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body ?? {}),
+  });
+  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      typeof payload.code === 'string' ? payload.code : 'E_HTTP',
+      typeof payload.message === 'string' ? payload.message : `HTTP ${response.status}`,
+      requestIdOf(response),
+    );
+  }
+
+  return payload as T;
+}
