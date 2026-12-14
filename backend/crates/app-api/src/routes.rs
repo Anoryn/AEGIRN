@@ -1,7 +1,7 @@
 use axum::extract::State;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -55,6 +55,11 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         }
         ("GET", "/api/v1/version") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/system/status") => Some(Permission::ReadHealth),
+        // 响应处置：防火墙进程网络阻断为高风险写操作，需 ModifyNetworkAccess。
+        (
+            "POST",
+            "/api/v1/response/block" | "/api/v1/response/unblock",
+        ) => Some(Permission::ModifyNetworkAccess),
         ("GET", "/api/v1/events" | "/api/v1/events/{event_id}") => Some(Permission::ReadEvents),
         (
             "GET",
@@ -140,6 +145,11 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::correlation::unified_timeline),
         )
         .route("/api/v1/health", get(health_handler))
+        .route("/api/v1/response/block", post(crate::firewall::block_handler))
+        .route(
+            "/api/v1/response/unblock",
+            post(crate::firewall::unblock_handler),
+        )
         .route("/api/v1/metrics", get(metrics_handler))
         .route("/api/v1/pipeline/status", get(pipeline_status))
         .route("/api/v1/pipeline/metrics", get(pipeline_metrics))
@@ -165,7 +175,7 @@ pub fn build_router(state: AppState) -> Router {
             HeaderValue::from_static("http://localhost:1420"),
             HeaderValue::from_static("http://127.0.0.1:1420"),
         ])
-        .allow_methods([Method::GET])
+        .allow_methods([Method::GET, Method::POST])
         .allow_headers([header::AUTHORIZATION, header::ACCEPT]);
 
     #[cfg(not(debug_assertions))]
@@ -175,7 +185,7 @@ pub fn build_router(state: AppState) -> Router {
             HeaderValue::from_static("https://tauri.localhost"),
             HeaderValue::from_static("tauri://localhost"),
         ])
-        .allow_methods([Method::GET])
+        .allow_methods([Method::GET, Method::POST])
         .allow_headers([header::AUTHORIZATION, header::ACCEPT]);
 
     protected.with_state(state).layer(cors)
