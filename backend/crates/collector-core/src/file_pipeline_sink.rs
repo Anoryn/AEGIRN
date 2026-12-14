@@ -4,11 +4,13 @@
 //! 队列有界，背压语义由 `EventProducer` 决定，投递结果逐条记账。
 
 use async_trait::async_trait;
-use usp_app_common::USPResult;
-use usp_event_pipeline::{EventProducer, Intake};
+use aegirn_app_common::AEGIRNResult;
+use aegirn_event_pipeline::{EventProducer, Intake};
+
+use aegirn_event_model::{Severity, UnifiedEvent};
 
 use crate::file_normalize::{FileEventNormalizer, ResolvedFileEvent};
-use crate::file_sink::ResolvedFileEventSink;
+use crate::file_sink::{FileAlert, ResolvedFileEventSink};
 use crate::pipeline_sink::map_outcome;
 use crate::sink::SubmitOutcome;
 
@@ -43,13 +45,41 @@ impl FilePipelineEventSink {
 
 #[async_trait]
 impl ResolvedFileEventSink for FilePipelineEventSink {
-    async fn submit(&self, event: ResolvedFileEvent) -> USPResult<SubmitOutcome> {
+    async fn submit(&self, event: ResolvedFileEvent) -> AEGIRNResult<SubmitOutcome> {
         let unified = self.normalizer.build(&event)?;
         Ok(map_outcome(self.intake.send(unified).await))
     }
 
+    async fn submit_alert(&self, alert: FileAlert) -> AEGIRNResult<SubmitOutcome> {
+        let payload = serde_json::json!({
+            "kind": "large_file_write",
+            "pid": alert.pid,
+            "path": alert.path,
+            "total_bytes": alert.total_bytes,
+            "threshold_bytes": alert.threshold_bytes,
+            "window_secs": alert.window_secs,
+            "removable_drive": alert.removable_drive,
+            "detector": "collector-file",
+        });
+        let severity = if alert.removable_drive {
+            Severity::Critical
+        } else {
+            Severity::High
+        };
+        let mut unified = UnifiedEvent::alert(
+            self.normalizer.device_id(),
+            alert.event_time,
+            payload,
+            severity,
+            alert.correlation_id,
+        );
+        unified.source = "collector.file.write-monitor".to_string();
+        unified.process_instance_id = alert.process_instance_id;
+        Ok(map_outcome(self.intake.send(unified).await))
+    }
+
     fn name(&self) -> &'static str {
-        "usp-event-pipeline"
+        "aegirn-event-pipeline"
     }
 }
 
@@ -61,9 +91,9 @@ mod tests {
 
     use async_trait::async_trait;
     use chrono::{TimeZone, Utc};
-    use usp_app_common::{CorrelationId, DeviceId, InstanceId};
-    use usp_event_model::{ConsumeOutcome, EventSink, FilePayload, UnifiedEvent};
-    use usp_event_pipeline::{PipelineConfig, PipelineManager};
+    use aegirn_app_common::{CorrelationId, DeviceId, InstanceId};
+    use aegirn_event_model::{ConsumeOutcome, EventSink, FilePayload, UnifiedEvent};
+    use aegirn_event_pipeline::{PipelineConfig, PipelineManager};
 
     use crate::file_event::{FileEventKind, RawFileEvent};
     use crate::file_normalize::ProcessAttribution;
@@ -77,7 +107,7 @@ mod tests {
 
     #[async_trait]
     impl EventSink for Counting {
-        async fn consume(&self, _event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+        async fn consume(&self, _event: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
             self.count.fetch_add(1, Ordering::SeqCst);
             Ok(ConsumeOutcome::Success)
         }
@@ -138,7 +168,7 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(count.load(Ordering::SeqCst), 10);
-        assert_eq!(sink.name(), "usp-event-pipeline");
+        assert_eq!(sink.name(), "aegirn-event-pipeline");
         manager.shutdown().await.unwrap();
     }
 
@@ -148,7 +178,7 @@ mod tests {
 
         #[async_trait]
         impl EventSink for Noop {
-            async fn consume(&self, _event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+            async fn consume(&self, _event: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
                 Ok(ConsumeOutcome::Success)
             }
         }

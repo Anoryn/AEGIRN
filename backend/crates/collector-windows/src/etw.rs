@@ -18,7 +18,7 @@ use std::thread::JoinHandle;
 
 use chrono::Utc;
 use tracing::{debug, error, info, warn};
-use usp_app_common::{USPError, USPResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
@@ -96,9 +96,9 @@ impl EtwSession {
         session_name: &str,
         providers: &[ProviderSpec],
         sink: Arc<dyn RecordSink>,
-    ) -> USPResult<Self> {
+    ) -> AEGIRNResult<Self> {
         if providers.is_empty() {
-            return Err(USPError::Internal(
+            return Err(AEGIRNError::Internal(
                 "ETW session requires at least one provider".to_string(),
             ));
         }
@@ -163,13 +163,13 @@ impl EtwSession {
         let trace_handle = unsafe { OpenTraceW(&mut *logfile) };
         if trace_handle.Value == u64::MAX {
             stop_named_session(&name);
-            return Err(USPError::Windows(format!(
+            return Err(AEGIRNError::Windows(format!(
                 "OpenTraceW failed for ETW session '{session_name}'; session stopped"
             )));
         }
 
         let handle_for_thread = trace_handle;
-        let thread_name = format!("usp-etw-{}", sanitize_thread_name(session_name));
+        let thread_name = format!("aegirn-etw-{}", sanitize_thread_name(session_name));
         let thread = match std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || unsafe {
@@ -180,7 +180,7 @@ impl EtwSession {
             Err(error) => {
                 unsafe { CloseTrace(trace_handle) };
                 stop_named_session(&name);
-                return Err(USPError::Internal(format!(
+                return Err(AEGIRNError::Internal(format!(
                     "cannot spawn ETW consumer thread: {error}"
                 )));
             }
@@ -219,7 +219,7 @@ impl EtwSession {
     }
 
     /// 停止会话：先唤醒消费者，再关闭会话，最后回收线程。
-    pub fn stop(&mut self) -> USPResult<()> {
+    pub fn stop(&mut self) -> AEGIRNResult<()> {
         if self.stopped {
             return Ok(());
         }
@@ -252,12 +252,12 @@ impl EtwSession {
         self.context = None;
 
         if code != ERROR_SUCCESS && code != ERROR_WMI_INSTANCE_NOT_FOUND {
-            return Err(USPError::Windows(format!(
+            return Err(AEGIRNError::Windows(format!(
                 "ControlTraceW(STOP) failed with code {code}"
             )));
         }
         if session_exists(&self.name) {
-            return Err(USPError::Windows(
+            return Err(AEGIRNError::Windows(
                 "ETW session still exists after stop".to_string(),
             ));
         }
@@ -360,23 +360,23 @@ fn stop_named_session(name: &[u16]) -> u32 {
     }
 }
 
-fn map_start_error(code: u32, session: &str) -> USPError {
+fn map_start_error(code: u32, session: &str) -> AEGIRNError {
     if code == ERROR_ACCESS_DENIED {
-        USPError::PermissionDenied(format!(
+        AEGIRNError::PermissionDenied(format!(
             "ETW session '{session}' requires administrator or LocalSystem privileges (StartTraceW=ERROR_ACCESS_DENIED)"
         ))
     } else {
-        USPError::Windows(format!("StartTraceW failed for '{session}': code {code}"))
+        AEGIRNError::Windows(format!("StartTraceW failed for '{session}': code {code}"))
     }
 }
 
-fn map_enable_error(code: u32, session: &str, provider: &str) -> USPError {
+fn map_enable_error(code: u32, session: &str, provider: &str) -> AEGIRNError {
     if code == ERROR_ACCESS_DENIED {
-        USPError::PermissionDenied(format!(
+        AEGIRNError::PermissionDenied(format!(
             "enabling {provider} on '{session}' was denied; administrator or SYSTEM privileges are required (EnableTraceEx2=ERROR_ACCESS_DENIED)"
         ))
     } else {
-        USPError::Windows(format!(
+        AEGIRNError::Windows(format!(
             "EnableTraceEx2({provider}) failed on '{session}': code {code}"
         ))
     }
@@ -417,13 +417,16 @@ mod tests {
 
     #[test]
     fn wide_string_is_null_terminated() {
-        let units = wide("USP");
-        assert_eq!(units, vec![b'U' as u16, b'S' as u16, b'P' as u16, 0]);
+        let units = wide("AEGIRN");
+        assert_eq!(
+            units,
+            "AEGIRN".encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>()
+        );
     }
 
     #[test]
     fn trace_properties_layout_is_consistent() {
-        let name = wide("USP-FileCollector");
+        let name = wide("AEGIRN-FileCollector");
         let properties = TraceProperties::new(&name);
         let expected = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + name.len() * 2;
         unsafe {
@@ -441,7 +444,7 @@ mod tests {
 
     #[test]
     fn thread_names_are_sanitized() {
-        assert_eq!(sanitize_thread_name("USP-FileCollector"), "USP-FileCollector");
+        assert_eq!(sanitize_thread_name("AEGIRN-FileCollector"), "AEGIRN-FileCollector");
         assert_eq!(sanitize_thread_name("中文 会话"), "-----");
         assert_eq!(sanitize_thread_name(""), "session");
     }
@@ -453,16 +456,16 @@ mod tests {
             fn on_event(&self, _record: &EVENT_RECORD) {}
             fn on_events_lost(&self, _lost: u32) {}
         }
-        match EtwSession::start("USP-NoProvider", &[], Arc::new(Noop)) {
+        match EtwSession::start("AEGIRN-NoProvider", &[], Arc::new(Noop)) {
             Ok(_) => panic!("empty provider list must be rejected"),
             Err(error) => assert!(format!("{error}").contains("at least one provider")),
         }
-        assert!(!session_exists_named("USP-NoProvider"));
+        assert!(!session_exists_named("AEGIRN-NoProvider"));
     }
 
     #[test]
     fn probe_lookup_does_not_create_a_session() {
-        let name = format!("USP-Probe-{}", std::process::id());
+        let name = format!("AEGIRN-Probe-{}", std::process::id());
         assert!(!session_exists_named(&name));
     }
 }

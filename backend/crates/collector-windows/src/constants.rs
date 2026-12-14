@@ -36,7 +36,22 @@ pub const FILE_KEYWORD_RENAME_SETLINK_PATH: u64 = 0x800;
 /// 创建新文件。
 pub const FILE_KEYWORD_CREATE_NEW_FILE: u64 = 0x1000;
 
-/// 默认订阅掩码：结构化文件操作（实测约数百事件/秒）。
+/// 默认订阅掩码：结构化文件操作 + 文件 I/O。
+///
+/// 重新包含 `FILE_KEYWORD_FILEIO`（0x20）：大文件外发与异常写入监控依赖 Write(16)
+/// 携带的 `IOSize`。高频噪声在**解码层**拦截——`EVENT_FILE_CLOSE`(14) 与
+/// `EVENT_FILE_CLEANUP`(13) 在 `file_decode::classify` 中返回 `None`，不会进入桥接队列。
+///
+/// 保留的关键词与事件 ID：
+///   - `FILE_KEYWORD_FILENAME`(0x10) → NameCreate(10) / NameDelete(11)（仅关联）
+///   - `FILE_KEYWORD_FILEIO`(0x20)   → Cleanup(13)/Close(14)（拦截）、Read(15)、Write(16)
+///   - `FILE_KEYWORD_CREATE`(0x80)  → Create(12)（Open，携带路径）
+///   - `FILE_KEYWORD_DELETE_PATH`(0x400) → DeletePath(26)
+///   - `FILE_KEYWORD_RENAME_SETLINK_PATH`(0x800) → RenamePath(27)
+///   - `FILE_KEYWORD_CREATE_NEW_FILE`(0x1000) → CreateNewFile(30)
+///
+/// `Read`/`Write` 的逐条落库仍由 `include_read_write` 控制；即使该项关闭，
+/// Write 事件也会进入分发层的大文件聚合状态机，按阈值产出单条告警。
 pub const FILE_KEYWORDS_DEFAULT: u64 = FILE_KEYWORD_FILENAME
     | FILE_KEYWORD_FILEIO
     | FILE_KEYWORD_CREATE

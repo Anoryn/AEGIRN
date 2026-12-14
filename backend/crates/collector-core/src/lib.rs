@@ -1,7 +1,7 @@
 //! 采集器平台无关核心（阶段 3 / M1-B、M2-B）。
 //!
 //! 本 crate 只描述"采集到什么"与"如何把采集结果交给下游"，不包含任何 Win32 调用，
-//! 因此全部逻辑都可以在普通单元测试中验证。平台实现见 `usp-collector-windows`。
+//! 因此全部逻辑都可以在普通单元测试中验证。平台实现见 `aegirn-collector-windows`。
 //!
 //! 分层：
 //! - [`event`]：原始进程事件模型与缺失标记；
@@ -67,7 +67,7 @@ pub use file_metrics::{FileCollectorMetrics, FileMetricsSnapshot};
 pub use file_normalize::{FileEventNormalizer, ProcessAttribution, ResolvedFileEvent};
 pub use file_pipeline_sink::FilePipelineEventSink;
 pub use file_resolver::{FilePathCache, PathCacheStats, PathSource, ResolvedPath};
-pub use file_sink::ResolvedFileEventSink;
+pub use file_sink::{FileAlert, ResolvedFileEventSink};
 pub use instance::{
     ExitOutcome, InstanceTracker, LiveInstance, PidResolution, RecentExit, StartOutcome,
     TrackerStatsSnapshot,

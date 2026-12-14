@@ -2,23 +2,26 @@
 //! 进程归因、下游投递与健康状态。
 //!
 //! 与进程采集器的关键差别：
-//! - 使用独立 ETW 会话（`USP-FileCollector`），文件洪峰不挤占进程事件队列；
+//! - 使用独立 ETW 会话（`AEGIRN-FileCollector`），文件洪峰不挤占进程事件队列；
 //! - 路径不是事件的固有属性：`Read`/`Write`/`Close` 必须通过文件对象关联得到，
 //!   因此分发任务内维护一个有界 [`FilePathCache`]；
 //! - 进程归因复用 M1 的 `InstanceTracker`（共享同一份实例标识），并显式区分
 //!   "存活实例命中 / 近期退出命中 / 未关联 / PID 复用拒绝"。
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
-use usp_app_common::{DeviceId, USPError, USPResult};
-use usp_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
-use usp_collector_core::{
-    channel, FileCollectorConfig, FileCollectorMetrics, FileEventBridge, FileEventKind,
+use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
+use aegirn_collector_core::{
+    channel, FileAlert, FileCollectorConfig, FileCollectorMetrics, FileEventBridge, FileEventKind,
     FilePathCache, FileSignal, InstanceTracker, PathSource, ProcessAttribution, RawFileEvent,
     ResolvedFileEvent, ResolvedFileEventSink, SubmitOutcome,
 };
@@ -29,12 +32,158 @@ use crate::file_decode::FileCallbackContext;
 use crate::session::{probe, ProbeReport};
 use crate::{CollectorState, FileCollectorStatus};
 
+// ---- 大文件外发与异常写入聚合 ------------------------------------------------
+
+/// 内存状态机容量上限。超出后按最旧的 `first_write_at` 淘汰，避免长期运行内存泄漏。
+const WRITE_TRACKER_CAPACITY: usize = 2000;
+/// 聚合窗口（秒）：超过该跨度的累计值重置，防止跨天累计误报。
+const WRITE_WINDOW_SECS: i64 = 60;
+/// 固定盘写入阈值：50 MB。
+const WRITE_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
+/// 可移动盘（E:\、F:\ 等）写入阈值：10 MB。
+const REMOVABLE_WRITE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+
+/// 聚合键：(进程 ID, 标准化文件路径)。
+type WriteKey = (u32, String);
+
+/// 聚合值：(窗口内累计字节数, 首次写入时间)。
+#[derive(Debug, Clone, Copy)]
+struct WriteAccumulator {
+    total_bytes: u64,
+    first_write_at: DateTime<Utc>,
+}
+
+/// 有界的写入量聚合状态机。非线程安全，由分发任务独占持有。
+#[derive(Debug, Default)]
+struct WriteTracker {
+    entries: HashMap<WriteKey, WriteAccumulator>,
+    /// 累计触发的告警数（用于健康状态与诊断）。
+    alerts_emitted: u64,
+    /// 因容量上限被淘汰的键数。
+    entries_evicted: u64,
+}
+
+impl WriteTracker {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(WRITE_TRACKER_CAPACITY),
+            alerts_emitted: 0,
+            entries_evicted: 0,
+        }
+    }
+
+    /// 可移动盘判定：路径形如 `E:\...` / `F:\...`，盘符大于等于 E 且为本地盘符。
+    /// UNC 路径与小写字盘符均归一化后判定。
+    fn is_removable_drive(path: &str) -> bool {
+        let bytes = path.as_bytes();
+        if bytes.len() < 3 || bytes[1] != b':' || (bytes[2] != b'\\' && bytes[2] != b'/') {
+            return false;
+        }
+        let drive = bytes[0].to_ascii_uppercase();
+        (b'E'..=b'Z').contains(&drive)
+    }
+
+    fn threshold_for(path: &str) -> u64 {
+        if Self::is_removable_drive(path) {
+            REMOVABLE_WRITE_THRESHOLD_BYTES
+        } else {
+            WRITE_THRESHOLD_BYTES
+        }
+    }
+
+    /// 记录一次写入。返回 `Some(alert)` 表示越过阈值：调用方须发送告警，
+    /// 本方法已原子地清除该键（无论 sink 投递成功与否都不重复计数）。
+    fn observe(
+        &mut self,
+        key: WriteKey,
+        bytes: u64,
+        at: DateTime<Utc>,
+    ) -> Option<(FileAlert, u64)> {
+        if bytes == 0 {
+            return None;
+        }
+        let threshold = Self::threshold_for(&key.1);
+        let removable = Self::is_removable_drive(&key.1);
+        let window_secs = WRITE_WINDOW_SECS as u64;
+
+        if let Some(accumulator) = self.entries.get_mut(&key) {
+            let elapsed = at.signed_duration_since(accumulator.first_write_at).num_seconds();
+            // 时间倒退或超出窗口：以本次写入作为新窗口起点。
+            if elapsed < 0 || elapsed > WRITE_WINDOW_SECS {
+                accumulator.total_bytes = bytes;
+                accumulator.first_write_at = at;
+            } else {
+                accumulator.total_bytes = accumulator.total_bytes.saturating_add(bytes);
+            }
+            if accumulator.total_bytes > threshold {
+                let total = accumulator.total_bytes;
+                self.entries.remove(&key);
+                self.alerts_emitted = self.alerts_emitted.saturating_add(1);
+                let alert = FileAlert {
+                    event_time: at,
+                    pid: key.0,
+                    path: key.1,
+                    total_bytes: total,
+                    threshold_bytes: threshold,
+                    window_secs,
+                    removable_drive: removable,
+                    process_instance_id: None,
+                    correlation_id: None,
+                };
+                return Some((alert, total));
+            }
+            return None;
+        }
+
+        // 新键：先执行有界淘汰，避免状态无限增长。
+        if self.entries.len() >= WRITE_TRACKER_CAPACITY {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, value)| value.first_write_at)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+                self.entries_evicted = self.entries_evicted.saturating_add(1);
+            }
+        }
+        self.entries.insert(
+            key.clone(),
+            WriteAccumulator {
+                total_bytes: bytes,
+                first_write_at: at,
+            },
+        );
+
+        // 单次写入即越过阈值（例如一次性大文件落盘）。
+        if bytes > threshold {
+            self.entries.remove(&key);
+            self.alerts_emitted = self.alerts_emitted.saturating_add(1);
+            let alert = FileAlert {
+                event_time: at,
+                pid: key.0,
+                path: key.1,
+                total_bytes: bytes,
+                threshold_bytes: threshold,
+                window_secs,
+                removable_drive: removable,
+                process_instance_id: None,
+                correlation_id: None,
+            };
+            return Some((alert, bytes));
+        }
+        None
+    }
+}
+
 /// Windows 文件事件采集器。由 `bootstrap` 注册为模块，生命周期与常驻服务一致。
 pub struct WindowsFileCollector {
     config: FileCollectorConfig,
     sink: Arc<dyn ResolvedFileEventSink>,
     metrics: Arc<FileCollectorMetrics>,
     cache: Arc<Mutex<FilePathCache>>,
+    /// 大文件写入聚合状态机（有界 2000 项）。每次启动重建，避免跨会话复用。
+    write_tracker: Arc<Mutex<WriteTracker>>,
     /// M1 的进程实例追踪表（共享句柄）。`None` 表示进程采集器未运行。
     tracker: Option<Arc<Mutex<InstanceTracker>>>,
     session: Option<EtwSession>,
@@ -64,6 +213,7 @@ impl WindowsFileCollector {
             sink,
             metrics: Arc::new(FileCollectorMetrics::default()),
             cache: Arc::new(Mutex::new(cache)),
+            write_tracker: Arc::new(Mutex::new(WriteTracker::new())),
             tracker,
             session: None,
             bridge: None,
@@ -83,7 +233,7 @@ impl WindowsFileCollector {
         self.metrics.clone()
     }
 
-    fn cache_snapshot(&self) -> Option<usp_collector_core::PathCacheStats> {
+    fn cache_snapshot(&self) -> Option<aegirn_collector_core::PathCacheStats> {
         self.cache.try_lock().ok().map(|guard| guard.stats())
     }
 
@@ -105,7 +255,7 @@ impl WindowsFileCollector {
     }
 
     /// 启动采集。幂等：已在运行时直接返回成功。
-    pub async fn start_with_device(&mut self, device_id: DeviceId) -> USPResult<()> {
+    pub async fn start_with_device(&mut self, device_id: DeviceId) -> AEGIRNResult<()> {
         if matches!(self.state, CollectorState::Running | CollectorState::Degraded) {
             return Ok(());
         }
@@ -117,6 +267,8 @@ impl WindowsFileCollector {
             self.config.path_cache_capacity,
             self.config.path_cache_ttl_sec,
         )));
+        // 写入聚合状态同样不跨会话复用：旧会话的累计量会造成误报。
+        self.write_tracker = Arc::new(Mutex::new(WriteTracker::new()));
 
         self.probe = probe(&self.config.session_name);
         info!(
@@ -172,13 +324,15 @@ impl WindowsFileCollector {
         };
         self.session = Some(session);
         self.bridge = Some(bridge);
-        self.dispatcher = Some(tokio::spawn(dispatch_loop(
-            receiver,
-            self.cache.clone(),
-            tracker,
-            self.sink.clone(),
-            self.metrics.clone(),
-        )));
+            self.dispatcher = Some(tokio::spawn(dispatch_loop(
+                receiver,
+                self.cache.clone(),
+                self.write_tracker.clone(),
+                tracker,
+                self.sink.clone(),
+                self.metrics.clone(),
+                self.config.excluded_paths.clone(),
+            )));
         self.state = CollectorState::Running;
 
         info!(
@@ -192,7 +346,7 @@ impl WindowsFileCollector {
     }
 
     /// 停止采集：关闭会话 → 关闭桥接 → 等待分发排空。
-    pub async fn stop_collector(&mut self) -> USPResult<()> {
+    pub async fn stop_collector(&mut self) -> AEGIRNResult<()> {
         if self.state == CollectorState::Stopped {
             return Ok(());
         }
@@ -213,7 +367,7 @@ impl WindowsFileCollector {
                     result = Err(error);
                 }
                 Err(join_error) => {
-                    result = Err(USPError::Internal(format!(
+                    result = Err(AEGIRNError::Internal(format!(
                         "file ETW session stop task failed: {join_error}"
                     )));
                 }
@@ -231,13 +385,13 @@ impl WindowsFileCollector {
                 Ok(Ok(())) => {}
                 Ok(Err(join_error)) => {
                     error!(%join_error, "file collector dispatcher terminated abnormally");
-                    result = Err(USPError::Internal(
+                    result = Err(AEGIRNError::Internal(
                         "file collector dispatcher terminated abnormally".to_string(),
                     ));
                 }
                 Err(_) => {
                     error!("file collector dispatcher drain timed out");
-                    result = Err(USPError::Timeout);
+                    result = Err(AEGIRNError::Timeout);
                 }
             }
         }
@@ -300,11 +454,11 @@ impl Module for WindowsFileCollector {
         "collector-file"
     }
 
-    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()> {
+    async fn start(&mut self, ctx: &ModuleContext) -> AEGIRNResult<()> {
         self.start_with_device(ctx.device_id).await
     }
 
-    async fn stop(&mut self) -> USPResult<()> {
+    async fn stop(&mut self) -> AEGIRNResult<()> {
         self.stop_collector().await
     }
 
@@ -319,10 +473,14 @@ impl Module for WindowsFileCollector {
 async fn dispatch_loop(
     mut receiver: Receiver<FileSignal>,
     cache: Arc<Mutex<FilePathCache>>,
+    write_tracker: Arc<Mutex<WriteTracker>>,
     tracker: Option<Arc<Mutex<InstanceTracker>>>,
     sink: Arc<dyn ResolvedFileEventSink>,
     metrics: Arc<FileCollectorMetrics>,
+    excluded_paths: Vec<String>,
 ) {
+    // 路径黑名单：统一转小写，前缀匹配时忽略大小写。
+    let excluded_lower: Vec<String> = excluded_paths.iter().map(|p| p.to_lowercase()).collect();
     // 背压丢弃日志节流：高负载下每个丢弃事件一条 WARN 会在数分钟内写出数百 MB 日志。
     // 首条立即记录，之后每 10 秒汇总一次累计计数，保留可观测性同时避免日志爆炸。
     let mut drop_log_count: u64 = 0;
@@ -353,6 +511,60 @@ async fn dispatch_loop(
         }
         if !resolved.process.is_matched() {
             FileCollectorMetrics::inc(&metrics.process_unmatched);
+        }
+
+        // 路径黑名单过滤：命中即丢弃，不进入 pipeline。
+        if let Some(path) = resolved.path.as_deref() {
+            let path_lower = path.to_lowercase();
+            if excluded_lower.iter().any(|prefix| path_lower.starts_with(prefix.as_str())) {
+                FileCollectorMetrics::inc(&metrics.path_filtered);
+                continue;
+            }
+        }
+
+        // 大文件外发与异常写入监控：Write 不逐条落库，只在有界内存状态机中聚合。
+        // 未关联到路径的 Write 无法形成稳定键，此处直接丢弃（已计入 path_unresolved）。
+        if resolved.kind == FileEventKind::Write {
+            if let (Some(path), Some(bytes)) = (resolved.path.as_deref(), resolved.raw.io_size) {
+                let key = (resolved.raw.pid, path.to_string());
+                let generated = {
+                    let mut state = lock(&write_tracker);
+                    state.observe(key, bytes, resolved.raw.recorded_at)
+                };
+                if let Some((mut alert, total)) = generated {
+                    alert.process_instance_id = resolved.process.instance_id();
+                    alert.correlation_id = resolved.process.correlation();
+                    warn!(
+                        pid = alert.pid,
+                        path = %alert.path,
+                        total_bytes = total,
+                        threshold_bytes = alert.threshold_bytes,
+                        window_secs = alert.window_secs,
+                        removable_drive = alert.removable_drive,
+                        "large file write alert: threshold exceeded"
+                    );
+                    match sink.submit_alert(alert).await {
+                        Ok(SubmitOutcome::Accepted) => FileCollectorMetrics::inc(&metrics.submitted),
+                        Ok(SubmitOutcome::Dropped) => {
+                            FileCollectorMetrics::inc(&metrics.pipeline_dropped);
+                            warn!("large file write alert dropped by pipeline backpressure");
+                        }
+                        Ok(SubmitOutcome::ProtectionFailed) => {
+                            FileCollectorMetrics::inc(&metrics.pipeline_protection_failed);
+                        }
+                        Ok(SubmitOutcome::Closed) => {
+                            FileCollectorMetrics::inc(&metrics.pipeline_closed);
+                            warn!("pipeline closed; file dispatcher stops accepting events");
+                            break;
+                        }
+                        Err(error) => {
+                            FileCollectorMetrics::inc(&metrics.sink_errors);
+                            warn!(code = error.code(), "write alert sink rejected event");
+                        }
+                    }
+                }
+            }
+            continue;
         }
 
         match sink.submit(resolved).await {
@@ -452,8 +664,9 @@ fn attribute(
     let Some(tracker) = tracker.as_ref() else {
         return ProcessAttribution::Unmatched;
     };
-    let guard = lock(tracker);
-    let resolution = guard.resolve_pid(raw.pid, raw.event_time());
+    let mut guard = lock(tracker);
+    let resolution =
+        guard.resolve_or_adopt(raw.pid, raw.event_time(), crate::paths::process_identity);
     if resolution.mismatched {
         return ProcessAttribution::Mismatch;
     }
@@ -477,7 +690,7 @@ fn lock<T>(mutex: &Arc<Mutex<T>>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn describe(error: &USPError) -> String {
+fn describe(error: &AEGIRNError) -> String {
     let text = format!("{}: {}", error.code(), error);
     text.chars().take(300).collect()
 }
@@ -516,7 +729,7 @@ mod tests {
 
     #[async_trait]
     impl ResolvedFileEventSink for CountingSink {
-        async fn submit(&self, event: ResolvedFileEvent) -> USPResult<SubmitOutcome> {
+        async fn submit(&self, event: ResolvedFileEvent) -> AEGIRNResult<SubmitOutcome> {
             self.accepted.fetch_add(1, Ordering::SeqCst);
             self.paths
                 .lock()
@@ -584,7 +797,7 @@ mod tests {
     /// 共享追踪表时，文件事件关联到与进程事件相同的实例标识。
     #[tokio::test]
     async fn dispatcher_resolves_process_instances_from_the_shared_tracker() {
-        use usp_collector_core::{ProcessEventKind, RawProcessEvent};
+        use aegirn_collector_core::{ProcessEventKind, RawProcessEvent};
 
         let (bridge, receiver) = channel::<FileSignal>(32);
         let cache = Arc::new(Mutex::new(FilePathCache::new(64, 120)));
@@ -621,9 +834,11 @@ mod tests {
         let handle = tokio::spawn(dispatch_loop(
             receiver,
             cache.clone(),
+            Arc::new(Mutex::new(WriteTracker::new())),
             Some(tracker),
             sink.clone(),
             metrics.clone(),
+            Vec::new(),
         ));
 
         assert_eq!(
@@ -632,22 +847,74 @@ mod tests {
                 10,
                 Some(r"C:\Temp\a.txt")
             ))),
-            usp_collector_core::BridgeOffer::Accepted
+            aegirn_collector_core::BridgeOffer::Accepted
         );
         assert_eq!(
             bridge.try_offer(FileSignal::Event(raw(FileEventKind::Write, 10, None))),
-            usp_collector_core::BridgeOffer::Accepted
+            aegirn_collector_core::BridgeOffer::Accepted
         );
         drop(bridge);
         handle.await.unwrap();
 
-        assert_eq!(sink.accepted.load(Ordering::SeqCst), 2);
+        // Create 逐条提交；Write 进入聚合状态机，不再逐条落库。
+        assert_eq!(sink.accepted.load(Ordering::SeqCst), 1);
         let rows = paths.lock().unwrap();
         assert_eq!(rows[0].0, r"C:\Temp\a.txt");
-        assert_eq!(rows[1].0, r"C:\Temp\a.txt", "写入事件必须关联到路径");
-        assert_eq!(metrics.snapshot(None).submitted, 2);
+        assert_eq!(metrics.snapshot(None).submitted, 1);
         assert_eq!(metrics.snapshot(None).path_unresolved, 0);
         assert_eq!(metrics.snapshot(None).process_unmatched, 0);
+    }
+
+    #[test]
+    fn write_tracker_accumulates_within_window_and_resets_after_it() {
+        let mut tracker = WriteTracker::new();
+        let base = Utc::now();
+        let key = (42, r"C:\Temp\a.bin".to_string());
+        assert!(tracker.observe(key.clone(), 30 * 1024 * 1024, base).is_none());
+        assert!(
+            tracker
+                .observe(key.clone(), 21 * 1024 * 1024, base + chrono::Duration::seconds(30))
+                .is_some()
+        );
+        assert!(tracker.entries.is_empty(), "触发后必须清空该键");
+        assert_eq!(tracker.alerts_emitted, 1);
+
+        // 超过窗口：累计值重置为本次写入，不继承旧值。
+        assert!(
+            tracker
+                .observe(key.clone(), 40 * 1024 * 1024, base + chrono::Duration::seconds(61))
+                .is_none()
+        );
+        assert!(
+            tracker
+                .observe(key.clone(), 10 * 1024 * 1024, base + chrono::Duration::seconds(70))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn write_tracker_uses_lower_threshold_on_removable_drives() {
+        let mut tracker = WriteTracker::new();
+        let at = Utc::now();
+        let removable = (7, r"E:\backup.tar".to_string());
+        let fixed = (7, r"D:\backup.tar".to_string());
+        assert_eq!(WriteTracker::threshold_for(&removable.1), REMOVABLE_WRITE_THRESHOLD_BYTES);
+        assert_eq!(WriteTracker::threshold_for(&fixed.1), WRITE_THRESHOLD_BYTES);
+        assert!(tracker.observe(removable, 11 * 1024 * 1024, at).is_some());
+        assert!(tracker.observe(fixed, 11 * 1024 * 1024, at).is_none());
+        assert!(tracker.observe((8, r"\\server\share\f.bin".into()), 11 * 1024 * 1024, at).is_none());
+    }
+
+    #[test]
+    fn write_tracker_is_bounded_at_capacity() {
+        let mut tracker = WriteTracker::new();
+        let at = Utc::now();
+        for index in 0..WRITE_TRACKER_CAPACITY + 5 {
+            let key = (100, format!(r"C:\Temp\{index}.bin"));
+            assert!(tracker.observe(key, 1, at).is_none());
+        }
+        assert_eq!(tracker.entries.len(), WRITE_TRACKER_CAPACITY);
+        assert_eq!(tracker.entries_evicted, 5);
     }
 
     /// 名称观测信号只更新关联缓存，不产生事件（避免与 Rename/Delete 重复记账）。
@@ -663,9 +930,11 @@ mod tests {
         let handle = tokio::spawn(dispatch_loop(
             receiver,
             cache.clone(),
+            Arc::new(Mutex::new(WriteTracker::new())),
             None,
             sink.clone(),
             metrics.clone(),
+            Vec::new(),
         ));
         let at = RawFileEvent::truncate_to_micros(Utc::now());
         assert_eq!(
@@ -675,14 +944,14 @@ mod tests {
                 path: r"C:\Temp\b.txt".to_string(),
                 at,
             }),
-            usp_collector_core::BridgeOffer::Accepted
+            aegirn_collector_core::BridgeOffer::Accepted
         );
         // 只有文件键可用的读事件（例如句柄对象缺失），应通过文件键命中路径。
         let mut read = raw(FileEventKind::Read, 99, None);
         read.file_key = Some(7);
         assert_eq!(
             bridge.try_offer(FileSignal::Event(read)),
-            usp_collector_core::BridgeOffer::Accepted
+            aegirn_collector_core::BridgeOffer::Accepted
         );
         drop(bridge);
         handle.await.unwrap();

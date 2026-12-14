@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use tracing::{error, info};
-use usp_collector_core::{
+use aegirn_collector_core::{
     file_fields, BridgeOffer, FileCollectorMetrics, FileEventBridge, FileEventKind, FileSignal,
     RawFileEvent,
 };
@@ -19,9 +19,9 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::System::Diagnostics::Etw::EVENT_RECORD;
 
 use crate::constants::{
-    EVENT_FILE_CLOSE, EVENT_FILE_CREATE, EVENT_FILE_CREATE_NEW_FILE, EVENT_FILE_DELETE_PATH,
-    EVENT_FILE_NAME_CREATE, EVENT_FILE_NAME_DELETE, EVENT_FILE_READ, EVENT_FILE_RENAME_PATH,
-    EVENT_FILE_WRITE, KERNEL_FILE_PROVIDER,
+    EVENT_FILE_CLEANUP, EVENT_FILE_CLOSE, EVENT_FILE_CREATE, EVENT_FILE_CREATE_NEW_FILE,
+    EVENT_FILE_DELETE_PATH, EVENT_FILE_NAME_CREATE, EVENT_FILE_NAME_DELETE, EVENT_FILE_READ,
+    EVENT_FILE_RENAME_PATH, EVENT_FILE_WRITE, KERNEL_FILE_PROVIDER,
 };
 use crate::etw::RecordSink;
 use crate::{paths, tdh, time};
@@ -36,6 +36,10 @@ pub(crate) enum Decoded {
 }
 
 /// 事件 ID → 分类。未列出的 ID 返回 `None`（忽略）。
+///
+/// `EVENT_FILE_CLOSE`（14）刻意返回 `None`：Close 是高频句柄关闭信号，
+/// 实测占 File 事件总量 90% 以上，且对安全分析无独立价值。
+/// 即使 ETW 关键字掩码重新包含 `FILE_KEYWORD_FILEIO`(0x20)，此处仍会拦截。
 pub(crate) fn classify(event_id: u16) -> Option<Decoded> {
     match event_id {
         EVENT_FILE_NAME_CREATE | EVENT_FILE_NAME_DELETE => Some(Decoded::NameOnly),
@@ -45,7 +49,8 @@ pub(crate) fn classify(event_id: u16) -> Option<Decoded> {
         EVENT_FILE_WRITE => Some(Decoded::Event(FileEventKind::Write)),
         EVENT_FILE_RENAME_PATH => Some(Decoded::Event(FileEventKind::Rename)),
         EVENT_FILE_DELETE_PATH => Some(Decoded::Event(FileEventKind::Delete)),
-        EVENT_FILE_CLOSE => Some(Decoded::Event(FileEventKind::Close)),
+        // Close(14) / Cleanup(13)：高频句柄生命周期信号，不生成业务事件。
+        EVENT_FILE_CLOSE | EVENT_FILE_CLEANUP => None,
         _ => None,
     }
 }
@@ -89,13 +94,17 @@ impl FileCallbackContext {
     }
 }
 
-/// 高频 `Read`/`Write` 是否应按配置跳过。
+/// 高频 I/O 是否应按配置逐条跳过。
 ///
 /// 关键字掩码**不能**可靠排除这两类事件：它们同时受 `FILEIO`（0x20）门控，
-/// 而 `FILEIO` 还覆盖 `Cleanup`/`Close` 等必需事件。因此开关落在解码层，
-/// 跳过数计入 `read_write_skipped`（有意过滤，不计为丢失）。
+/// 而 `FILEIO` 还覆盖 `Cleanup`/`Close` 等必需事件。因此开关落在解码层。
+///
+/// `Write` **永不在此处跳过**：它是大文件外发与异常写入监控的输入，分发层会把
+/// 同一 `(pid, path)` 的写入量在内存中聚合，仅在超过阈值时上报一条告警。
+/// 只有 `Read` 受 `include_read_write` 控制，跳过数计入 `read_write_skipped`
+/// （有意过滤，不计为丢失）。
 pub(crate) fn is_suppressed(kind: FileEventKind, include_read_write: bool) -> bool {
-    kind.is_io() && !include_read_write
+    kind == FileEventKind::Read && !include_read_write
 }
 
 impl RecordSink for FileCallbackContext {
@@ -267,7 +276,9 @@ mod tests {
         assert_eq!(classify(16), Some(Decoded::Event(FileEventKind::Write)));
         assert_eq!(classify(27), Some(Decoded::Event(FileEventKind::Rename)));
         assert_eq!(classify(26), Some(Decoded::Event(FileEventKind::Delete)));
-        assert_eq!(classify(14), Some(Decoded::Event(FileEventKind::Close)));
+        // Close(14) / Cleanup(13)：高频句柄生命周期信号，刻意不生成业务事件。
+        assert_eq!(classify(14), None);
+        assert_eq!(classify(13), None);
     }
 
     #[test]
@@ -298,9 +309,9 @@ mod tests {
 
     #[test]
     fn read_write_suppression_follows_the_config_switch() {
-        // 默认关闭：Read/Write 必须在解码层被跳过（关键字掩码挡不住它们）。
+        // 默认关闭：Read 在解码层被跳过；Write 必须保留以驱动大文件聚合监控。
         assert!(is_suppressed(FileEventKind::Read, false));
-        assert!(is_suppressed(FileEventKind::Write, false));
+        assert!(!is_suppressed(FileEventKind::Write, false));
         assert!(!is_suppressed(FileEventKind::Read, true));
         assert!(!is_suppressed(FileEventKind::Write, true));
         // 其余事件类型不受开关影响。

@@ -1,7 +1,7 @@
 //! 文件事件标准化：`ResolvedFileEvent` → `UnifiedEvent`（阶段 3 / M2-C）。
 //!
 //! 设计要点（与 M1 保持一致，避免两套语义）：
-//! - **复用** 既有 `usp_event_model::FilePayload`，只填充 M2 追加的可选字段；
+//! - **复用** 既有 `aegirn_event_model::FilePayload`，只填充 M2 追加的可选字段；
 //! - 事件 ID 由「设备 + 来源 + 操作 + PID + 事件时间 + 文件对象/路径」确定性派生，
 //!   重复投递与 WAL 重放得到同一 `event_id`，由数据库 `INSERT IGNORE` 幂等吸收；
 //! - 时间截断到微秒，与 `DATETIME(6)` 和查询接口校验一致；
@@ -10,8 +10,8 @@
 //! - `size` / `file_attributes` 是本数据源**结构性不可得**的字段，始终进入 `completeness`。
 
 use chrono::{DateTime, Utc};
-use usp_app_common::{CorrelationId, DeviceId, InstanceId, USPError, USPResult};
-use usp_event_model::{
+use aegirn_app_common::{CorrelationId, DeviceId, InstanceId, AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{
     EventType, FileCollectorMetadata, FilePayload, Severity, UnifiedEvent,
 };
 use uuid::Uuid;
@@ -116,6 +116,11 @@ impl FileEventNormalizer {
         }
     }
 
+    /// 生成告警事件所用的设备标识（与文件事件保持一致）。
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
     /// 稳定事件 ID。输入相同必然得到相同 UUID。
     pub fn event_id(
         device_id: DeviceId,
@@ -126,7 +131,7 @@ impl FileEventNormalizer {
         path: Option<&str>,
     ) -> Uuid {
         let name = format!(
-            "usp/file-event/{}/{}/{}/{}/{}/{}",
+            "aegirn/file-event/{}/{}/{}/{}/{}/{}",
             device_id,
             kind.as_str(),
             pid,
@@ -138,9 +143,9 @@ impl FileEventNormalizer {
     }
 
     /// 构造统一事件。
-    pub fn build(&self, resolved: &ResolvedFileEvent) -> USPResult<UnifiedEvent> {
+    pub fn build(&self, resolved: &ResolvedFileEvent) -> AEGIRNResult<UnifiedEvent> {
         if resolved.raw.kind != resolved.kind {
-            return Err(USPError::InvalidInput(
+            return Err(AEGIRNError::InvalidInput(
                 "resolved file event kind does not match its raw event".to_string(),
             ));
         }
@@ -163,7 +168,7 @@ impl FileEventNormalizer {
             self.source,
             Severity::Info,
             serde_json::to_value(&payload).map_err(|error| {
-                USPError::Internal(format!("file payload serialization failed: {error}"))
+                AEGIRNError::Internal(format!("file payload serialization failed: {error}"))
             })?,
         );
         event.event_id = event_id;
@@ -249,7 +254,7 @@ fn push(list: &mut Vec<&'static str>, field: &'static str) {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use usp_event_model::{FileOperation, FilePayload};
+    use aegirn_event_model::{FileOperation, FilePayload};
 
     fn raw(kind: FileEventKind, with_path: bool) -> RawFileEvent {
         RawFileEvent {
