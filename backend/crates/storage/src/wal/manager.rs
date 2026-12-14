@@ -15,9 +15,9 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tokio::task::spawn_blocking;
 use tracing::{error, info, warn};
-use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
-use usp_app_common::{USPError, USPResult};
-use usp_event_model::UnifiedEvent;
+use aegirn_app_common::metrics::{LatencyHistogram, LatencySnapshot};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_event_model::UnifiedEvent;
 
 use super::config::{FlushPolicy, WalConfig, WalStatus};
 use super::error::WalError;
@@ -114,12 +114,12 @@ struct WalInner {
 }
 
 impl WalInner {
-    fn require_writable(&self) -> USPResult<()> {
+    fn require_writable(&self) -> AEGIRNResult<()> {
         if self.closed {
             return Err(WalError::Closed.into());
         }
         if self.status == WalStatus::Failed {
-            return Err(USPError::Database("WAL requires recovery".to_string()));
+            return Err(AEGIRNError::Database("WAL requires recovery".to_string()));
         }
         Ok(())
     }
@@ -212,7 +212,7 @@ pub struct WalManager {
 impl WalManager {
     /// 打开 WAL：执行恢复扫描，创建新 Segment 继续写入。
     /// 恢复报告由调用方处理（重放未确认事件）。
-    pub fn open(config: WalConfig) -> USPResult<(Self, RecoveryReport)> {
+    pub fn open(config: WalConfig) -> AEGIRNResult<(Self, RecoveryReport)> {
         config.validate()?;
         std::fs::create_dir_all(&config.dir).map_err(|source| WalError::Io {
             path: config.dir.clone(),
@@ -236,7 +236,7 @@ impl WalManager {
 
         let (scans, mut report) = recover(&config.dir, config.max_record_payload)?;
         if report.status == WalStatus::Failed {
-            return Err(USPError::Database(format!(
+            return Err(AEGIRNError::Database(format!(
                 "wal open failed: {:?}",
                 report.corruptions
             )));
@@ -316,21 +316,21 @@ impl WalManager {
     /// 追加事件。按刷盘策略执行；返回（持久化边界, 分配的全局 sequence）。
     /// 调用方必须在 MySQL 提交成功后用该 sequence 调用 ack。
     /// 配额/磁盘不足时返回明确错误，不虚报成功。
-    pub async fn append(&self, event: &UnifiedEvent) -> USPResult<(Durability, u64)> {
+    pub async fn append(&self, event: &UnifiedEvent) -> AEGIRNResult<(Durability, u64)> {
         self.append_batch(std::slice::from_ref(event)).await
     }
 
     /// Append in sequence order and return the sequence of the last event.
-    pub async fn append_batch(&self, events: &[UnifiedEvent]) -> USPResult<(Durability, u64)> {
+    pub async fn append_batch(&self, events: &[UnifiedEvent]) -> AEGIRNResult<(Durability, u64)> {
         let this = self.clone();
         let events = events.to_vec();
         let start = Instant::now();
         let result = spawn_blocking(move || this.append_events(events)).await;
         self.operations.append_latency.record(start.elapsed());
-        result.map_err(|e| USPError::Database(format!("wal append task failed: {e}")))?
+        result.map_err(|e| AEGIRNError::Database(format!("wal append task failed: {e}")))?
     }
 
-    fn append_events(&self, events: Vec<UnifiedEvent>) -> USPResult<(Durability, u64)> {
+    fn append_events(&self, events: Vec<UnifiedEvent>) -> AEGIRNResult<(Durability, u64)> {
         if events.is_empty() {
             return Ok((Durability::Buffered, 0));
         }
@@ -381,7 +381,7 @@ impl WalManager {
         encoded: &[u8],
         last_seq: u64,
         force_sync: bool,
-    ) -> USPResult<Durability> {
+    ) -> AEGIRNResult<Durability> {
         let policy = inner.config.flush.clone();
         let mut level = Durability::Buffered;
 
@@ -437,7 +437,7 @@ impl WalManager {
     }
 
     /// 显式刷盘。
-    pub async fn flush(&self) -> USPResult<Durability> {
+    pub async fn flush(&self) -> AEGIRNResult<Durability> {
         let this = self.clone();
         spawn_blocking(move || {
             let mut inner = this.inner.lock().map_err(|_| poisoned())?;
@@ -447,28 +447,28 @@ impl WalManager {
             Ok(inner.do_sync()?)
         })
         .await
-        .map_err(|e| USPError::Database(format!("wal flush task failed: {e}")))?
+        .map_err(|e| AEGIRNError::Database(format!("wal flush task failed: {e}")))?
     }
 
     /// Confirm one committed event. Events behind a gap stay replayable.
-    pub async fn ack(&self, sequence: u64) -> USPResult<Durability> {
+    pub async fn ack(&self, sequence: u64) -> AEGIRNResult<Durability> {
         self.confirm(sequence, sequence).await
     }
 
     /// Confirm a prefix whose events have all been committed by the caller.
-    pub async fn ack_prefix(&self, sequence: u64) -> USPResult<Durability> {
+    pub async fn ack_prefix(&self, sequence: u64) -> AEGIRNResult<Durability> {
         self.confirm(0, sequence).await
     }
 
     /// Mark only the events in this committed batch. Earlier gaps remain replayable.
-    pub(crate) async fn ack_batch(&self, first: u64, last: u64) -> USPResult<Durability> {
+    pub(crate) async fn ack_batch(&self, first: u64, last: u64) -> AEGIRNResult<Durability> {
         if first == 0 || first > last {
-            return Err(USPError::InvalidInput("invalid WAL batch range".into()));
+            return Err(AEGIRNError::InvalidInput("invalid WAL batch range".into()));
         }
         self.confirm(first, last).await
     }
 
-    async fn confirm(&self, first: u64, sequence: u64) -> USPResult<Durability> {
+    async fn confirm(&self, first: u64, sequence: u64) -> AEGIRNResult<Durability> {
         let this = self.clone();
         let started = Instant::now();
         let result = spawn_blocking(move || {
@@ -478,7 +478,7 @@ impl WalManager {
                 return Ok(Durability::Buffered);
             }
             if !inner.pending.contains_key(&sequence) {
-                return Err(USPError::InvalidInput(
+                return Err(AEGIRNError::InvalidInput(
                     "unknown WAL event sequence".to_string(),
                 ));
             }
@@ -508,7 +508,7 @@ impl WalManager {
             Ok(Durability::Synced)
         })
         .await
-        .map_err(|e| USPError::Database(format!("wal ack task failed: {e}")))?;
+        .map_err(|e| AEGIRNError::Database(format!("wal ack task failed: {e}")))?;
         // 只统计真实到达 WAL 的确认（含无进展的提早返回，它们是幂等重试）。
         self.operations.ack_latency.record(started.elapsed());
         result
@@ -529,7 +529,7 @@ impl WalManager {
     }
 
     /// Measure actual files without holding the WAL append lock during directory I/O.
-    pub fn space_usage(&self) -> USPResult<WalSpaceUsage> {
+    pub fn space_usage(&self) -> AEGIRNResult<WalSpaceUsage> {
         let (config, current_path) = {
             let inner = self.inner.lock().map_err(|_| poisoned())?;
             (
@@ -583,7 +583,7 @@ impl WalManager {
         Some(metrics)
     }
 
-    pub fn complete_recovery(&self) -> USPResult<()> {
+    pub fn complete_recovery(&self) -> AEGIRNResult<()> {
         let mut inner = self.inner.lock().map_err(|_| poisoned())?;
         if inner.status == WalStatus::Recovering && inner.acked_sequence >= inner.recovery_through {
             inner.status = WalStatus::Healthy;
@@ -593,7 +593,7 @@ impl WalManager {
 
     /// 回收已确认 Segment：段内最大 sequence ≤ acked_sequence 才删除。
     /// 未确认段绝不删除。返回删除的段数。
-    pub async fn recycle_confirmed(&self) -> USPResult<usize> {
+    pub async fn recycle_confirmed(&self) -> AEGIRNResult<usize> {
         let this = self.clone();
         spawn_blocking(move || {
             let mut inner = this.inner.lock().map_err(|_| poisoned())?;
@@ -630,11 +630,11 @@ impl WalManager {
             Ok(removed)
         })
         .await
-        .map_err(|e| USPError::Database(format!("wal recycle task failed: {e}")))?
+        .map_err(|e| AEGIRNError::Database(format!("wal recycle task failed: {e}")))?
     }
 
     /// 优雅关闭：停止接收 + 最终刷盘。
-    pub async fn shutdown(&self) -> USPResult<()> {
+    pub async fn shutdown(&self) -> AEGIRNResult<()> {
         let this = self.clone();
         spawn_blocking(move || {
             let mut inner = this.inner.lock().map_err(|_| poisoned())?;
@@ -649,7 +649,7 @@ impl WalManager {
             Ok(())
         })
         .await
-        .map_err(|e| USPError::Database(format!("wal shutdown task failed: {e}")))?
+        .map_err(|e| AEGIRNError::Database(format!("wal shutdown task failed: {e}")))?
     }
 
     /// 恢复报告重放辅助：把事件编码为可重放列表（供上层 BatchWriter 消费）。
@@ -742,8 +742,8 @@ fn check_space(inner: &WalInner) -> Result<(), WalError> {
     Ok(())
 }
 
-fn poisoned() -> USPError {
-    USPError::Database("wal mutex poisoned".to_string())
+fn poisoned() -> AEGIRNError {
+    AEGIRNError::Database("wal mutex poisoned".to_string())
 }
 
 #[cfg(test)]
@@ -752,8 +752,8 @@ mod tests {
     use crate::wal::config::FlushPolicy;
     use chrono::Utc;
 
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity};
 
     fn sample_event() -> UnifiedEvent {
         UnifiedEvent::new(
@@ -978,7 +978,7 @@ mod tests {
         wal.shutdown().await.unwrap(); // 幂等
         assert!(matches!(
             wal.append(&sample_event()).await,
-            Err(usp_app_common::USPError::Database(msg)) if msg.contains("closed")
+            Err(aegirn_app_common::AEGIRNError::Database(msg)) if msg.contains("closed")
         ));
     }
 

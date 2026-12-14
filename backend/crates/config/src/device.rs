@@ -14,7 +14,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use usp_app_common::{DeviceId, USPError, USPResult};
+use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
 use uuid::Uuid;
 
 /// 相对于数据根目录的设备标识文件路径。
@@ -26,11 +26,11 @@ pub fn device_id_path(data_root: &Path) -> PathBuf {
 }
 
 /// 读取或创建设备标识。
-pub fn load_or_create_device_id(data_root: &Path) -> USPResult<DeviceId> {
+pub fn load_or_create_device_id(data_root: &Path) -> AEGIRNResult<DeviceId> {
     let path = device_id_path(data_root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
-            USPError::Config(format!(
+            AEGIRNError::Config(format!(
                 "cannot create device id directory {}: {error}",
                 parent.display()
             ))
@@ -40,23 +40,23 @@ pub fn load_or_create_device_id(data_root: &Path) -> USPResult<DeviceId> {
     match std::fs::read_to_string(&path) {
         Ok(text) => parse_device_id(&text, &path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => create_device_id(&path),
-        Err(error) => Err(USPError::Config(format!(
+        Err(error) => Err(AEGIRNError::Config(format!(
             "cannot read device id file {}: {error}",
             path.display()
         ))),
     }
 }
 
-fn parse_device_id(text: &str, path: &Path) -> USPResult<DeviceId> {
+fn parse_device_id(text: &str, path: &Path) -> AEGIRNResult<DeviceId> {
     let trimmed = text.trim();
     let uuid = Uuid::parse_str(trimmed).map_err(|error| {
-        USPError::Config(format!(
+        AEGIRNError::Config(format!(
             "device id file {} contains an invalid UUID ({error}); delete the file to regenerate (events already stored keep their previous device id)",
             path.display()
         ))
     })?;
     if uuid.is_nil() {
-        return Err(USPError::Config(format!(
+        return Err(AEGIRNError::Config(format!(
             "device id file {} contains the nil UUID",
             path.display()
         )));
@@ -64,7 +64,7 @@ fn parse_device_id(text: &str, path: &Path) -> USPResult<DeviceId> {
     Ok(DeviceId::from_uuid(uuid))
 }
 
-fn create_device_id(path: &Path) -> USPResult<DeviceId> {
+fn create_device_id(path: &Path) -> AEGIRNResult<DeviceId> {
     let device = DeviceId::new();
     // create_new：并发启动时只有一个进程能创建成功，另一个读取既有值。
     match std::fs::OpenOptions::new()
@@ -75,7 +75,7 @@ fn create_device_id(path: &Path) -> USPResult<DeviceId> {
         Ok(mut file) => {
             let content = format!("{}\n", device);
             file.write_all(content.as_bytes()).map_err(|error| {
-                USPError::Config(format!(
+                AEGIRNError::Config(format!(
                     "cannot write device id file {}: {error}",
                     path.display()
                 ))
@@ -85,14 +85,14 @@ fn create_device_id(path: &Path) -> USPResult<DeviceId> {
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             let text = std::fs::read_to_string(path).map_err(|read_error| {
-                USPError::Config(format!(
+                AEGIRNError::Config(format!(
                     "device id file {} appeared concurrently but cannot be read: {read_error}",
                     path.display()
                 ))
             })?;
             parse_device_id(&text, path)
         }
-        Err(error) => Err(USPError::Config(format!(
+        Err(error) => Err(AEGIRNError::Config(format!(
             "cannot create device id file {}: {error}",
             path.display()
         ))),

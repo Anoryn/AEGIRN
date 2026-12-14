@@ -1,5 +1,5 @@
 [package]
-name = "usp-app"
+name = "aegirn-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,27 +7,29 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "usp-service"
+name = "aegirn-service"
 path = "src/main.rs"
 
 [dependencies]
-usp-app-common.workspace = true
-usp-app-core.workspace = true
-usp-app-api.workspace = true
-usp-auth.workspace = true
-usp-config.workspace = true
-usp-diagnostics.workspace = true
-usp-storage.workspace = true
-usp-event-pipeline.workspace = true
-usp-event-model.workspace = true
-usp-collector-core.workspace = true
-usp-collector-windows.workspace = true
+aegirn-app-common.workspace = true
+aegirn-app-core.workspace = true
+aegirn-app-api.workspace = true
+aegirn-auth.workspace = true
+aegirn-config.workspace = true
+aegirn-diagnostics.workspace = true
+aegirn-storage.workspace = true
+aegirn-event-pipeline.workspace = true
+aegirn-event-model.workspace = true
+aegirn-collector-core.workspace = true
+aegirn-collector-windows.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# Windows 服务生命周期：service_dispatcher + 控制处理器（服务名 AegirnService）。
+# 进程模型：SCM/LocalSystem 常驻后端，桌面端只做 UI。
 windows-service = "0.8"
 
 [dev-dependencies]

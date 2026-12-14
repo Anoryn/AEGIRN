@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use usp_app_common::{CorrelationId, DeviceId, InstanceId};
+use aegirn_app_common::{CorrelationId, DeviceId, InstanceId};
 use uuid::Uuid;
 
 /// 当前事件 schema 版本。新增可选字段时不提升；语义变更时必须提升并在标准化阶段兼容。

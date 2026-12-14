@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tracing::debug;
-use usp_app_common::{USPError, USPResult};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
 
 /// 过滤动作。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,10 +54,7 @@ impl Default for FilterRule {
 }
 
 fn path_of(event: &UnifiedEvent) -> Option<&str> {
-    event
-        .payload
-        .get("path")
-        .and_then(|v| v.as_str())
+    event.payload.get("path").and_then(|v| v.as_str())
 }
 
 impl FilterRule {
@@ -128,14 +125,16 @@ impl Default for FilterConfig {
 }
 
 impl FilterConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         let mut ids = HashSet::new();
         for rule in &self.rules {
             if rule.id.is_empty() {
-                return Err(USPError::Config("filter rule id must not be empty".to_string()));
+                return Err(AEGIRNError::Config(
+                    "filter rule id must not be empty".to_string(),
+                ));
             }
             if !ids.insert(rule.id.clone()) {
-                return Err(USPError::Config(format!(
+                return Err(AEGIRNError::Config(format!(
                     "duplicate filter rule id: {}",
                     rule.id
                 )));
@@ -194,7 +193,7 @@ pub struct FilterEngine {
 }
 
 impl FilterEngine {
-    pub fn new(config: FilterConfig) -> USPResult<Self> {
+    pub fn new(config: FilterConfig) -> AEGIRNResult<Self> {
         config.validate()?;
         Ok(Self {
             config: Arc::new(tokio::sync::RwLock::new(config)),
@@ -203,11 +202,11 @@ impl FilterEngine {
     }
 
     /// 热更新过滤规则（版本必须递增）。
-    pub async fn update(&self, next: FilterConfig) -> USPResult<()> {
+    pub async fn update(&self, next: FilterConfig) -> AEGIRNResult<()> {
         next.validate()?;
         let mut guard = self.config.write().await;
         if next.version <= guard.version {
-            return Err(USPError::Config(format!(
+            return Err(AEGIRNError::Config(format!(
                 "filter config version must increase: current={}, next={}",
                 guard.version, next.version
             )));
@@ -261,10 +260,15 @@ impl FilterEngine {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use usp_app_common::DeviceId;
-    use usp_event_model::Severity;
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::Severity;
 
-    fn event(event_type: EventType, source: &str, severity: Severity, path: Option<&str>) -> UnifiedEvent {
+    fn event(
+        event_type: EventType,
+        source: &str,
+        severity: Severity,
+        path: Option<&str>,
+    ) -> UnifiedEvent {
         let mut payload = serde_json::json!({});
         if let Some(p) = path {
             payload = serde_json::json!({"path": p});
@@ -284,8 +288,14 @@ mod tests {
         let cfg = FilterConfig {
             version: 1,
             rules: vec![
-                FilterRule { id: "r1".into(), ..Default::default() },
-                FilterRule { id: "r1".into(), ..Default::default() },
+                FilterRule {
+                    id: "r1".into(),
+                    ..Default::default()
+                },
+                FilterRule {
+                    id: "r1".into(),
+                    ..Default::default()
+                },
             ],
         };
         assert!(cfg.validate().is_err());
@@ -305,11 +315,15 @@ mod tests {
         let engine = FilterEngine::new(cfg).unwrap();
 
         assert!(matches!(
-            engine.evaluate(&event(EventType::Dns, "test", Severity::Info, None)).await,
+            engine
+                .evaluate(&event(EventType::Dns, "test", Severity::Info, None))
+                .await,
             FilterOutcome::Denied { .. }
         ));
         assert_eq!(
-            engine.evaluate(&event(EventType::Process, "test", Severity::Info, None)).await,
+            engine
+                .evaluate(&event(EventType::Process, "test", Severity::Info, None))
+                .await,
             FilterOutcome::Allow
         );
     }
@@ -327,11 +341,25 @@ mod tests {
         };
         let engine = FilterEngine::new(cfg).unwrap();
         assert!(matches!(
-            engine.evaluate(&event(EventType::Process, "debug.test", Severity::Info, None)).await,
+            engine
+                .evaluate(&event(
+                    EventType::Process,
+                    "debug.test",
+                    Severity::Info,
+                    None
+                ))
+                .await,
             FilterOutcome::Denied { .. }
         ));
         assert_eq!(
-            engine.evaluate(&event(EventType::Process, "etw.kernel", Severity::Info, None)).await,
+            engine
+                .evaluate(&event(
+                    EventType::Process,
+                    "etw.kernel",
+                    Severity::Info,
+                    None
+                ))
+                .await,
             FilterOutcome::Allow
         );
     }
@@ -349,11 +377,15 @@ mod tests {
         };
         let engine = FilterEngine::new(cfg).unwrap();
         assert_eq!(
-            engine.evaluate(&event(EventType::File, "test", Severity::Low, None)).await,
+            engine
+                .evaluate(&event(EventType::File, "test", Severity::Low, None))
+                .await,
             FilterOutcome::Allow
         );
         assert!(matches!(
-            engine.evaluate(&event(EventType::File, "test", Severity::High, None)).await,
+            engine
+                .evaluate(&event(EventType::File, "test", Severity::High, None))
+                .await,
             FilterOutcome::Denied { .. }
         ));
     }
@@ -374,15 +406,36 @@ mod tests {
         let engine = FilterEngine::new(cfg).unwrap();
 
         assert_eq!(
-            engine.evaluate(&event(EventType::File, "test", Severity::Info, Some("C:\\Users\\alice\\doc.txt"))).await,
+            engine
+                .evaluate(&event(
+                    EventType::File,
+                    "test",
+                    Severity::Info,
+                    Some("C:\\Users\\alice\\doc.txt")
+                ))
+                .await,
             FilterOutcome::Allow
         );
         assert!(matches!(
-            engine.evaluate(&event(EventType::File, "test", Severity::Info, Some("C:\\Users\\alice\\Temp\\x.txt"))).await,
+            engine
+                .evaluate(&event(
+                    EventType::File,
+                    "test",
+                    Severity::Info,
+                    Some("C:\\Users\\alice\\Temp\\x.txt")
+                ))
+                .await,
             FilterOutcome::Denied { .. }
         ));
         assert_eq!(
-            engine.evaluate(&event(EventType::File, "test", Severity::Info, Some("D:\\data\\x.txt"))).await,
+            engine
+                .evaluate(&event(
+                    EventType::File,
+                    "test",
+                    Severity::Info,
+                    Some("D:\\data\\x.txt")
+                ))
+                .await,
             FilterOutcome::Allow
         );
     }
@@ -399,8 +452,12 @@ mod tests {
             }],
         };
         let engine = FilterEngine::new(cfg).unwrap();
-        engine.evaluate(&event(EventType::Dns, "test", Severity::Info, None)).await;
-        engine.evaluate(&event(EventType::Process, "test", Severity::Info, None)).await;
+        engine
+            .evaluate(&event(EventType::Dns, "test", Severity::Info, None))
+            .await;
+        engine
+            .evaluate(&event(EventType::Process, "test", Severity::Info, None))
+            .await;
 
         let stats = engine.stats().snapshot();
         assert_eq!(stats.evaluated, 2);
@@ -411,11 +468,20 @@ mod tests {
 
     #[tokio::test]
     async fn hot_update_requires_version_increase() {
-        let cfg = FilterConfig { version: 1, rules: vec![] };
+        let cfg = FilterConfig {
+            version: 1,
+            rules: vec![],
+        };
         let engine = FilterEngine::new(cfg).unwrap();
-        let bad = FilterConfig { version: 1, rules: vec![] };
+        let bad = FilterConfig {
+            version: 1,
+            rules: vec![],
+        };
         assert!(engine.update(bad).await.is_err());
-        let good = FilterConfig { version: 2, rules: vec![] };
+        let good = FilterConfig {
+            version: 2,
+            rules: vec![],
+        };
         assert!(engine.update(good).await.is_ok());
         assert_eq!(engine.version().await, 2);
     }

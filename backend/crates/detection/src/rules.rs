@@ -7,14 +7,15 @@ use std::collections::HashSet;
 
 use chrono::Utc;
 use serde_json::json;
-use usp_event_model::{EventType, UnifiedEvent};
+use aegirn_event_model::{EventType, UnifiedEvent};
 
-use crate::context::{DetectionContext, Observation, ObservationKind};
+use crate::context::{DetectionContext, Observation, ObservationKind, ProcessObservationKind};
 use crate::model::{DetectionRule, RiskLevel, RuleHit, RuleMeta};
 use crate::thresholds::Thresholds;
 
 const NETWORK_TYPES: &[EventType] = &[EventType::Network];
 const DNS_TYPES: &[EventType] = &[EventType::Dns];
+const PROCESS_TYPES: &[EventType] = &[EventType::Process];
 const RULE_VERSION: &str = "1.0.0";
 
 fn base_meta(
@@ -110,6 +111,230 @@ define_rule!(
     RiskLevel::Medium,
     NETWORK_TYPES
 );
+
+define_rule!(
+    ProcParentChildRule,
+    "proc.parent_child_combo",
+    "父子进程路径组合异常",
+    RiskLevel::Low,
+    PROCESS_TYPES
+);
+define_rule!(
+    ProcBurstRule,
+    "proc.burst_children",
+    "父进程短时创建大量子进程",
+    RiskLevel::Medium,
+    PROCESS_TYPES
+);
+define_rule!(
+    ProcAbnormalExitClusterRule,
+    "proc.abnormal_exit_cluster",
+    "同父进程异常退出聚集",
+    RiskLevel::Medium,
+    PROCESS_TYPES
+);
+
+/// 用户可写目录判定（仅用可信路径，不看进程名）。
+/// 依据：落地/释放类恶意行为常把子进程放到用户可写目录，而父进程多来自系统目录；
+/// 单条命中仅为低置信线索，必须结合人工研判。
+fn is_user_writable_path(path: &str) -> bool {
+    let lower = path.replace('/', "\\").to_ascii_lowercase();
+    [
+        "\\users\\",
+        "\\temp\\",
+        "\\appdata\\",
+        "\\downloads\\",
+        "\\programdata\\",
+    ]
+    .iter()
+    .any(|segment| lower.contains(segment))
+}
+
+impl DetectionRule for ProcParentChildRule {
+    fn meta(&self) -> &RuleMeta {
+        &self.meta
+    }
+
+    fn evaluate(&self, event: &UnifiedEvent, ctx: &DetectionContext) -> Vec<RuleHit> {
+        if event.event_type != EventType::Process {
+            return Vec::new();
+        }
+        let observations = ctx.process_observations_for_event(event);
+        let Some(child) = observations
+            .iter()
+            .find(|o| o.kind == ProcessObservationKind::Start)
+        else {
+            return Vec::new();
+        };
+        let Some(parent_id) = child.parent_instance_id else {
+            return Vec::new();
+        };
+        let Some(child_path) = child.image_path.as_deref().filter(|p| !p.is_empty()) else {
+            return Vec::new();
+        };
+        let Some(parent) = ctx.process_start_for_instance(
+            parent_id,
+            event.event_time,
+            Thresholds::PROC_PARENT_CHILD_WINDOW_SECS,
+        ) else {
+            return Vec::new();
+        };
+        let Some(parent_path) = parent.image_path.as_deref().filter(|p| !p.is_empty()) else {
+            return Vec::new();
+        };
+        if !is_user_writable_path(child_path) || is_user_writable_path(parent_path) {
+            return Vec::new();
+        }
+        let evidence = json!({
+            "basis": "parent in non-user-writable path, child in user-writable path",
+            "parent_instance_id": parent_id.to_string(),
+            "child_instance_id": child.instance_id.to_string(),
+            "parent_image_path": parent_path,
+            "child_image_path": child_path,
+            "parent_event_id": parent.event_id.to_string(),
+            "window_secs": Thresholds::PROC_PARENT_CHILD_WINDOW_SECS,
+        });
+        hit(
+            &self.meta,
+            "父进程位于系统路径，子进程位于用户可写路径；仅为低置信线索，需人工研判".to_string(),
+            Thresholds::CONF_PROC_PARENT_CHILD,
+            evidence,
+            vec![parent.event_id, child.event_id],
+            parent.event_time,
+        )
+    }
+}
+
+impl DetectionRule for ProcBurstRule {
+    fn meta(&self) -> &RuleMeta {
+        &self.meta
+    }
+
+    fn evaluate(&self, event: &UnifiedEvent, ctx: &DetectionContext) -> Vec<RuleHit> {
+        if event.event_type != EventType::Process {
+            return Vec::new();
+        }
+        let observations = ctx.process_observations_for_event(event);
+        let Some(start) = observations
+            .iter()
+            .find(|o| o.kind == ProcessObservationKind::Start)
+        else {
+            return Vec::new();
+        };
+        let Some(parent_id) = start.parent_instance_id else {
+            return Vec::new();
+        };
+        let activities = ctx.child_activities(
+            parent_id,
+            event.event_time,
+            Thresholds::PROC_BURST_WINDOW_SECS,
+        );
+        let children: Vec<_> = activities
+            .iter()
+            .filter(|activity| activity.kind == ProcessObservationKind::ParentChild)
+            .collect();
+        let count = children.len();
+        let threshold = Thresholds::PROC_BURST_CHILD_COUNT;
+        // 阈值倍数触发：只在 30/60/90… 时产生一次告警，避免每个新子进程都重复告警；
+        // 相同事件集合再由引擎 dedup_key 抑制。
+        if count < threshold || !count.is_multiple_of(threshold) {
+            return Vec::new();
+        }
+        let distinct: HashSet<_> = children.iter().map(|a| a.child_instance).collect();
+        let samples: Vec<String> = children
+            .iter()
+            .take(8)
+            .map(|a| a.child_instance.to_string())
+            .collect();
+        let evidence = json!({
+            "parent_instance_id": parent_id.to_string(),
+            "window_secs": Thresholds::PROC_BURST_WINDOW_SECS,
+            "child_start_count": count,
+            "distinct_child_instances": distinct.len(),
+            "threshold": threshold,
+            "sample_child_instances": samples,
+        });
+        hit(
+            &self.meta,
+            format!(
+                "{}秒内同一父实例创建 {count} 个子进程，达到阈值 {threshold}；需结合业务场景研判（构建/安装类程序也可能出现）",
+                Thresholds::PROC_BURST_WINDOW_SECS
+            ),
+            Thresholds::CONF_PROC_BURST,
+            evidence,
+            children.iter().map(|a| a.event_id).collect(),
+            children.iter().map(|a| a.event_time).min().unwrap_or(event.event_time),
+        )
+    }
+}
+
+impl DetectionRule for ProcAbnormalExitClusterRule {
+    fn meta(&self) -> &RuleMeta {
+        &self.meta
+    }
+
+    fn evaluate(&self, event: &UnifiedEvent, ctx: &DetectionContext) -> Vec<RuleHit> {
+        if event.event_type != EventType::Process {
+            return Vec::new();
+        }
+        let observations = ctx.process_observations_for_event(event);
+        let Some(exit) = observations
+            .iter()
+            .find(|o| o.kind == ProcessObservationKind::Exit)
+        else {
+            return Vec::new();
+        };
+        // 缺失退出码或退出码为 0 一律不计入异常（缺失 ≠ 恶意）。
+        if exit.abnormal_exit != Some(true) {
+            return Vec::new();
+        }
+        let Some(parent_id) = exit.parent_instance_id else {
+            return Vec::new();
+        };
+        let activities = ctx.child_activities(
+            parent_id,
+            event.event_time,
+            Thresholds::PROC_ABNORMAL_EXIT_WINDOW_SECS,
+        );
+        let abnormal: Vec<_> = activities
+            .iter()
+            .filter(|activity| {
+                activity.kind == ProcessObservationKind::Exit
+                    && activity.abnormal_exit == Some(true)
+            })
+            .collect();
+        let count = abnormal.len();
+        let threshold = Thresholds::PROC_ABNORMAL_EXIT_COUNT;
+        // 与 burst 相同的倍数触发抑制，避免持续重复告警。
+        if count < threshold || !count.is_multiple_of(threshold) {
+            return Vec::new();
+        }
+        let samples: Vec<String> = abnormal
+            .iter()
+            .take(8)
+            .map(|a| a.child_instance.to_string())
+            .collect();
+        let evidence = json!({
+            "parent_instance_id": parent_id.to_string(),
+            "window_secs": Thresholds::PROC_ABNORMAL_EXIT_WINDOW_SECS,
+            "abnormal_exit_count": count,
+            "threshold": threshold,
+            "sample_child_instances": samples,
+            "note": "only exits with present non-zero status counted; missing status ignored",
+        });
+        hit(
+            &self.meta,
+            format!(
+                "{}秒内同一父实例下出现 {count} 个子进程非零退出，达到阈值 {threshold}；需结合退出码与业务研判",
+                Thresholds::PROC_ABNORMAL_EXIT_WINDOW_SECS
+            ),
+            Thresholds::CONF_PROC_EXIT_CLUSTER,
+            evidence,
+            abnormal.iter().map(|a| a.event_id).collect(),
+            abnormal.iter().map(|a| a.event_time).min().unwrap_or(event.event_time),
+        )
+    }
+}
 
 fn hit(
     meta: &RuleMeta,
@@ -390,10 +615,14 @@ impl DetectionRule for QueryThenConnectRule {
                 };
                 dns.iter()
                     .find(|d| {
-                        let delta = current.event_time.signed_duration_since(d.event_time).num_seconds();
+                        let delta = current
+                            .event_time
+                            .signed_duration_since(d.event_time)
+                            .num_seconds();
                         delta >= 0
                             && delta <= lag
-                            && (d.aux_hash == current.value_hash || d.aux_hash2 == current.value_hash)
+                            && (d.aux_hash == current.value_hash
+                                || d.aux_hash2 == current.value_hash)
                     })
                     .map(|d| ((*d).clone(), (*current).clone()))
             }
@@ -403,10 +632,14 @@ impl DetectionRule for QueryThenConnectRule {
                 };
                 net.iter()
                     .find(|n| {
-                        let delta = n.event_time.signed_duration_since(current.event_time).num_seconds();
+                        let delta = n
+                            .event_time
+                            .signed_duration_since(current.event_time)
+                            .num_seconds();
                         delta >= 0
                             && delta <= lag
-                            && (current.aux_hash == n.value_hash || current.aux_hash2 == n.value_hash)
+                            && (current.aux_hash == n.value_hash
+                                || current.aux_hash2 == n.value_hash)
                     })
                     .map(|n| ((*current).clone(), (*n).clone()))
             }
@@ -415,9 +648,18 @@ impl DetectionRule for QueryThenConnectRule {
         let Some((query, connect)) = pair else {
             return Vec::new();
         };
-        let domain = ctx.resolve(event, query.value_hash).unwrap_or("<unknown>").to_string();
-        let ip = ctx.resolve(event, connect.value_hash).unwrap_or("<unknown>").to_string();
-        let lag_seconds = connect.event_time.signed_duration_since(query.event_time).num_seconds();
+        let domain = ctx
+            .resolve(event, query.value_hash)
+            .unwrap_or("<unknown>")
+            .to_string();
+        let ip = ctx
+            .resolve(event, connect.value_hash)
+            .unwrap_or("<unknown>")
+            .to_string();
+        let lag_seconds = connect
+            .event_time
+            .signed_duration_since(query.event_time)
+            .num_seconds();
         let evidence = json!({
             "domain": domain,
             "answer_ip": ip,
@@ -455,16 +697,20 @@ impl DetectionRule for SuspiciousComboRule {
         let unique_ports: HashSet<u16> = net.iter().map(|o| o.remote_port).collect();
 
         let conn_signal = conn_count
-            >= ((Thresholds::NET_HIGH_CONN_RATE as f64 * Thresholds::COMBO_CONN_RATIO).ceil() as usize);
+            >= ((Thresholds::NET_HIGH_CONN_RATE as f64 * Thresholds::COMBO_CONN_RATIO).ceil()
+                as usize);
         let ip_signal = unique_ips.len()
-            >= ((Thresholds::NET_MANY_UNIQUE_IPS as f64 * Thresholds::COMBO_IP_RATIO).ceil() as usize);
+            >= ((Thresholds::NET_MANY_UNIQUE_IPS as f64 * Thresholds::COMBO_IP_RATIO).ceil()
+                as usize);
         let port_signal = unique_ports.len() >= Thresholds::COMBO_PORT_DIVERSITY;
         let signals = usize::from(conn_signal) + usize::from(ip_signal) + usize::from(port_signal);
         if signals < Thresholds::COMBO_MIN_SIGNALS {
             return Vec::new();
         }
-        let conn_target = (Thresholds::NET_HIGH_CONN_RATE as f64 * Thresholds::COMBO_CONN_RATIO).ceil() as usize;
-        let ip_target = (Thresholds::NET_MANY_UNIQUE_IPS as f64 * Thresholds::COMBO_IP_RATIO).ceil() as usize;
+        let conn_target =
+            (Thresholds::NET_HIGH_CONN_RATE as f64 * Thresholds::COMBO_CONN_RATIO).ceil() as usize;
+        let ip_target =
+            (Thresholds::NET_MANY_UNIQUE_IPS as f64 * Thresholds::COMBO_IP_RATIO).ceil() as usize;
         let evidence = json!({
             "window_secs": ctx.config().window_secs,
             "connection_count": conn_count,
@@ -501,5 +747,8 @@ pub fn default_rules() -> Vec<Box<dyn DetectionRule>> {
         Box::new(HighQueryRateRule::new()),
         Box::new(QueryThenConnectRule::new()),
         Box::new(SuspiciousComboRule::new()),
+        Box::new(ProcParentChildRule::new()),
+        Box::new(ProcBurstRule::new()),
+        Box::new(ProcAbnormalExitClusterRule::new()),
     ]
 }

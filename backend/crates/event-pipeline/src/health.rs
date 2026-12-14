@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
+use aegirn_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
-use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
-use usp_app_common::USPResult;
-use usp_event_model::{ConsumeOutcome, EventSink, UnifiedEvent};
+use aegirn_app_common::metrics::{LatencyHistogram, LatencySnapshot};
+use aegirn_app_common::AEGIRNResult;
+use aegirn_event_model::{ConsumeOutcome, EventSink, UnifiedEvent};
 
 use crate::persistence::EventPreprocessor;
 use crate::{
@@ -39,7 +39,7 @@ impl ProcessingSink {
         normalize: NormalizeConfig,
         dedup: DedupConfig,
         next: Arc<dyn EventSink>,
-    ) -> USPResult<Self> {
+    ) -> AEGIRNResult<Self> {
         Ok(Self {
             filter: FilterEngine::new(filter)?,
             normalizer: Normalizer::new(normalize)?,
@@ -57,7 +57,7 @@ impl ProcessingSink {
         filter: FilterConfig,
         normalize: NormalizeConfig,
         dedup: DedupConfig,
-    ) -> USPResult<Self> {
+    ) -> AEGIRNResult<Self> {
         Ok(Self {
             filter: FilterEngine::new(filter)?,
             normalizer: Normalizer::new(normalize)?,
@@ -82,7 +82,7 @@ impl ProcessingSink {
 
 #[async_trait::async_trait]
 impl EventSink for ProcessingSink {
-    async fn consume(&self, event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+    async fn consume(&self, event: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
         self.consume_received(event, Instant::now()).await
     }
 
@@ -90,7 +90,7 @@ impl EventSink for ProcessingSink {
         &self,
         event: UnifiedEvent,
         received_at: Instant,
-    ) -> USPResult<ConsumeOutcome> {
+    ) -> AEGIRNResult<ConsumeOutcome> {
         let start = Instant::now();
         let filter = self.filter.evaluate(&event).await;
         self.filter_latency.record(start.elapsed());
@@ -119,7 +119,7 @@ impl EventSink for ProcessingSink {
 #[async_trait::async_trait]
 impl EventPreprocessor for ProcessingSink {
     /// 过滤 → 规范化 → 去重。返回 `None` 表示有意过滤或重复，不进入持久化。
-    async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+    async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>> {
         let start = Instant::now();
         let filter = self.filter.evaluate(&event).await;
         self.filter_latency.record(start.elapsed());
@@ -150,14 +150,14 @@ impl EventPreprocessor for ProcessingSink {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity};
 
     struct Sink;
 
     #[async_trait::async_trait]
     impl EventSink for Sink {
-        async fn consume(&self, _: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+        async fn consume(&self, _: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
             Ok(ConsumeOutcome::Success)
         }
     }

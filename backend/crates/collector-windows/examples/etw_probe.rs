@@ -4,24 +4,24 @@
 //!
 //! 运行：
 //! ```text
-//! cargo run -p usp-collector-windows --example etw_probe
+//! cargo run -p aegirn-collector-windows --example etw_probe
 //! ```
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use usp_app_common::{DeviceId, USPResult};
-use usp_collector_core::{
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_collector_core::{
     ProcessCollectorConfig, ResolvedEvent, ResolvedEventSink, SubmitOutcome,
 };
-use usp_collector_windows::WindowsProcessCollector;
+use aegirn_collector_windows::WindowsProcessCollector;
 
 struct Printer;
 
 #[async_trait]
 impl ResolvedEventSink for Printer {
-    async fn submit(&self, event: ResolvedEvent) -> USPResult<SubmitOutcome> {
+    async fn submit(&self, event: ResolvedEvent) -> AEGIRNResult<SubmitOutcome> {
         let live_name = event.live.as_ref().and_then(|live| live.process_name.clone());
         println!(
             "kind={} pid={} instance_id={} matched={} name={:?} image_raw={:?} image_path={:?} cmd={:?} sid={:?} session={:?} exit={:?} event_time={} missing={:?}",
@@ -61,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("collector started; launching test child processes");
     for index in 0..3 {
         let status = std::process::Command::new("cmd.exe")
-            .args(["/c", &format!("echo usp-probe-{index}")])
+            .args(["/c", &format!("echo aegirn-probe-{index}")])
             .status()?;
         println!("child #{} exited with {:?}", index, status.code());
         tokio::time::sleep(Duration::from_millis(300)).await;

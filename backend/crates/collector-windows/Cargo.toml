@@ -1,5 +1,5 @@
 [package]
-name = "usp-collector-windows"
+name = "aegirn-collector-windows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,9 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-usp-app-common.workspace = true
-usp-app-core.workspace = true
-usp-collector-core.workspace = true
+aegirn-app-common.workspace = true
+aegirn-app-core.workspace = true
+aegirn-collector-core.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

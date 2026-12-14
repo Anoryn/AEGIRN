@@ -1,18 +1,19 @@
 //! 阶段 4 / M5-FE 监控展示查询端点（只读）。
 //!
-//! 只做协议转换：解析/校验参数 → 调用 `usp_storage` 仓储 → 映射为稳定的 JSON 响应。
+//! 只做协议转换：解析/校验参数 → 调用 `aegirn_storage` 仓储 → 映射为稳定的 JSON 响应。
 //! 所有查询经 `events::event_query` 复用并发闸门与超时；认证/RBAC/审计由路由中间件统一负责。
 
 use axum::extract::{rejection::QueryRejection, Path, Query, State};
 use axum::Json;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use usp_storage::repositories::{
+use aegirn_storage::repositories::{
     alert_breakdown, alert_count, dns_by_status, dns_by_type, dns_count, dns_events_page,
     dns_top_domains, dns_trend, network_by_protocol, network_count, network_events_page,
     network_top_ips, network_top_ports, network_trend, process_instance, process_timeline,
-    processes_page, DnsEventRow, DnsRowFilter, NamedCountRow, NetworkEventRow,
-    NetworkRowFilter, ProcessFilter, ProcessInstanceRow, ProcessStatus, ProcessTimelineRow, TrendRow,
+    processes_page, DnsEventRow, DnsRowFilter, NamedCountRow, NetworkEventRow, NetworkRowFilter,
+    ProcessFilter, ProcessInstanceRow, ProcessRepository, ProcessStatus, ProcessTimelineRow,
+    TrendRow,
 };
 use uuid::Uuid;
 
@@ -33,10 +34,10 @@ fn monitor_deadline(state: &AppState) -> std::time::Duration {
 
 async fn monitor_query<'a, T, F>(
     state: &'a AppState,
-    query: impl FnOnce(&'a usp_storage::Database) -> F,
+    query: impl FnOnce(&'a aegirn_storage::Database) -> F,
 ) -> Result<T, ApiFailure>
 where
-    F: std::future::Future<Output = usp_app_common::USPResult<T>>,
+    F: std::future::Future<Output = aegirn_app_common::AEGIRNResult<T>>,
 {
     event_query_with_deadline(state, monitor_deadline(state), query).await
 }
@@ -54,17 +55,16 @@ pub(crate) struct WindowParams {
     to: Option<DateTime<Utc>>,
 }
 
-fn resolve_window(from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> Result<(DateTime<Utc>, DateTime<Utc>), ApiFailure> {
+fn resolve_window(
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), ApiFailure> {
     let now = Utc::now()
         .with_nanosecond(Utc::now().nanosecond() / 1000 * 1000)
         .unwrap_or_else(Utc::now);
     let end = to.unwrap_or(now);
     let start = from.unwrap_or_else(|| end - DEFAULT_WINDOW);
-    if !valid_time(start)
-        || !valid_time(end)
-        || start >= end
-        || end - start > MAX_WINDOW
-    {
+    if !valid_time(start) || !valid_time(end) || start >= end || end - start > MAX_WINDOW {
         return Err(ApiFailure::invalid(
             "time window must be increasing, microsecond-aligned, and at most seven days",
         ));
@@ -151,7 +151,12 @@ fn parse_limit(value: Option<u16>) -> Result<u16, ApiFailure> {
 fn named(counts: Vec<NamedCountRow>) -> Vec<NamedCount> {
     counts
         .into_iter()
-        .filter_map(|row| row.name.map(|name| NamedCount { name, count: row.cnt }))
+        .filter_map(|row| {
+            row.name.map(|name| NamedCount {
+                name,
+                count: row.cnt,
+            })
+        })
         .collect()
 }
 
@@ -365,7 +370,9 @@ pub(crate) async fn process_list(
     let status = parse_process_status(params.status.as_deref())?;
     let after = parse_cursor(params.after.as_deref())?;
     if after.is_some_and(|(time, _)| time < start || time >= end) {
-        return Err(ApiFailure::invalid("cursor must fall inside the time window"));
+        return Err(ApiFailure::invalid(
+            "cursor must fall inside the time window",
+        ));
     }
 
     let filter = ProcessFilter {
@@ -404,6 +411,12 @@ pub(crate) async fn process_list(
 pub(crate) struct ProcessDetailParams {
     start: Option<DateTime<Utc>>,
     end: Option<DateTime<Utc>>,
+    /// 可选：一并返回有界子孙进程树（默认关闭，保持既有响应不变）。
+    tree: Option<bool>,
+    /// 可选：最大递归深度（默认 6，硬上限 16）。
+    tree_depth: Option<u32>,
+    /// 可选：最大返回节点数（默认 100，硬上限 500）。
+    tree_limit: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -424,10 +437,24 @@ fn timeline_entry(row: &ProcessTimelineRow) -> TimelineEntry {
 }
 
 #[derive(Debug, Serialize)]
+pub(crate) struct ProcessTreeNodeResponse {
+    instance_id: String,
+    parent_instance_id: Option<String>,
+    pid: i64,
+    process_name: String,
+    image_path: Option<String>,
+    create_time: DateTime<Utc>,
+    exit_time: Option<DateTime<Utc>>,
+    depth: u32,
+}
+
+#[derive(Debug, Serialize)]
 pub(crate) struct ProcessDetailResponse {
     #[serde(flatten)]
     summary: ProcessSummaryResponse,
     timeline: Vec<TimelineEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tree: Option<Vec<ProcessTreeNodeResponse>>,
 }
 
 pub(crate) async fn process_detail(
@@ -439,16 +466,51 @@ pub(crate) async fn process_detail(
     let Query(params) =
         params.map_err(|_| ApiFailure::invalid("invalid process detail parameters"))?;
     let (start, end) = resolve_window(params.start, params.end)?;
-    let (row, timeline) = monitor_query(&state, |db| async move {
+    let include_tree = params.tree.unwrap_or(false);
+    let depth = params
+        .tree_depth
+        .unwrap_or(6)
+        .min(aegirn_storage::repositories::MAX_TREE_DEPTH);
+    let limit = params
+        .tree_limit
+        .unwrap_or(100)
+        .min(aegirn_storage::repositories::MAX_TREE_NODES as u32);
+    let (row, timeline, tree) = monitor_query(&state, |db| async move {
         let row = process_instance(db, instance_id, start, end).await?;
         let timeline = process_timeline(db, instance_id, start, end).await?;
-        Ok((row, timeline))
+        let tree = if include_tree {
+            ProcessRepository::descendants(
+                db,
+                aegirn_app_common::InstanceId::from_uuid(instance_id),
+                depth,
+                limit as usize,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        Ok((row, timeline, tree))
     })
     .await?;
-    let row = row.ok_or_else(|| ApiFailure::new(ErrorCode::EventNotFound, "process instance not found"))?;
+    let row =
+        row.ok_or_else(|| ApiFailure::new(ErrorCode::EventNotFound, "process instance not found"))?;
     Ok(Json(ProcessDetailResponse {
         summary: process_summary(&row),
         timeline: timeline.iter().map(timeline_entry).collect(),
+        tree: include_tree.then(|| {
+            tree.into_iter()
+                .map(|node| ProcessTreeNodeResponse {
+                    instance_id: node.instance_id,
+                    parent_instance_id: node.parent_instance_id,
+                    pid: node.pid as i64,
+                    process_name: node.process_name,
+                    image_path: node.image_path,
+                    create_time: node.create_time,
+                    exit_time: node.exit_time,
+                    depth: node.depth,
+                })
+                .collect()
+        }),
     }))
 }
 
@@ -495,7 +557,10 @@ fn network_row(row: &NetworkEventRow) -> NetworkEventResponse {
         local_addr: row.local_addr.clone().unwrap_or_default(),
         local_port: row.local_port.unwrap_or_default().clamp(0, u16::MAX as i64) as u16,
         remote_addr: row.remote_addr.clone().unwrap_or_default(),
-        remote_port: row.remote_port.unwrap_or_default().clamp(0, u16::MAX as i64) as u16,
+        remote_port: row
+            .remote_port
+            .unwrap_or_default()
+            .clamp(0, u16::MAX as i64) as u16,
         direction: row.direction.clone().unwrap_or_default(),
         state: row.state.clone().unwrap_or_default(),
         pid: row.pid.and_then(|v| u32::try_from(v).ok()),
@@ -528,7 +593,9 @@ pub(crate) async fn network_events(
     }
     let after = parse_cursor(params.after.as_deref())?;
     if after.is_some_and(|(time, _)| time < start || time >= end) {
-        return Err(ApiFailure::invalid("cursor must fall inside the time window"));
+        return Err(ApiFailure::invalid(
+            "cursor must fall inside the time window",
+        ));
     }
     let filter = NetworkRowFilter {
         start,
@@ -545,7 +612,8 @@ pub(crate) async fn network_events(
     let has_more = rows.len() > usize::from(limit);
     rows.truncate(usize::from(limit));
     let next_cursor = if has_more {
-        rows.last().map(|row| format_cursor(row.event_time, &row.event_id))
+        rows.last()
+            .map(|row| format_cursor(row.event_time, &row.event_id))
     } else {
         None
     };
@@ -648,7 +716,10 @@ fn dns_row(row: &DnsEventRow) -> DnsEventResponse {
         query_name: row.query_name.clone().unwrap_or_default(),
         query_type: row.query_type.clone().unwrap_or_default(),
         query_status: row.query_status.clone().unwrap_or_default(),
-        response_code: row.response_code.unwrap_or_default().clamp(0, u16::MAX as i64) as u16,
+        response_code: row
+            .response_code
+            .unwrap_or_default()
+            .clamp(0, u16::MAX as i64) as u16,
         duration_ms: row.duration_ms.unwrap_or_default().max(0) as u64,
         has_response: row.has_response == 1 && !answer_ips.is_empty(),
         answer_ips,
@@ -681,7 +752,9 @@ pub(crate) async fn dns_events(
     }
     let after = parse_cursor(params.after.as_deref())?;
     if after.is_some_and(|(time, _)| time < start || time >= end) {
-        return Err(ApiFailure::invalid("cursor must fall inside the time window"));
+        return Err(ApiFailure::invalid(
+            "cursor must fall inside the time window",
+        ));
     }
     let filter = DnsRowFilter {
         start,
@@ -697,7 +770,8 @@ pub(crate) async fn dns_events(
     let has_more = rows.len() > usize::from(limit);
     rows.truncate(usize::from(limit));
     let next_cursor = if has_more {
-        rows.last().map(|row| format_cursor(row.event_time, &row.event_id))
+        rows.last()
+            .map(|row| format_cursor(row.event_time, &row.event_id))
     } else {
         None
     };

@@ -1,6 +1,6 @@
 import type { RiskEventSummary } from '../../types/api';
 
-export const REVIEW_KEY = 'usp.alert-review';
+export const REVIEW_KEY = 'aegirn.alert-review';
 export type ReviewStatus = 'read' | 'ignored';
 export type Reviews = Record<string, ReviewStatus>;
 

@@ -1,5 +1,5 @@
 [package]
-name = "usp-desktop"
+name = "aegirn-desktop"
 version = "0.1.0"
 description = "AEGIRN personal security desktop app"
 edition = "2021"
@@ -12,8 +12,25 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tracing = "0.1"
+# 单实例互斥体、消息框、机器级环境变量读取（令牌）。
+# 后端由 Windows 服务管理器启动，桌面端不再需要 Job Object / 进程管理 API。
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
+[dev-dependencies]
+serde_json = "1"
+
+# Keep desktop Release artifacts compact without stripping diagnostic symbols.
 [profile.release]
 lto = "thin"
+
+# --- debug 构建体积控制 ----------------------------------------------------
+# Tauri 是独立 package，不继承 backend 工作区的 profile，需在此单独声明。
+# 依赖（tauri、windows 等）不产出调试符号，本包自身保留完整调试信息。
+[profile.dev.package."*"]
+debug = false

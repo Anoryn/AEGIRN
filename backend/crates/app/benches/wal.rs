@@ -4,12 +4,12 @@ use std::time::Duration;
 use chrono::Utc;
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use tokio::runtime::Runtime;
-use usp_app_common::DeviceId;
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_storage::wal::recovery::recover;
-use usp_storage::wal::segment::{encode_event_record, scan_segment, SegmentWriter};
-use usp_storage::wal::{BatchSink, WalManager};
-use usp_storage::{BatchWriter, Database, FlushPolicy, WalConfig};
+use aegirn_app_common::DeviceId;
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_storage::wal::recovery::recover;
+use aegirn_storage::wal::segment::{encode_event_record, scan_segment, SegmentWriter};
+use aegirn_storage::wal::{BatchSink, WalManager};
+use aegirn_storage::{BatchWriter, Database, FlushPolicy, WalConfig};
 
 fn config(dir: &tempfile::TempDir) -> WalConfig {
     WalConfig {
@@ -141,7 +141,7 @@ fn confirm_and_recover(criterion: &mut Criterion) {
     });
     group.finish();
 
-    if let Ok(url) = std::env::var("USP_DATABASE_URL") {
+    if let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") {
         let db = Arc::new(
             rt.block_on(Database::connect(&url, 4, Duration::from_secs(5)))
                 .unwrap(),
@@ -174,7 +174,7 @@ fn confirm_and_recover(criterion: &mut Criterion) {
         );
         rt.block_on(db.close());
     } else {
-        eprintln!("MySQL replay omitted because USP_DATABASE_URL is unavailable");
+        eprintln!("MySQL replay omitted because AEGIRN_DATABASE_URL is unavailable");
     }
 }
 

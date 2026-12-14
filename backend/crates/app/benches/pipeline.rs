@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use tokio::runtime::Runtime;
-use usp_app_common::metrics::LatencyHistogram;
-use usp_app_common::{DeviceId, USPResult};
-use usp_event_model::{ConsumeOutcome, EventSink, EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::backpressure::{BackpressureConfig, WatermarkState};
-use usp_event_pipeline::{DedupEngine, FilterEngine, Normalizer, PipelineConfig, PipelineManager};
+use aegirn_app_common::metrics::LatencyHistogram;
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_event_model::{ConsumeOutcome, EventSink, EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::backpressure::{BackpressureConfig, WatermarkState};
+use aegirn_event_pipeline::{DedupEngine, FilterEngine, Normalizer, PipelineConfig, PipelineManager};
 
 fn event() -> UnifiedEvent {
     UnifiedEvent::new(
@@ -31,7 +31,7 @@ struct Counter {
 
 #[async_trait::async_trait]
 impl EventSink for Counter {
-    async fn consume(&self, _: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+    async fn consume(&self, _: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
         self.completed.fetch_add(1, Relaxed);
         self.changed.notify_one();
         Ok(ConsumeOutcome::Success)

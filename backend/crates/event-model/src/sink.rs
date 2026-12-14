@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use usp_app_common::USPResult;
+use aegirn_app_common::AEGIRNResult;
 
 use crate::model::UnifiedEvent;
 
@@ -19,12 +19,12 @@ pub enum ConsumeOutcome {
 /// 事件消费者 trait。实现者负责处理事件（WAL 落盘、MySQL 批量写入等）。
 #[async_trait::async_trait]
 pub trait EventSink: Send + Sync + 'static {
-    async fn consume(&self, event: UnifiedEvent) -> USPResult<ConsumeOutcome>;
+    async fn consume(&self, event: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome>;
     async fn consume_received(
         &self,
         event: UnifiedEvent,
         _received_at: Instant,
-    ) -> USPResult<ConsumeOutcome> {
+    ) -> AEGIRNResult<ConsumeOutcome> {
         self.consume(event).await
     }
     fn name(&self) -> &'static str {

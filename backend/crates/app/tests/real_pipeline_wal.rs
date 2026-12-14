@@ -13,24 +13,24 @@ use chrono::Utc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use usp_app::monitoring::RuntimeMonitor;
-use usp_app_api::monitoring::{
+use aegirn_app::monitoring::RuntimeMonitor;
+use aegirn_app_api::monitoring::{
     MetricHistoryPoint, MonitoringReceiver, MonitoringSnapshot, PipelineHealthSnapshot,
     PipelineMetrics, RuntimeStatus,
 };
-use usp_app_common::metrics::SampleWindow;
-use usp_app_common::{DeviceId, USPResult};
-use usp_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::processing::ProcessingSink;
-use usp_event_pipeline::{
+use aegirn_app_common::metrics::SampleWindow;
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::processing::ProcessingSink;
+use aegirn_event_pipeline::{
     BatchEventSink, CollectorLane, DedupConfig, DedupPolicy, Intake, IsolatedPipeline,
     PipelineConfig, PipelineView,
 };
-use usp_storage::wal::{
+use aegirn_storage::wal::{
     BatchSink, BatchSinkMetrics, WalBatchSink, WalManager, WalMetrics, WalOnlyBatchSink,
 };
-use usp_storage::{
+use aegirn_storage::{
     BatchWriter, BatchWriterConfig, Database, DatabaseMetrics, FlushPolicy, WalConfig,
 };
 
@@ -40,7 +40,7 @@ static HOT_PATH_TEST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 
 #[tokio::test]
 async fn real_pipeline_commits_to_mysql_and_faults_on_unreadable_wal() {
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
         return;
     };
     let temp = tempfile::tempdir().unwrap();
@@ -53,7 +53,7 @@ async fn real_pipeline_commits_to_mysql_and_faults_on_unreadable_wal() {
         .unwrap();
     // 该用例直接启动运行时监控，不经过 bootstrap，因此必须自行建表，
     // 否则在全新数据库上会因缺少 security_event 而超时失败。
-    usp_storage::run_migrations(&db)
+    aegirn_storage::run_migrations(&db)
         .await
         .expect("test schema migrations");
     let paths = config.resolve_storage_paths(false).unwrap();

@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use usp_app_common::{DeviceId, USPError, USPResult};
-use usp_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
-use usp_collector_core::{
+use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
+use aegirn_collector_core::{
     CollectorMetrics, CollectorMetricsSnapshot, FileCollectorConfig, FileCollectorMetrics,
     DnsCollectorConfig, DnsCollectorMetrics, DnsEventSink, DnsMetricsSnapshot, FileMetricsSnapshot,
     InstanceTracker, NetworkCollectorConfig, NetworkCollectorMetrics, NetworkEventSink,
@@ -61,14 +61,19 @@ impl WindowsProcessCollector {
         status
     }
 
-    pub async fn start_with_device(&mut self, _device_id: DeviceId) -> USPResult<()> {
-        let error = USPError::NotImplemented("windows_process_collector");
+    pub fn health_snapshot(&self) -> ModuleHealth {
+        ModuleHealth::new("collector-windows", HealthStatus::Unhealthy)
+            .with_message("windows process collector is unavailable on this platform")
+    }
+
+    pub async fn start_with_device(&mut self, _device_id: DeviceId) -> AEGIRNResult<()> {
+        let error = AEGIRNError::NotImplemented("windows_process_collector");
         self.state = CollectorState::Failed;
         self.last_error = Some(error.to_string());
         Err(error)
     }
 
-    pub async fn stop_collector(&mut self) -> USPResult<()> {
+    pub async fn stop_collector(&mut self) -> AEGIRNResult<()> {
         self.state = CollectorState::Stopped;
         Ok(())
     }
@@ -80,11 +85,11 @@ impl Module for WindowsProcessCollector {
         "collector-windows"
     }
 
-    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()> {
+    async fn start(&mut self, ctx: &ModuleContext) -> AEGIRNResult<()> {
         self.start_with_device(ctx.device_id).await
     }
 
-    async fn stop(&mut self) -> USPResult<()> {
+    async fn stop(&mut self) -> AEGIRNResult<()> {
         self.stop_collector().await
     }
 
@@ -132,14 +137,19 @@ impl WindowsFileCollector {
         status
     }
 
-    pub async fn start_with_device(&mut self, _device_id: DeviceId) -> USPResult<()> {
-        let error = USPError::NotImplemented("windows_file_collector");
+    pub fn health_snapshot(&self) -> ModuleHealth {
+        ModuleHealth::new("collector-file", HealthStatus::Unhealthy)
+            .with_message("windows file collector is unavailable on this platform")
+    }
+
+    pub async fn start_with_device(&mut self, _device_id: DeviceId) -> AEGIRNResult<()> {
+        let error = AEGIRNError::NotImplemented("windows_file_collector");
         self.state = CollectorState::Failed;
         self.last_error = Some(error.to_string());
         Err(error)
     }
 
-    pub async fn stop_collector(&mut self) -> USPResult<()> {
+    pub async fn stop_collector(&mut self) -> AEGIRNResult<()> {
         self.state = CollectorState::Stopped;
         Ok(())
     }
@@ -151,11 +161,11 @@ impl Module for WindowsFileCollector {
         "collector-file"
     }
 
-    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()> {
+    async fn start(&mut self, ctx: &ModuleContext) -> AEGIRNResult<()> {
         self.start_with_device(ctx.device_id).await
     }
 
-    async fn stop(&mut self) -> USPResult<()> {
+    async fn stop(&mut self) -> AEGIRNResult<()> {
         self.stop_collector().await
     }
 
@@ -191,10 +201,14 @@ impl WindowsNetworkCollector {
     pub fn status(&self) -> NetworkCollectorStatus {
         NetworkCollectorStatus::new(self.config.session_name.clone())
     }
-    pub async fn start_with_device(&mut self, _device: DeviceId) -> USPResult<()> {
-        Err(USPError::NotImplemented("windows_network_collector"))
+    pub fn health_snapshot(&self) -> ModuleHealth {
+        ModuleHealth::new("collector-network", HealthStatus::Unhealthy)
+            .with_message("windows network collector is unavailable on this platform")
     }
-    pub async fn stop_collector(&mut self) -> USPResult<()> {
+    pub async fn start_with_device(&mut self, _device: DeviceId) -> AEGIRNResult<()> {
+        Err(AEGIRNError::NotImplemented("windows_network_collector"))
+    }
+    pub async fn stop_collector(&mut self) -> AEGIRNResult<()> {
         Ok(())
     }
 }
@@ -204,10 +218,10 @@ impl Module for WindowsNetworkCollector {
     fn name(&self) -> &'static str {
         "collector-network"
     }
-    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()> {
+    async fn start(&mut self, ctx: &ModuleContext) -> AEGIRNResult<()> {
         self.start_with_device(ctx.device_id).await
     }
-    async fn stop(&mut self) -> USPResult<()> {
+    async fn stop(&mut self) -> AEGIRNResult<()> {
         self.stop_collector().await
     }
     async fn health(&self) -> ModuleHealth {
@@ -241,10 +255,14 @@ impl WindowsDnsCollector {
     pub fn status(&self) -> DnsCollectorStatus {
         DnsCollectorStatus::new(self.config.session_name.clone())
     }
-    pub async fn start_with_device(&mut self, _device: DeviceId) -> USPResult<()> {
-        Err(USPError::NotImplemented("windows_dns_collector"))
+    pub fn health_snapshot(&self) -> ModuleHealth {
+        ModuleHealth::new("collector-dns", HealthStatus::Unhealthy)
+            .with_message("windows dns collector is unavailable on this platform")
     }
-    pub async fn stop_collector(&mut self) -> USPResult<()> {
+    pub async fn start_with_device(&mut self, _device: DeviceId) -> AEGIRNResult<()> {
+        Err(AEGIRNError::NotImplemented("windows_dns_collector"))
+    }
+    pub async fn stop_collector(&mut self) -> AEGIRNResult<()> {
         Ok(())
     }
 }
@@ -254,10 +272,10 @@ impl Module for WindowsDnsCollector {
     fn name(&self) -> &'static str {
         "collector-dns"
     }
-    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()> {
+    async fn start(&mut self, ctx: &ModuleContext) -> AEGIRNResult<()> {
         self.start_with_device(ctx.device_id).await
     }
-    async fn stop(&mut self) -> USPResult<()> {
+    async fn stop(&mut self) -> AEGIRNResult<()> {
         self.stop_collector().await
     }
     async fn health(&self) -> ModuleHealth {

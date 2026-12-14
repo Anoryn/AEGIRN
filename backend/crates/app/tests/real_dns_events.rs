@@ -12,24 +12,24 @@ use chrono::Utc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use usp_app::monitoring::RuntimeMonitor;
-use usp_app_api::monitoring::{
+use aegirn_app::monitoring::RuntimeMonitor;
+use aegirn_app_api::monitoring::{
     MetricHistoryPoint, MonitoringReceiver, MonitoringSnapshot, PipelineHealthSnapshot,
     PipelineMetrics, RuntimeStatus,
 };
-use usp_app_common::metrics::SampleWindow;
-use usp_app_common::{DeviceId, USPResult};
-use usp_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::processing::ProcessingSink;
-use usp_event_pipeline::{
+use aegirn_app_common::metrics::SampleWindow;
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::processing::ProcessingSink;
+use aegirn_event_pipeline::{
     BatchEventSink, CollectorLane, DedupConfig, DedupPolicy, Intake, IsolatedPipeline,
     PipelineConfig, PipelineView,
 };
-use usp_storage::wal::{
+use aegirn_storage::wal::{
     BatchSink, BatchSinkMetrics, WalBatchSink, WalManager, WalMetrics, WalOnlyBatchSink,
 };
-use usp_storage::{
+use aegirn_storage::{
     BatchWriter, BatchWriterConfig, Database, DatabaseMetrics, FlushPolicy, WalConfig,
 };
 
@@ -53,22 +53,22 @@ static HOT_PATH_TEST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// `timeout` 两态，`no_records`/`failure` 的映射只用"状态码出现时必须落 no_records"
 /// 的条件断言守住，未在本机触发。
 ///
-/// 需要：管理员/`LocalSystem`（ETW）+ `USP_DATABASE_URL`。缺任一条件打印 SKIP 并返回。
+/// 需要：管理员/`LocalSystem`（ETW）+ `AEGIRN_DATABASE_URL`。缺任一条件打印 SKIP 并返回。
 #[tokio::test]
 async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
     // 与其他真实采集用例串行：单机会话会复制整机事件洪峰。
     let _gate = HOT_PATH_TEST_GATE.lock().await;
     use std::process::{Command, Stdio};
 
-    use usp_collector_core::{
+    use aegirn_collector_core::{
         DnsEventNormalizer, DnsPipelineEventSink, PipelineEventSink, ProcessEventNormalizer,
     };
-    use usp_collector_windows::{WindowsDnsCollector, WindowsProcessCollector};
-    use usp_event_model::DnsPayload;
-    use usp_storage::repositories::{EventOrder, EventWindow, NetworkEventFilter};
+    use aegirn_collector_windows::{WindowsDnsCollector, WindowsProcessCollector};
+    use aegirn_event_model::DnsPayload;
+    use aegirn_storage::repositories::{EventOrder, EventWindow, NetworkEventFilter};
 
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-        eprintln!("SKIP: USP_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
         return;
     };
 
@@ -103,12 +103,12 @@ async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
             limit: 100,
             after: None,
         };
-        let Ok(summaries) = usp_storage::EventRepository::page(db, &window).await else {
+        let Ok(summaries) = aegirn_storage::EventRepository::page(db, &window).await else {
             return Vec::new();
         };
         let mut rows = Vec::new();
         for summary in summaries {
-            let Ok(Some(detail)) = usp_storage::EventRepository::detail(
+            let Ok(Some(detail)) = aegirn_storage::EventRepository::detail(
                 db,
                 uuid::Uuid::parse_str(&summary.event_id).unwrap_or_default(),
                 summary.event_time,
@@ -221,16 +221,16 @@ async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
     config.paths.data_root = Some(temp.path().to_string_lossy().into_owned());
     config.metrics.sample_interval_ms = 250;
     config.metrics.probe_timeout_ms = 200;
-    // 唯一会话名：避免与本机正在运行的 Windows 服务（USP-DnsCollector）抢同名会话。
-    config.collector.session_name = format!("USP-DnsProcInt-{}", std::process::id());
-    config.dns_collector.session_name = format!("USP-DnsInt-{}", std::process::id());
+    // 唯一会话名：避免与本机正在运行的 Windows 服务（AEGIRN-DnsCollector）抢同名会话。
+    config.collector.session_name = format!("AEGIRN-DnsProcInt-{}", std::process::id());
+    config.dns_collector.session_name = format!("AEGIRN-DnsInt-{}", std::process::id());
     config.dns_collector.enabled = true;
     config.dns_collector.pair_timeout_ms = 1_500;
 
     let db = Database::connect(&url, 4, Duration::from_secs(5))
         .await
         .unwrap();
-    usp_storage::run_migrations(&db).await.expect("schema");
+    aegirn_storage::run_migrations(&db).await.expect("schema");
     let paths = config.resolve_storage_paths(false).unwrap();
     std::fs::create_dir_all(&paths.wal_dir).unwrap();
 
@@ -280,7 +280,7 @@ async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
     }
     let status = dns.status();
     assert!(
-        usp_collector_windows::session_exists_named(&config.dns_collector.session_name),
+        aegirn_collector_windows::session_exists_named(&config.dns_collector.session_name),
         "DNS ETW 会话应处于活动状态"
     );
     assert!(status.session_active, "{status:?}");
@@ -445,7 +445,7 @@ async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
         limit: 100,
         after: None,
     };
-    let filtered = usp_storage::EventRepository::page_with_network(
+    let filtered = aegirn_storage::EventRepository::page_with_network(
         &db,
         &window,
         &NetworkEventFilter {
@@ -528,7 +528,7 @@ async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
     // 6) 停止后不得遗留会话。
     dns.stop_collector().await.unwrap();
     assert!(
-        !usp_collector_windows::session_exists_named(&config.dns_collector.session_name),
+        !aegirn_collector_windows::session_exists_named(&config.dns_collector.session_name),
         "停止后存在遗留 DNS ETW 会话"
     );
 
@@ -540,7 +540,7 @@ async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
     let mut restarted = WindowsDnsCollector::new(config.dns_collector.clone(), dns_sink)
         .with_tracker(Some(process_collector.tracker()));
     restarted.start_with_device(device).await.unwrap();
-    assert!(usp_collector_windows::session_exists_named(
+    assert!(aegirn_collector_windows::session_exists_named(
         &config.dns_collector.session_name
     ));
     let resolve_note = tokio::task::spawn_blocking(resolve_localhost).await.unwrap();
@@ -549,7 +549,7 @@ async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
     let mut recovered = false;
     loop {
         let metrics = restarted.status().metrics.clone();
-        let active = usp_collector_windows::session_exists_named(
+        let active = aegirn_collector_windows::session_exists_named(
             &config.dns_collector.session_name,
         );
         if active && metrics.decoded > 0 {
@@ -566,11 +566,11 @@ async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
     assert!(recovered, "重启后未能恢复 DNS 采集: {:?}", restarted.status());
 
     restarted.stop_collector().await.unwrap();
-    assert!(!usp_collector_windows::session_exists_named(
+    assert!(!aegirn_collector_windows::session_exists_named(
         &config.dns_collector.session_name
     ));
     process_collector.stop_collector().await.unwrap();
-    assert!(!usp_collector_windows::session_exists_named(
+    assert!(!aegirn_collector_windows::session_exists_named(
         &config.collector.session_name
     ));
     monitor.shutdown().await;

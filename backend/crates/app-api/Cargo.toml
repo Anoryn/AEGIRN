@@ -1,5 +1,5 @@
 [package]
-name = "usp-app-api"
+name = "aegirn-app-api"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,15 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-usp-app-common.workspace = true
-usp-auth.workspace = true
-usp-config.workspace = true
-usp-diagnostics.workspace = true
-usp-storage.workspace = true
-usp-event-model.workspace = true
-usp-event-pipeline.workspace = true
-usp-detection.workspace = true
-usp-correlation.workspace = true
+aegirn-app-common.workspace = true
+aegirn-auth.workspace = true
+aegirn-config.workspace = true
+aegirn-diagnostics.workspace = true
+aegirn-storage.workspace = true
+aegirn-event-model.workspace = true
+aegirn-event-pipeline.workspace = true
+aegirn-detection.workspace = true
+aegirn-correlation.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower.workspace = true
@@ -28,7 +28,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
-usp-app-core.workspace = true
+aegirn-app-core.workspace = true
 sqlx.workspace = true
-# M5-H-C：RBAC 测试需捕获 `usp::audit` 结构化审计事件。
+# M5-H-C：RBAC 测试需捕获 `aegirn::audit` 结构化审计事件。
 tracing-subscriber.workspace = true

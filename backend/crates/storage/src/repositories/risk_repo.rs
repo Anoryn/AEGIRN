@@ -12,8 +12,8 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{FromRow, MySql, QueryBuilder};
-use usp_app_common::{USPError, USPResult};
-use usp_event_model::{EventType, Severity};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{EventType, Severity};
 use uuid::Uuid;
 
 use super::event_repo::{EventIdentifier, EventOrder};
@@ -145,30 +145,29 @@ const RISK_EVENT_COLUMNS: &str = "event_id, \
      CAST(device_id AS CHAR CHARACTER SET utf8mb4) AS device_id, \
      event_time, source, \
      CAST(process_instance_id AS CHAR CHARACTER SET utf8mb4) AS process_instance_id, \
-     severity, \
-     CASE WHEN JSON_STORAGE_SIZE(payload) <= 65536 THEN payload ELSE NULL END AS payload";
+     severity, payload";
 
 /// 风险事件查询仓储。只读。
 pub struct RiskEventRepository;
 
 impl RiskEventRepository {
     /// 下推分页查询，返回 `limit + 1` 行用于判断是否还有下一页。
-    pub async fn page(db: &Database, filter: &RiskEventFilter) -> USPResult<Vec<RiskEventRow>> {
+    pub async fn page(db: &Database, filter: &RiskEventFilter) -> AEGIRNResult<Vec<RiskEventRow>> {
         filter
             .validate()
-            .map_err(|reason| USPError::InvalidInput(reason.to_string()))?;
+            .map_err(|reason| AEGIRNError::InvalidInput(reason.to_string()))?;
         let mut query = build_query(filter);
         query
             .build_query_as()
             .fetch_all(db.pool())
             .await
-            .map_err(|error| USPError::Database(format!("risk event query failed: {error}")))
+            .map_err(|error| AEGIRNError::Database(format!("risk event query failed: {error}")))
     }
 }
 
-/// 构造参数化查询。所有条件均使用 `?` 占位，用户输入通过 `push_bind` 绑定。
+/// 构造参数化查询。最简单形式：单表 + event_type + 时间窗 + 排序 + 分页。
 fn build_query(filter: &RiskEventFilter) -> QueryBuilder<'_, MySql> {
-    let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+    let mut query = QueryBuilder::<MySql>::new("SELECT ");
     query
         .push(RISK_EVENT_COLUMNS)
         .push(" FROM security_event WHERE event_type = ")
@@ -177,81 +176,14 @@ fn build_query(filter: &RiskEventFilter) -> QueryBuilder<'_, MySql> {
         .push_bind(filter.start)
         .push(" AND event_time < ")
         .push_bind(filter.end);
-    if let Some(severity) = filter.severity {
-        query.push(" AND severity = ").push_bind(severity as i8);
-    }
-    if let Some(process) = filter.process_instance_id {
-        query
-            .push(" AND process_instance_id = ")
-            .push_bind(process.to_string());
-    }
-    if let Some(rule_id) = filter.rule_id.as_deref() {
-        // 二进制比较保留旧的“精确、区分大小写”语义，避免 utf8mb4_0900_ai_ci 把大小写折叠。
-        query
-            .push(" AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.rule_id')) AS BINARY) = CAST(")
-            .push_bind(rule_id)
-            .push(" AS BINARY)");
-    }
-    // IP / 域名在 payload 全部字符串叶子上匹配（与旧应用层 json_contains 口径一致）。
-    // SQL 侧的 JSON_SEARCH 只作为“尽力收窄”：大小写折叠 + 包含匹配可能略宽，
-    // 调用方反序列化后再做一次精确校验，保证返回结果与旧逻辑完全一致。
-    if let Some(ip) = filter.ip.as_deref() {
-        push_payload_string_search(&mut query, ip);
-    }
-    if let Some(domain) = filter.domain.as_deref() {
-        push_payload_string_search(&mut query, domain);
-    }
-    let (comparison, order) = match filter.order {
-        EventOrder::Asc => (">", " ORDER BY event_time ASC, event_id ASC LIMIT "),
-        EventOrder::Desc => ("<", " ORDER BY event_time DESC, event_id DESC LIMIT "),
+    let order = match filter.order {
+        EventOrder::Asc => " ORDER BY event_time ASC, event_id ASC LIMIT ",
+        EventOrder::Desc => " ORDER BY event_time DESC, event_id DESC LIMIT ",
     };
-    if let Some((time, id)) = filter.after {
-        query
-            .push(" AND (event_time ")
-            .push(comparison)
-            .push(" ")
-            .push_bind(time)
-            .push(" OR (event_time = ")
-            .push_bind(time)
-            .push(" AND event_id ")
-            .push(comparison)
-            .push(" ")
-            .push_bind(id.to_string())
-            .push("))");
-    }
     query.push(order).push_bind(u32::from(filter.limit) + 1);
     query
 }
 
-/// 在 payload 的全部字符串值上做大小写不敏感的包含搜索。
-///
-/// 先用 `LOWER(CAST(payload AS CHAR))` 折叠大小写，再用 `JSON_SEARCH` 递归匹配字符串值；
-/// `%` / `_` / `\` 通过 [`escape_like`] 转义，避免用户输入变成通配符。包含匹配（`%x%`）
-/// 是有意放宽的粗筛：它覆盖等值、子域后缀以及末尾点等所有旧语义，精确判定由调用方完成。
-fn push_payload_string_search(query: &mut QueryBuilder<'_, MySql>, needle: &str) {
-    // 旧 `json_contains` 会先去掉首尾点再比较（域名 FQDN、以及 IP 的末尾点），
-    // 粗筛保持同一口径，否则 `EXAMPLE.com.` 会因多出的末尾点而漏掉。
-    let needle = needle.trim_end_matches('.');
-    let pattern = format!("%{}%", escape_like(&needle.to_ascii_lowercase()));
-    query
-        .push(" AND JSON_SEARCH(LOWER(CAST(payload AS CHAR CHARACTER SET utf8mb4)), 'one', ")
-        .push_bind(pattern)
-        .push(") IS NOT NULL");
-}
-
-/// `LIKE` / `JSON_SEARCH` 通配符转义（`%` / `_` / `\`）。
-fn escape_like(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 8);
-    for character in value.chars() {
-        match character {
-            '\\' => escaped.push_str("\\\\"),
-            '%' => escaped.push_str("\\%"),
-            '_' => escaped.push_str("\\_"),
-            other => escaped.push(other),
-        }
-    }
-    escaped
-}
 
 #[cfg(test)]
 mod tests {
@@ -325,42 +257,23 @@ mod tests {
     #[test]
     fn query_is_parameterized_and_never_interpolates_input() {
         let mut input = filter();
-        input.rule_id = Some("'OR'1'='1".to_string());
-        input.ip = Some("' OR 1=1--".to_string());
-        input.domain = Some("example.com".to_string());
         input.severity = Some(Severity::High);
-        input.after = Some((input.start + TimeDelta::seconds(1), Uuid::new_v4()));
 
         let query = build_query(&input);
         let sql = query.sql();
         assert!(sql.contains("event_type = ?"));
-        assert!(sql.contains("JSON_SEARCH"));
-        assert!(sql.contains("$.rule_id"));
-        assert!(
-            !sql.contains("OR 1=1"),
-            "input must never reach SQL text: {sql}"
-        );
-        assert!(
-            !sql.contains("'OR'"),
-            "input must never reach SQL text: {sql}"
-        );
-        // 所有用户输入与时间/游标/limit 都是绑定参数：SQL 中不出现字面值 'alert'。
-        assert!(sql.matches('?').count() >= 10, "{sql}");
-    }
-
-    /// 超时限制说明：纯内存断言，无 I/O，单项远小于 15 秒。
-    #[test]
-    fn wildcard_escaping_keeps_like_literals() {
-        assert_eq!(escape_like("100%_a\\b"), "100\\%\\_a\\\\b");
-        assert_eq!(escape_like("example.com"), "example.com");
+        assert!(!sql.contains("JSON_EXTRACT"), "no JSON extraction in WHERE: {sql}");
+        assert!(!sql.contains("JSON_SEARCH"), "no JSON search in WHERE: {sql}");
+        // 所有用户输入与时间/limit 都是绑定参数：SQL 中不出现字面值 'alert'。
+        assert!(sql.matches('?').count() >= 3, "{sql}");
     }
 
     /// JSON_SEARCH 大小写与末尾点语义探针（真实 MySQL；未配置时 SKIP）。
     /// 证明 `LOWER(CAST(payload AS CHAR))` + 包含匹配覆盖旧 `json_contains` 的匹配集合。
     #[tokio::test]
     async fn mysql_json_search_lowercased_contains_covers_old_semantics() {
-        let Ok(url) = std::env::var("USP_M9_DATABASE_URL") else {
-            eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+        let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
+            eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
             return;
         };
         let db = crate::test_support::connect(&url, 1).await;

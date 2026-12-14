@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use usp_app_common::{DeviceId, USPError, USPResult};
-use usp_event_model::{
+use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{
     DnsCollectorMetadata, DnsPayload, EventType, Severity, UnifiedEvent,
 };
 use uuid::Uuid;
@@ -286,17 +286,17 @@ impl DnsEventNormalizer {
         let query_type = query.query_type().unwrap_or(0);
         let pid = query.pid().unwrap_or(0);
         let name = format!(
-            "usp/dns-event/{}/{}/{}/{}/{}/{}",
+            "aegirn/dns-event/{}/{}/{}/{}/{}/{}",
             device_id, pid, name, query_type, started_at, query.sequence
         );
         Uuid::new_v5(&DNS_EVENT_NAMESPACE, name.as_bytes())
     }
 
     /// 构造统一事件。
-    pub fn normalize(&self, resolved: &ResolvedDnsEvent) -> USPResult<UnifiedEvent> {
+    pub fn normalize(&self, resolved: &ResolvedDnsEvent) -> AEGIRNResult<UnifiedEvent> {
         let query = &resolved.query;
         let Some(event_time) = query.event_time() else {
-            return Err(USPError::Internal(
+            return Err(AEGIRNError::Internal(
                 "dns query has neither start nor end event".to_string(),
             ));
         };
@@ -308,7 +308,7 @@ impl DnsEventNormalizer {
             self.source,
             Severity::Info,
             serde_json::to_value(&payload).map_err(|error| {
-                USPError::Internal(format!("dns payload serialization failed: {error}"))
+                AEGIRNError::Internal(format!("dns payload serialization failed: {error}"))
             })?,
         );
         event.event_id = Self::event_id(self.device_id, query);
@@ -401,7 +401,7 @@ fn push(missing: &mut Vec<&'static str>, field: &'static str) {
 /// DNS 事件下游边界（流水线接入层实现）。
 #[async_trait]
 pub trait DnsEventSink: Send + Sync {
-    async fn submit(&self, event: ResolvedDnsEvent) -> USPResult<SubmitOutcome>;
+    async fn submit(&self, event: ResolvedDnsEvent) -> AEGIRNResult<SubmitOutcome>;
     fn name(&self) -> &'static str;
 }
 
@@ -410,7 +410,7 @@ mod tests {
     use super::*;
     use crate::dns_event::{EVENT_DNS_QUERY_COMPLETE, EVENT_DNS_QUERY_START};
     use chrono::TimeZone;
-    use usp_app_common::{CorrelationId, InstanceId};
+    use aegirn_app_common::{CorrelationId, InstanceId};
 
     const TIMEOUT: Duration = Duration::from_millis(5_000);
 

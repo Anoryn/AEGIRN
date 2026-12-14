@@ -28,24 +28,24 @@ license = "PROPRIETARY"
 publish = false
 
 [workspace.dependencies]
-# 内部 crate（统一使用 usp- 前缀，目录名保持设计文档命名）
-usp-app = { path = "crates/app" }
-usp-app-common = { path = "crates/app-common" }
-usp-app-core = { path = "crates/app-core" }
-usp-app-api = { path = "crates/app-api" }
-usp-auth = { path = "crates/auth" }
-usp-config = { path = "crates/config" }
-usp-collector-core = { path = "crates/collector-core" }
-usp-collector-windows = { path = "crates/collector-windows" }
-usp-event-model = { path = "crates/event-model" }
-usp-event-pipeline = { path = "crates/event-pipeline" }
-usp-correlation = { path = "crates/correlation" }
-usp-detection = { path = "crates/detection" }
-usp-response = { path = "crates/response" }
-usp-storage = { path = "crates/storage" }
-usp-plugin-runtime = { path = "crates/plugin-runtime" }
-usp-audit = { path = "crates/audit" }
-usp-diagnostics = { path = "crates/diagnostics" }
+# 内部 crate（统一使用 aegirn- 前缀，目录名保持设计文档命名）
+aegirn-app = { path = "crates/app" }
+aegirn-app-common = { path = "crates/app-common" }
+aegirn-app-core = { path = "crates/app-core" }
+aegirn-app-api = { path = "crates/app-api" }
+aegirn-auth = { path = "crates/auth" }
+aegirn-config = { path = "crates/config" }
+aegirn-collector-core = { path = "crates/collector-core" }
+aegirn-collector-windows = { path = "crates/collector-windows" }
+aegirn-event-model = { path = "crates/event-model" }
+aegirn-event-pipeline = { path = "crates/event-pipeline" }
+aegirn-correlation = { path = "crates/correlation" }
+aegirn-detection = { path = "crates/detection" }
+aegirn-response = { path = "crates/response" }
+aegirn-storage = { path = "crates/storage" }
+aegirn-plugin-runtime = { path = "crates/plugin-runtime" }
+aegirn-audit = { path = "crates/audit" }
+aegirn-diagnostics = { path = "crates/diagnostics" }
 
 # 外部依赖
 tokio = { version = "1", features = ["full"] }
@@ -83,5 +83,13 @@ windows-sys = { version = "0.101", features = [
     "Win32_Globalization",
 ] }
 
+# Prefer a modest Release binary over maximal link-time optimization.
 [profile.release]
 lto = "thin"
+
+# --- debug 构建体积控制 ----------------------------------------------------
+# 依赖库不产出调试符号：debug 构建下占 target\debug\deps 体积的绝大部分。
+# 本仓库自身的 crate 仍保留完整调试信息，断点、行号、变量查看不受影响。
+# 需要进一步瘦身时，可另加 [profile.dev] 段设 debug = false（会失去变量查看能力）。
+[profile.dev.package."*"]
+debug = false

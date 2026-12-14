@@ -6,8 +6,11 @@
 pub mod batch_writer;
 pub mod database;
 pub mod dead_letter;
+pub mod evidence_integrity;
+pub mod evidence_pins;
 pub mod migrate;
 pub mod repositories;
+pub mod retention;
 pub mod wal;
 
 /// M6-A 关联数据审计探针（仅测试构建可见，不进入生产 API 表面）。
@@ -18,11 +21,38 @@ mod audit_m6;
 #[cfg(test)]
 mod m6_mysql_tests;
 
+/// 保留清理的真实 MySQL 集成测试（仅测试构建可见）。
+#[cfg(test)]
+mod retention_mysql_tests;
+
+/// P0 进程生命周期持久化的真实 MySQL 集成测试（仅测试构建可见）。
+#[cfg(test)]
+mod process_lifecycle_mysql_tests;
+
+/// P1 有界进程树查询的真实 MySQL 集成测试（仅测试构建可见）。
+#[cfg(test)]
+mod process_tree_mysql_tests;
+
+/// P1.1 谱系（correlation_id）时间线的真实 MySQL 集成测试（仅测试构建可见）。
+#[cfg(test)]
+mod correlation_timeline_mysql_tests;
+
 pub use batch_writer::{BatchMetrics, BatchWriteResult, BatchWriter, BatchWriterConfig};
-pub use database::{Database, DatabaseMetrics};
+pub use database::{Database, DatabaseMetrics, SchemaSize};
 pub use dead_letter::DeadLetter;
+pub use evidence_integrity::{
+    check_alerts, classify, references_of, sample_recent, EvidenceStatus, EvidenceVerdict,
+};
+pub use evidence_pins::{
+    hydrate_from_database, hydrate_with, pin_alert_evidence, EvidencePinMetrics, EvidencePinSet,
+    HydrationReport,
+};
 pub use migrate::run_migrations;
-pub use repositories::{EventRepository, IngestStatRepository, ProcessRepository};
+pub use repositories::{EventRepository, IngestStatRepository, ProcessRepository, ProcessTreeNode};
+pub use retention::{
+    evaluate_capacity, is_protected, next_capacity_state, CapacityGuard, CapacityState, CycleReport,
+    FailureCounters, RetentionParams, DEFAULT_RECOVERY_PCT,
+};
 pub use wal::{FlushPolicy, WalConfig, WalError, WalStatus};
 
 /// 测试专用：保证同一进程内迁移只执行一次。

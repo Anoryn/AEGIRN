@@ -215,7 +215,7 @@ function viewModel(bundle: Bundle): ViewModel {
  * 统一关联调查页。
  *
  * 以进程实例 / IP / 域名 / 告警为中心展示真实关联。所有关联判定来自后端
- * `usp-correlation`，本页只做展示与状态呈现，不提升证据等级、不生成模拟关系。
+ * `aegirn-correlation`，本页只做展示与状态呈现，不提升证据等级、不生成模拟关系。
  */
 export default function InvestigationPage({ target }: { target?: InvestigationTarget | null }) {
   const [entity, setEntity] = useState<CorrelationEntityType>(target?.entity ?? 'process');

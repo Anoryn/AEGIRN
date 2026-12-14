@@ -3,7 +3,7 @@
 //! 目的：在写任何生产代码之前，用本机真实事件确定
 //! 提供程序 GUID、关键字、事件 ID、属性名与类型，以及路径/文件对象字段是否可得。
 //!
-//! 运行：`cargo run -p usp-collector-windows --example etw_file_probe`
+//! 运行：`cargo run -p aegirn-collector-windows --example etw_file_probe`
 //! 前置：管理员或 LocalSystem（ETW 内核提供程序）。
 
 use std::ffi::c_void;
@@ -85,8 +85,8 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     }
     let already = id < ctx.printed.len() && ctx.printed[id].swap(true, Ordering::Relaxed);
     let budget = ctx.printed_total.fetch_add(1, Ordering::Relaxed) < 600;
-    if budget && (!already || std::env::var("USP_PROBE_ALL").is_ok()) {
-        if std::env::var("USP_PROBE_VERBOSE").is_ok() {
+    if budget && (!already || std::env::var("AEGIRN_PROBE_ALL").is_ok()) {
+        if std::env::var("AEGIRN_PROBE_VERBOSE").is_ok() {
             print_event(record);
         } else {
             print_compact(record);
@@ -351,7 +351,7 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn main() {
-    let session_name = format!("USP-FileProbe-{}", std::process::id());
+    let session_name = format!("AEGIRN-FileProbe-{}", std::process::id());
     let name = wide(&session_name);
 
     let mut counts: Vec<AtomicU32> = (0..64).map(|_| AtomicU32::new(0)).collect();
@@ -454,13 +454,13 @@ fn main() {
 }
 
 fn perform_file_operations() {
-    let dir = std::env::temp_dir().join(format!("usp-file-probe-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("aegirn-file-probe-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("probe.txt");
     println!("\n--- file operations in {} ---", dir.display());
 
     println!(">>> MARK create");
-    let _ = std::fs::write(&path, b"hello-usp");
+    let _ = std::fs::write(&path, b"hello-aegirn");
     println!(">>> MARK read");
     let _ = std::fs::read(&path);
     println!(">>> MARK wait");

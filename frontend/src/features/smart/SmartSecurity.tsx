@@ -18,7 +18,7 @@ function decodeProfile(value: unknown): Profile {
 export default function SmartSecurity({ openAlerts }: { openAlerts: () => void }) {
   const [view, setView] = useState('profile');
   const [saved, setSaved] = useState(false);
-  const profile = useLocalPreference('usp.security-profile', blank, decodeProfile);
+  const profile = useLocalPreference('aegirn.security-profile', blank, decodeProfile);
 
   return (
     <section className="page-shell">

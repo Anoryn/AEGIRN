@@ -222,7 +222,7 @@ pub fn sequences_are_ordered(records: &[DecodedRecord]) -> bool {
 
 /// 编码便捷函数：事件 → 记录。
 pub fn encode_event_record(
-    event: &usp_event_model::UnifiedEvent,
+    event: &aegirn_event_model::UnifiedEvent,
     sequence: u64,
     max_payload: u32,
 ) -> Result<Vec<u8>, WalError> {
@@ -245,8 +245,8 @@ mod tests {
     use super::*;
     use crate::wal::format::{decode_event, RecordType};
     use chrono::Utc;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity, UnifiedEvent};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity, UnifiedEvent};
 
     fn sample_event() -> UnifiedEvent {
         UnifiedEvent::new(

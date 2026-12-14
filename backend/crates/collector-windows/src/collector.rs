@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
-use usp_app_common::{DeviceId, USPError, USPResult};
-use usp_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
-use usp_collector_core::{
+use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
+use aegirn_collector_core::{
     channel, CollectorMetrics, EventBridge, InstanceTracker,
     ProcessCollectorConfig, ProcessEventKind, RawProcessEvent, ResolvedEvent, ResolvedEventSink,
     SubmitOutcome, TrackerStatsSnapshot,
@@ -95,7 +95,7 @@ impl WindowsProcessCollector {
     }
 
     /// 启动采集。幂等：已在运行时直接返回成功。
-    pub async fn start_with_device(&mut self, device_id: DeviceId) -> USPResult<()> {
+    pub async fn start_with_device(&mut self, device_id: DeviceId) -> AEGIRNResult<()> {
         if matches!(self.state, CollectorState::Running | CollectorState::Degraded) {
             return Ok(());
         }
@@ -172,7 +172,7 @@ impl WindowsProcessCollector {
     }
 
     /// 停止采集：关闭会话 → 关闭桥接 → 等待分发排空。
-    pub async fn stop_collector(&mut self) -> USPResult<()> {
+    pub async fn stop_collector(&mut self) -> AEGIRNResult<()> {
         if self.state == CollectorState::Stopped {
             return Ok(());
         }
@@ -193,7 +193,7 @@ impl WindowsProcessCollector {
                     result = Err(error);
                 }
                 Err(join_error) => {
-                    result = Err(USPError::Internal(format!(
+                    result = Err(AEGIRNError::Internal(format!(
                         "ETW session stop task failed: {join_error}"
                     )));
                 }
@@ -212,13 +212,13 @@ impl WindowsProcessCollector {
                 Ok(Ok(())) => {}
                 Ok(Err(join_error)) => {
                     error!(%join_error, "collector dispatcher terminated abnormally");
-                    result = Err(USPError::Internal(
+                    result = Err(AEGIRNError::Internal(
                         "collector dispatcher terminated abnormally".to_string(),
                     ));
                 }
                 Err(_) => {
                     error!("collector dispatcher drain timed out");
-                    result = Err(USPError::Timeout);
+                    result = Err(AEGIRNError::Timeout);
                 }
             }
         }
@@ -276,22 +276,30 @@ impl WindowsProcessCollector {
     }
 }
 
+impl WindowsProcessCollector {
+    /// 同步健康快照。与 `Module::health` 等价但不含任何 await，
+    /// 供 bootstrap 健康刷新任务在不持 tokio 锁跨 await 的前提下取样。
+    pub fn health_snapshot(&self) -> ModuleHealth {
+        ModuleHealth::new(self.name(), self.health_status()).with_message(self.health_message())
+    }
+}
+
 #[async_trait]
 impl Module for WindowsProcessCollector {
     fn name(&self) -> &'static str {
         "collector-windows"
     }
 
-    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()> {
+    async fn start(&mut self, ctx: &ModuleContext) -> AEGIRNResult<()> {
         self.start_with_device(ctx.device_id).await
     }
 
-    async fn stop(&mut self) -> USPResult<()> {
+    async fn stop(&mut self) -> AEGIRNResult<()> {
         self.stop_collector().await
     }
 
     async fn health(&self) -> ModuleHealth {
-        ModuleHealth::new(self.name(), self.health_status()).with_message(self.health_message())
+        self.health_snapshot()
     }
 }
 
@@ -361,7 +369,7 @@ async fn dispatch_loop(
     debug!("collector dispatcher drained and exited");
 }
 
-fn describe(error: &USPError) -> String {
+fn describe(error: &AEGIRNError) -> String {
     let text = format!("{}: {}", error.code(), error);
     text.chars().take(300).collect()
 }
@@ -381,7 +389,7 @@ mod tests {
 
     #[async_trait]
     impl ResolvedEventSink for CountingSink {
-        async fn submit(&self, _event: ResolvedEvent) -> USPResult<SubmitOutcome> {
+        async fn submit(&self, _event: ResolvedEvent) -> AEGIRNResult<SubmitOutcome> {
             self.accepted.fetch_add(1, Ordering::SeqCst);
             Ok(self.outcome)
         }
@@ -428,8 +436,8 @@ mod tests {
             metrics.clone(),
         ));
 
-        assert_eq!(bridge.try_offer(sample_raw(1000, ProcessEventKind::Start)), usp_collector_core::BridgeOffer::Accepted);
-        assert_eq!(bridge.try_offer(sample_raw(1000, ProcessEventKind::Exit)), usp_collector_core::BridgeOffer::Accepted);
+        assert_eq!(bridge.try_offer(sample_raw(1000, ProcessEventKind::Start)), aegirn_collector_core::BridgeOffer::Accepted);
+        assert_eq!(bridge.try_offer(sample_raw(1000, ProcessEventKind::Exit)), aegirn_collector_core::BridgeOffer::Accepted);
         drop(bridge);
         handle.await.unwrap();
 
@@ -446,7 +454,7 @@ mod tests {
 
         #[async_trait]
         impl ResolvedEventSink for SlowSink {
-            async fn submit(&self, _event: ResolvedEvent) -> USPResult<SubmitOutcome> {
+            async fn submit(&self, _event: ResolvedEvent) -> AEGIRNResult<SubmitOutcome> {
                 tokio::time::sleep(Duration::from_millis(2)).await;
                 self.accepted.fetch_add(1, Ordering::SeqCst);
                 Ok(SubmitOutcome::Accepted)
@@ -474,9 +482,9 @@ mod tests {
         let mut dropped = 0usize;
         for pid in 1..=2_000u32 {
             match bridge.try_offer(sample_raw(pid, ProcessEventKind::Start)) {
-                usp_collector_core::BridgeOffer::Accepted => accepted += 1,
-                usp_collector_core::BridgeOffer::DroppedFull => dropped += 1,
-                usp_collector_core::BridgeOffer::Closed => break,
+                aegirn_collector_core::BridgeOffer::Accepted => accepted += 1,
+                aegirn_collector_core::BridgeOffer::DroppedFull => dropped += 1,
+                aegirn_collector_core::BridgeOffer::Closed => break,
             }
         }
         assert!(dropped > 0, "有界队列必须在洪峰下丢弃而不是无限缓存");

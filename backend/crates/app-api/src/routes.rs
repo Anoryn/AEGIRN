@@ -7,8 +7,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
-use usp_auth::Permission;
-use usp_diagnostics::{HealthReport, OverallStatus};
+use aegirn_auth::Permission;
+use aegirn_diagnostics::{HealthReport, OverallStatus};
 
 use crate::error::{ApiFailure, ErrorCode};
 use crate::middleware::authenticate;
@@ -39,7 +39,7 @@ pub struct SystemStatusResponse {
 pub struct HealthResponse {
     pub status: OverallStatus,
     pub generated_at: DateTime<Utc>,
-    pub modules: Vec<usp_diagnostics::ModuleHealth>,
+    pub modules: Vec<aegirn_diagnostics::ModuleHealth>,
     pub database_ok: bool,
     pub pipeline: Option<PipelineHealthSnapshot>,
     pub version: VersionResponse,
@@ -154,18 +154,31 @@ pub fn build_router(state: AppState) -> Router {
             authenticate,
         ));
 
-    protected.with_state(state).layer(
-        CorsLayer::new()
-            .allow_origin([
-                HeaderValue::from_static("http://tauri.localhost"),
-                HeaderValue::from_static("https://tauri.localhost"),
-                HeaderValue::from_static("tauri://localhost"),
-                HeaderValue::from_static("http://localhost:1420"),
-                HeaderValue::from_static("http://127.0.0.1:1420"),
-            ])
-            .allow_methods([Method::GET])
-            .allow_headers([header::AUTHORIZATION, header::ACCEPT]),
-    )
+    // 开发环境保留 Vite 开发服务器 origin；生产环境仅放行 Tauri 专属 origin，
+    // 阻止本机任意网页（含残留的 1420 端口页面）跨域调用本机管理 API。
+    #[cfg(debug_assertions)]
+    let cors = CorsLayer::new()
+        .allow_origin([
+            HeaderValue::from_static("http://tauri.localhost"),
+            HeaderValue::from_static("https://tauri.localhost"),
+            HeaderValue::from_static("tauri://localhost"),
+            HeaderValue::from_static("http://localhost:1420"),
+            HeaderValue::from_static("http://127.0.0.1:1420"),
+        ])
+        .allow_methods([Method::GET])
+        .allow_headers([header::AUTHORIZATION, header::ACCEPT]);
+
+    #[cfg(not(debug_assertions))]
+    let cors = CorsLayer::new()
+        .allow_origin([
+            HeaderValue::from_static("http://tauri.localhost"),
+            HeaderValue::from_static("https://tauri.localhost"),
+            HeaderValue::from_static("tauri://localhost"),
+        ])
+        .allow_methods([Method::GET])
+        .allow_headers([header::AUTHORIZATION, header::ACCEPT]);
+
+    protected.with_state(state).layer(cors)
 }
 
 fn pipeline_snapshot(state: &AppState) -> Result<std::sync::Arc<MonitoringSnapshot>, ApiFailure> {
@@ -182,7 +195,7 @@ fn pipeline_snapshot(state: &AppState) -> Result<std::sync::Arc<MonitoringSnapsh
 #[derive(Serialize)]
 struct PipelineStatusResponse<'a> {
     health: &'a PipelineHealthSnapshot,
-    queue: Option<&'a usp_event_pipeline::PipelineHealth>,
+    queue: Option<&'a aegirn_event_pipeline::PipelineHealth>,
     consumers: Option<ConsumerStatus<'a>>,
     database_connected: Option<bool>,
 }
@@ -191,7 +204,7 @@ struct PipelineStatusResponse<'a> {
 struct ConsumerStatus<'a> {
     state: &'static str,
     #[serde(flatten)]
-    counts: &'a usp_event_pipeline::health::ConsumerSnapshot,
+    counts: &'a aegirn_event_pipeline::health::ConsumerSnapshot,
 }
 
 async fn pipeline_status(State(state): State<AppState>) -> Result<Response, ApiFailure> {
@@ -292,7 +305,7 @@ fn version() -> VersionResponse {
         product: "AEGIRN",
         version: env!("CARGO_PKG_VERSION"),
         build: "phase3-m1",
-        schema_version: usp_event_model::SCHEMA_VERSION,
+        schema_version: aegirn_event_model::SCHEMA_VERSION,
     }
 }
 
@@ -320,9 +333,9 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::util::ServiceExt;
-    use usp_app_core::ModuleHealth;
-    use usp_auth::TokenVerifier;
-    use usp_diagnostics::HealthAggregator;
+    use aegirn_app_core::ModuleHealth;
+    use aegirn_auth::TokenVerifier;
+    use aegirn_diagnostics::HealthAggregator;
 
     fn test_state(token: &str) -> AppState {
         let health = HealthAggregator::new();
@@ -331,7 +344,7 @@ mod tests {
             TokenVerifier::from_token(token),
             std::sync::Arc::new(health),
             None,
-            usp_auth::Role::Administrator,
+            aegirn_auth::Role::Administrator,
             std::time::Duration::from_secs(5),
         )
     }
@@ -441,7 +454,7 @@ mod tests {
         use crate::monitoring::{MonitoringSnapshot, PipelineMetrics};
         use std::sync::Arc;
         use std::time::{Duration, Instant};
-        use usp_storage::DatabaseMetrics;
+        use aegirn_storage::DatabaseMetrics;
 
         for (status, legacy) in [
             (RuntimeStatus::Healthy, "healthy"),
@@ -464,6 +477,8 @@ mod tests {
                 database: DatabaseMetrics::unavailable(),
                 batch_writer: None,
                 persistence: None,
+                capacity: None,
+                evidence_pins: None,
             };
             let mut health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
             health.status = status;
@@ -504,11 +519,11 @@ mod tests {
     /// F5：数据库可达性必须来自真实探测，监控快照缺失时也要正确。
     #[tokio::test]
     async fn health_reports_database_reachability_without_monitor_snapshot() {
-        let Ok(url) = std::env::var("USP_M9_DATABASE_URL") else {
-            eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+        let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
+            eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
             return;
         };
-        let database = usp_storage::Database::connect(&url, 2, std::time::Duration::from_secs(5))
+        let database = aegirn_storage::Database::connect(&url, 2, std::time::Duration::from_secs(5))
             .await
             .expect("database connection");
         let mut state = test_state("secret-token");
@@ -548,8 +563,8 @@ mod tests {
         use crate::monitoring::PipelineMetrics;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
-        use usp_event_pipeline::{PipelineConfig, PipelineState};
-        use usp_storage::DatabaseMetrics;
+        use aegirn_event_pipeline::{PipelineConfig, PipelineState};
+        use aegirn_storage::DatabaseMetrics;
 
         let mut state = state(None);
         let runtime = PipelineState::default();
@@ -573,6 +588,8 @@ mod tests {
             database: DatabaseMetrics::unavailable(),
             batch_writer: None,
             persistence: None,
+            capacity: None,
+            evidence_pins: None,
         };
         let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
         let (sender, receiver) = tokio::sync::watch::channel(Some(Arc::new(MonitoringSnapshot {

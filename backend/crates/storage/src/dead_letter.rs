@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::Utc;
-use usp_app_common::{USPError, USPResult};
-use usp_event_model::UnifiedEvent;
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_event_model::UnifiedEvent;
 
 /// 单个死信文件的大小上限，超过后轮转。
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -43,7 +43,7 @@ impl DeadLetter {
         sequence: Option<u64>,
         code: &str,
         reason: &str,
-    ) -> USPResult<PathBuf> {
+    ) -> AEGIRNResult<PathBuf> {
         self.append_with_sync(event, sequence, code, reason, |file, dir| {
             file.sync_all()?;
             sync_directory(dir)?;
@@ -61,7 +61,7 @@ impl DeadLetter {
         code: &str,
         reason: &str,
         sync: impl FnOnce(&File, &Path) -> io::Result<()>,
-    ) -> USPResult<PathBuf> {
+    ) -> AEGIRNResult<PathBuf> {
         let record = serde_json::json!({
             "quarantined_at": Utc::now(),
             "sequence": sequence,
@@ -77,13 +77,13 @@ impl DeadLetter {
             "payload": event.payload,
         });
         let mut line = serde_json::to_vec(&record)
-            .map_err(|error| USPError::Internal(format!("dead letter encode failed: {error}")))?;
+            .map_err(|error| AEGIRNError::Internal(format!("dead letter encode failed: {error}")))?;
         line.push(b'\n');
 
         let _guard = self
             .lock
             .lock()
-            .map_err(|_| USPError::Internal("dead letter lock poisoned".into()))?;
+            .map_err(|_| AEGIRNError::Internal("dead letter lock poisoned".into()))?;
         fs::create_dir_all(&self.dir)?;
         let path = self.rotate_if_needed()?;
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -93,7 +93,7 @@ impl DeadLetter {
         Ok(path)
     }
 
-    fn rotate_if_needed(&self) -> USPResult<PathBuf> {
+    fn rotate_if_needed(&self) -> AEGIRNResult<PathBuf> {
         let path = self.current_path();
         let too_large = match fs::metadata(&path) {
             Ok(metadata) => metadata.len() >= MAX_FILE_BYTES,
@@ -133,8 +133,8 @@ fn sync_directory(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity};
 
     fn event() -> UnifiedEvent {
         UnifiedEvent::new(

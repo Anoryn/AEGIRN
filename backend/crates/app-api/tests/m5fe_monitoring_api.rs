@@ -1,8 +1,8 @@
 //! 阶段 4 / M5-FE 监控展示只读端点集成测试。
 //!
 //! 覆盖：`risk-events/stats`、`processes`、`network/*`、`dns/*` 的认证、RBAC、
-//! 参数校验、分页与真实数据映射。真实 MySQL 用例通过 `USP_M9_DATABASE_URL` 或
-//! `USP_DATABASE_URL` 启用，未设置时如实 SKIP；所有 fixture 按 source 精确自清理。
+//! 参数校验、分页与真实数据映射。真实 MySQL 用例通过 `AEGIRN_M9_DATABASE_URL` 或
+//! `AEGIRN_DATABASE_URL` 启用，未设置时如实 SKIP；所有 fixture 按 source 精确自清理。
 //! 单项用例远小于 15 秒。
 
 use std::sync::Arc;
@@ -13,13 +13,13 @@ use axum::http::{Request, StatusCode};
 use chrono::{TimeDelta, Timelike, Utc};
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use usp_app_api::routes::build_router;
-use usp_app_api::state::AppState;
-use usp_app_common::{DeviceId, InstanceId};
-use usp_auth::{Role, TokenVerifier};
-use usp_diagnostics::HealthAggregator;
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_storage::{run_migrations, BatchWriter, Database};
+use aegirn_app_api::routes::build_router;
+use aegirn_app_api::state::AppState;
+use aegirn_app_common::{DeviceId, InstanceId};
+use aegirn_auth::{Role, TokenVerifier};
+use aegirn_diagnostics::HealthAggregator;
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_storage::{run_migrations, BatchWriter, Database};
 
 const TOKEN: &str = "m5fe-monitoring-token";
 const TEST_SOURCE: &str = "m5fe.monitoring.api.test";
@@ -58,8 +58,8 @@ fn micros() -> chrono::DateTime<Utc> {
 }
 
 async fn database() -> Option<(Database, String)> {
-    let url = std::env::var("USP_M9_DATABASE_URL")
-        .or_else(|_| std::env::var("USP_DATABASE_URL"))
+    let url = std::env::var("AEGIRN_M9_DATABASE_URL")
+        .or_else(|_| std::env::var("AEGIRN_DATABASE_URL"))
         .ok()?;
     let db = Database::connect(&url, 4, Duration::from_secs(5))
         .await
@@ -186,7 +186,7 @@ async fn mysql_risk_stats_aggregate_by_level() {
         ("critical", Severity::Critical),
         ("high", Severity::High),
     ] {
-        let payload = usp_event_model::RiskEventPayload {
+        let payload = aegirn_event_model::RiskEventPayload {
             rule_id: "m5fe.test.rule.v1".into(),
             rule_version: "1.0.0".into(),
             risk_level: level.into(),

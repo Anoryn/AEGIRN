@@ -1,6 +1,6 @@
-//! 批量持久化集成测试（需要真实 MySQL，通过 USP_DATABASE_URL 启用）。
+//! 批量持久化集成测试（需要真实 MySQL，通过 AEGIRN_DATABASE_URL 启用）。
 //!
-//! 未设置 USP_DATABASE_URL 时自动跳过，不影响无数据库环境的测试。
+//! 未设置 AEGIRN_DATABASE_URL 时自动跳过，不影响无数据库环境的测试。
 //!
 //! 自清理：本文件写入的行全部以 `source = 'integration.test'` 标记，测试结束前按
 //! **本次创建的 event_id** 精确删除并复核归零。历史上这里没有清理，反复运行在真实
@@ -9,9 +9,9 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use usp_app_common::DeviceId;
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_storage::{BatchWriter, BatchWriterConfig, Database};
+use aegirn_app_common::DeviceId;
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_storage::{BatchWriter, BatchWriterConfig, Database};
 
 /// 按 event_id 精确删除本次测试写入的行，并返回剩余行数（应为 0）。
 ///
@@ -61,8 +61,8 @@ fn make_event(event_type: EventType, severity: Severity, label: &str) -> Unified
 
 #[tokio::test]
 async fn batch_insert_is_idempotent() {
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-        eprintln!("SKIP: USP_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
         return;
     };
 
@@ -128,7 +128,7 @@ async fn batch_writer_respects_batch_size_limit() {
     })
     .unwrap();
 
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
         return;
     };
     let db = Database::connect(&url, 5, Duration::from_secs(5))

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use usp_app_common::{USPError, USPResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
 /// 刷盘策略。每种模式的持久化保证与代价不同。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,24 +79,24 @@ impl Default for WalConfig {
 }
 
 impl WalConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.max_segment_size < 1024 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "wal.max_segment_size must be >= 1024".to_string(),
             ));
         }
         if self.total_quota_bytes < self.max_segment_size {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "wal.total_quota_bytes must be >= max_segment_size".to_string(),
             ));
         }
         if self.space_warning_pct == 0 || self.space_warning_pct > 100 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "wal.space_warning_pct must be in 1..=100".to_string(),
             ));
         }
         if self.max_record_payload < 1024 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "wal.max_record_payload must be >= 1024".to_string(),
             ));
         }
@@ -106,7 +106,7 @@ impl WalConfig {
         } = &self.flush
         {
             if *max_records == 0 || *max_interval_ms == 0 {
-                return Err(USPError::Config(
+                return Err(AEGIRNError::Config(
                     "wal flush batch params must be > 0".to_string(),
                 ));
             }
@@ -121,9 +121,9 @@ impl WalConfig {
 
     pub fn flush_interval(&self) -> Option<Duration> {
         match &self.flush {
-            FlushPolicy::Batch { max_interval_ms, .. } => {
-                Some(Duration::from_millis(*max_interval_ms))
-            }
+            FlushPolicy::Batch {
+                max_interval_ms, ..
+            } => Some(Duration::from_millis(*max_interval_ms)),
             _ => None,
         }
     }
@@ -149,7 +149,9 @@ mod tests {
     #[test]
     fn segment_file_name_is_ordered() {
         let cfg = WalConfig::default();
-        assert!(cfg.segment_file_name(1).ends_with("00000000000000000001.seg"));
+        assert!(cfg
+            .segment_file_name(1)
+            .ends_with("00000000000000000001.seg"));
         assert!(cfg.segment_file_name(2) > cfg.segment_file_name(1));
     }
 }

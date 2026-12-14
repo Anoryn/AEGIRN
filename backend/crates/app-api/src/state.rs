@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio::net::TcpListener;
-use usp_app_common::{USPError, USPResult};
-use usp_auth::{Role, TokenVerifier};
-use usp_config::ServerConfig;
-use usp_diagnostics::HealthAggregator;
-use usp_storage::Database;
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_auth::{Role, TokenVerifier};
+use aegirn_config::ServerConfig;
+use aegirn_diagnostics::HealthAggregator;
+use aegirn_storage::Database;
 
 use crate::monitoring::MonitoringReceiver;
 
@@ -21,7 +21,6 @@ pub struct AppState {
     pub started_at: DateTime<Utc>,
     pub request_timeout: Duration,
     pub monitoring: Option<MonitoringReceiver>,
-    pub(crate) event_queries: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -40,7 +39,6 @@ impl AppState {
             started_at: Utc::now(),
             request_timeout,
             monitoring: None,
-            event_queries: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -58,12 +56,12 @@ pub struct ServerHandle {
 }
 
 /// 启动本地 HTTP 服务。绑定地址由配置校验保证只能是 loopback。
-pub async fn serve(config: ServerConfig, state: AppState) -> USPResult<ServerHandle> {
+pub async fn serve(config: ServerConfig, state: AppState) -> AEGIRNResult<ServerHandle> {
     config.validate()?;
     let addr = format!("{}:{}", config.bind, config.port);
     let listener = TcpListener::bind(&addr)
         .await
-        .map_err(|e| USPError::Internal(format!("cannot bind {}: {}", addr, e)))?;
+        .map_err(|e| AEGIRNError::Internal(format!("cannot bind {}: {}", addr, e)))?;
 
     let router = crate::routes::build_router(state);
     let task = tokio::spawn(async move {

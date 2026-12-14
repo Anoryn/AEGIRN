@@ -1,9 +1,9 @@
 //! 进程采集器配置。作为 `AppConfig.collector` 嵌入应用配置。
 
 use serde::{Deserialize, Serialize};
-use usp_app_common::{USPError, USPResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
-pub const DEFAULT_SESSION_NAME: &str = "USP-ProcessCollector";
+pub const DEFAULT_SESSION_NAME: &str = "AEGIRN-ProcessCollector";
 
 /// 进程采集器配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,29 +43,29 @@ impl Default for ProcessCollectorConfig {
 }
 
 impl ProcessCollectorConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.session_name.trim().is_empty() {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "collector.session_name must not be empty".to_string(),
             ));
         }
         if self.session_name.len() > 200 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "collector.session_name must be shorter than 200 bytes".to_string(),
             ));
         }
         if !(64..=8_388_608).contains(&self.bridge_capacity) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "collector.bridge_capacity must be in 64..=8388608".to_string(),
             ));
         }
         if !(1_000..=10_000_000).contains(&self.max_tracked_instances) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "collector.max_tracked_instances must be in 1000..=10000000".to_string(),
             ));
         }
         if !(100..=120_000).contains(&self.shutdown_timeout_ms) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "collector.shutdown_timeout_ms must be in 100..=120000".to_string(),
             ));
         }
@@ -74,7 +74,7 @@ impl ProcessCollectorConfig {
 }
 
 /// 文件采集器 ETW 会话默认名称。
-pub const DEFAULT_FILE_SESSION_NAME: &str = "USP-FileCollector";
+pub const DEFAULT_FILE_SESSION_NAME: &str = "AEGIRN-FileCollector";
 
 /// Windows 文件系统事件采集器配置（阶段 3 / M2）。作为 `AppConfig.file_collector` 嵌入。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +107,11 @@ pub struct FileCollectorConfig {
     pub resolve_process_instance: bool,
     /// 停止时等待分发任务排空队列的最长时间（毫秒）。
     pub shutdown_timeout_ms: u64,
+    /// 路径前缀黑名单：命中（忽略大小写）的文件事件在分发层直接丢弃，不进入 pipeline。
+    ///
+    /// 默认覆盖系统目录、编译产物目录、包管理器缓存目录等高频垃圾路径。
+    /// 前缀匹配为「开头匹配」，因此目录条目应以 `\\` 或 `/` 结尾以避免误伤同名文件。
+    pub excluded_paths: Vec<String>,
 }
 
 impl Default for FileCollectorConfig {
@@ -121,46 +126,61 @@ impl Default for FileCollectorConfig {
             path_cache_ttl_sec: 120,
             resolve_process_instance: true,
             shutdown_timeout_ms: 5_000,
+            excluded_paths: default_excluded_paths(),
         }
     }
 }
 
+/// 默认路径黑名单：系统目录、编译产物、包管理器缓存。
+///
+/// 全部使用反斜杠结尾的目录前缀，匹配时忽略大小写。
+fn default_excluded_paths() -> Vec<String> {
+    vec![
+        "C:\\Windows\\System32\\".to_string(),
+        "C:\\Windows\\SysWOW64\\".to_string(),
+        "\\target\\debug\\".to_string(),
+        "\\target\\release\\".to_string(),
+        "\\node_modules\\".to_string(),
+        "C:\\ProgramData\\Microsoft\\Windows Defender\\".to_string(),
+    ]
+}
+
 impl FileCollectorConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.session_name.trim().is_empty() {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "file_collector.session_name must not be empty".to_string(),
             ));
         }
         if self.session_name.len() > 200 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "file_collector.session_name must be shorter than 200 bytes".to_string(),
             ));
         }
         // 两个采集器不得共用会话名：同名会话会被后启动者抢占。
         if self.session_name == DEFAULT_SESSION_NAME {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "file_collector.session_name must differ from the process collector session"
                     .to_string(),
             ));
         }
         if !(64..=8_388_608).contains(&self.bridge_capacity) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "file_collector.bridge_capacity must be in 64..=8388608".to_string(),
             ));
         }
         if !(64..=1_048_576).contains(&self.path_cache_capacity) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "file_collector.path_cache_capacity must be in 64..=1048576".to_string(),
             ));
         }
         if !(1..=3_600).contains(&self.path_cache_ttl_sec) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "file_collector.path_cache_ttl_sec must be in 1..=3600".to_string(),
             ));
         }
         if !(100..=120_000).contains(&self.shutdown_timeout_ms) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "file_collector.shutdown_timeout_ms must be in 100..=120000".to_string(),
             ));
         }
@@ -169,7 +189,7 @@ impl FileCollectorConfig {
 }
 
 /// Windows 网络事件采集器配置（阶段 3 / M3-A）。
-pub const DEFAULT_NETWORK_SESSION_NAME: &str = "USP-NetworkCollector";
+pub const DEFAULT_NETWORK_SESSION_NAME: &str = "AEGIRN-NetworkCollector";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -199,32 +219,32 @@ impl Default for NetworkCollectorConfig {
 }
 
 impl NetworkCollectorConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.session_name.trim().is_empty() {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "network_collector.session_name must not be empty".to_string(),
             ));
         }
         if self.session_name.len() > 200 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "network_collector.session_name must be shorter than 200 bytes".to_string(),
             ));
         }
         if self.session_name == DEFAULT_SESSION_NAME
             || self.session_name == DEFAULT_FILE_SESSION_NAME
         {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "network_collector.session_name must differ from process/file collector sessions"
                     .to_string(),
             ));
         }
         if !(64..=8_388_608).contains(&self.bridge_capacity) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "network_collector.bridge_capacity must be in 64..=8388608".to_string(),
             ));
         }
         if !(100..=120_000).contains(&self.shutdown_timeout_ms) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "network_collector.shutdown_timeout_ms must be in 100..=120000".to_string(),
             ));
         }
@@ -233,7 +253,7 @@ impl NetworkCollectorConfig {
 }
 
 /// DNS 采集器 ETW 会话默认名称。
-pub const DEFAULT_DNS_SESSION_NAME: &str = "USP-DnsCollector";
+pub const DEFAULT_DNS_SESSION_NAME: &str = "AEGIRN-DnsCollector";
 
 /// Windows DNS 查询采集器配置（阶段 3 / M3-B）。
 ///
@@ -272,14 +292,14 @@ impl Default for DnsCollectorConfig {
 }
 
 impl DnsCollectorConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.session_name.trim().is_empty() {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "dns_collector.session_name must not be empty".to_string(),
             ));
         }
         if self.session_name.len() > 200 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "dns_collector.session_name must be shorter than 200 bytes".to_string(),
             ));
         }
@@ -290,23 +310,23 @@ impl DnsCollectorConfig {
         ]
         .contains(&self.session_name.as_str())
         {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "dns_collector.session_name must differ from the process/file/network collector sessions"
                     .to_string(),
             ));
         }
         if !(1..=1_000_000).contains(&self.bridge_capacity) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "dns_collector.bridge_capacity must be in 1..=1000000".to_string(),
             ));
         }
         if !(100..=60_000).contains(&self.pair_timeout_ms) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "dns_collector.pair_timeout_ms must be in 100..=60000".to_string(),
             ));
         }
         if !(100..=120_000).contains(&self.shutdown_timeout_ms) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "dns_collector.shutdown_timeout_ms must be in 100..=120000".to_string(),
             ));
         }

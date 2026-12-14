@@ -7,5 +7,8 @@ pub mod health;
 pub mod logging;
 
 pub use health::{HealthAggregator, HealthReport, OverallStatus};
-pub use usp_app_core::{HealthStatus, ModuleHealth};
-pub use logging::{init_tracing, TracingGuard};
+pub use aegirn_app_core::{HealthStatus, ModuleHealth};
+pub use logging::{
+    cleanup_logs, init_service_tracing, init_tracing, service_log_path, LogCleanupReport,
+    TracingGuard, SERVICE_LOG_NAME, SERVICE_LOG_ROTATE_BYTES,
+};

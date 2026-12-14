@@ -3,8 +3,8 @@ use std::sync::RwLock;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use usp_app_common::USPResult;
-use usp_app_core::{HealthStatus, ModuleHealth};
+use aegirn_app_common::AEGIRNResult;
+use aegirn_app_core::{HealthStatus, ModuleHealth};
 
 /// 服务整体状态。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,21 +75,21 @@ impl HealthAggregator {
     }
 
     /// 注册或更新一个模块的健康状态。
-    pub fn update(&self, health: ModuleHealth) -> USPResult<()> {
+    pub fn update(&self, health: ModuleHealth) -> AEGIRNResult<()> {
         let mut guard = self
             .modules
             .write()
-            .map_err(|_| usp_app_common::USPError::Internal("health lock poisoned".to_string()))?;
+            .map_err(|_| aegirn_app_common::AEGIRNError::Internal("health lock poisoned".to_string()))?;
         guard.insert(health.name.clone(), health);
         Ok(())
     }
 
     /// 生成当前健康报告。模块按名称排序，保证输出稳定。
-    pub fn report(&self) -> USPResult<HealthReport> {
+    pub fn report(&self) -> AEGIRNResult<HealthReport> {
         let guard = self
             .modules
             .read()
-            .map_err(|_| usp_app_common::USPError::Internal("health lock poisoned".to_string()))?;
+            .map_err(|_| aegirn_app_common::AEGIRNError::Internal("health lock poisoned".to_string()))?;
         let mut modules: Vec<ModuleHealth> = guard.values().cloned().collect();
         modules.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(HealthReport::from_modules(modules))

@@ -19,11 +19,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use tokio::sync::Notify;
-use usp_app_common::{DeviceId, USPResult};
-use usp_event_model::{BatchEventSink, BatchPersistOutcome, EventType, Severity, StagedBatch, UnifiedEvent};
-use usp_event_pipeline::backpressure::BackpressureConfig;
-use usp_event_pipeline::{
-    CollectorLane, EventPreprocessor, IsolationConfig, IsolatedPipeline, LaneConfig, SchedulerConfig,
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_event_model::{
+    BatchEventSink, BatchPersistOutcome, EventType, Severity, StagedBatch, UnifiedEvent,
+};
+use aegirn_event_pipeline::backpressure::BackpressureConfig;
+use aegirn_event_pipeline::{
+    CollectorLane, EventPreprocessor, IsolatedPipeline, IsolationConfig, LaneConfig,
+    SchedulerConfig,
 };
 
 /// commit 可阻塞的 sink：进入 commit 时通知测试，随后等待 gate。
@@ -37,7 +40,7 @@ struct BlockingSink {
 
 #[async_trait]
 impl BatchEventSink for BlockingSink {
-    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+    async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
         Ok(StagedBatch {
             first_sequence: 1,
             last_sequence: events.len() as u64,
@@ -49,7 +52,7 @@ impl BatchEventSink for BlockingSink {
         &self,
         staged: &StagedBatch,
         _events: &[UnifiedEvent],
-    ) -> USPResult<BatchPersistOutcome> {
+    ) -> AEGIRNResult<BatchPersistOutcome> {
         self.entered.notify_waiters();
         // 等待测试放行；若任务被 abort，此 future 被取消，下面代码不会执行。
         self.gate.notified().await;
@@ -70,7 +73,7 @@ struct PassThrough;
 
 #[async_trait]
 impl EventPreprocessor for PassThrough {
-    async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+    async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>> {
         Ok(Some(event))
     }
     fn name(&self) -> &'static str {
@@ -80,10 +83,22 @@ impl EventPreprocessor for PassThrough {
 
 fn short_timeout_config() -> IsolationConfig {
     IsolationConfig {
-        process: LaneConfig { capacity: 64, weight: 1 },
-        file: LaneConfig { capacity: 64, weight: 1 },
-        network: LaneConfig { capacity: 64, weight: 1 },
-        dns: LaneConfig { capacity: 64, weight: 1 },
+        process: LaneConfig {
+            capacity: 64,
+            weight: 1,
+        },
+        file: LaneConfig {
+            capacity: 64,
+            weight: 1,
+        },
+        network: LaneConfig {
+            capacity: 64,
+            weight: 1,
+        },
+        dns: LaneConfig {
+            capacity: 64,
+            weight: 1,
+        },
         scheduler: SchedulerConfig {
             batch_size: 8,
             max_wait_ms: 10,
@@ -92,6 +107,12 @@ fn short_timeout_config() -> IsolationConfig {
             max_retry_backoff_ms: 20,
             shutdown_timeout_ms: 150,
         },
+        // M4 调度语义测试：关闭检测，保持批次/序号断言与既有口径一致。
+        detection: aegirn_event_pipeline::isolation::DetectionConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        behavior: Default::default(),
     }
 }
 
@@ -152,7 +173,10 @@ async fn shutdown_timeout_aborts_blocked_scheduler_task() {
     // shutdown 应在 150ms 后超时并返回错误；修复前任务仍 detached 继续运行。
     let result = pipeline.shutdown().await;
     assert!(result.is_err(), "shutdown on a blocked sink must time out");
-    assert!(!pipeline.is_running(), "pipeline must report stopped after shutdown");
+    assert!(
+        !pipeline.is_running(),
+        "pipeline must report stopped after shutdown"
+    );
 
     // 放行 gate：若任务已被 abort，被取消的 commit 不会继续执行。
     gate.notify_waiters();

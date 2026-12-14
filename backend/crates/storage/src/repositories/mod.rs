@@ -8,14 +8,14 @@ mod process_repo;
 mod risk_repo;
 
 pub use correlation_repo::{
-    alert_brief, alert_timeline, alerts_referencing, dns_events_for_correlation, domain_timeline,
-    event_facts,
-    instance_event_ids, instance_ids_by_parent_pid, instance_ids_by_pid, instance_timeline,
-    instances_for_device, instances_with_parent_pid,
-    instances_with_pid,
-    ip_timeline, latest_device_id, network_events_for_correlation, process_facts, process_facts_many,
+    alert_brief, alert_timeline, alerts_referencing, correlation_timeline,
+    dns_events_for_correlation, domain_timeline, event_facts, instance_event_ids,
+    instance_ids_by_parent_pid, instance_ids_by_pid, instance_timeline, instances_for_device,
+    instances_with_parent_pid, instances_with_pid, ip_timeline, latest_device_id,
+    network_events_for_correlation, normalize_timeline_types, process_facts, process_facts_many,
     referenced_event_ids, AlertBriefRow, CorrDnsFilter, CorrNetworkFilter, CorrPage, EventFactsRow,
-    ProcessFactsRow, TimelineRow, FACTS_LOOKBACK, MAX_FACTS_BATCH, MAX_REFERENCED_IDS,
+    ProcessFactsRow, TimelineRow, CORRELATION_TIMELINE_TYPES, FACTS_LOOKBACK, MAX_FACTS_BATCH,
+    MAX_REFERENCED_IDS,
 };
 pub use event_repo::{
     EventDetailRow, EventOrder, EventRepository, EventSummary, EventWindow, FileEventFilter,
@@ -27,9 +27,9 @@ pub use monitor_repo::{
     alert_breakdown, alert_count, dns_by_status, dns_by_type, dns_count, dns_events_page,
     dns_top_domains, dns_trend, network_by_protocol, network_count, network_events_page,
     network_top_ips, network_top_ports, network_trend, process_instance, process_timeline,
-    processes_page, AlertSeverityCount, DnsEventRow, DnsRowFilter, NamedCountRow,
-    NetworkEventRow, NetworkRowFilter, ProcessFilter, ProcessInstanceRow, ProcessStatus,
-    ProcessTimelineRow, TrendRow,
+    processes_page, AlertSeverityCount, DnsEventRow, DnsRowFilter, NamedCountRow, NetworkEventRow,
+    NetworkRowFilter, ProcessFilter, ProcessInstanceRow, ProcessStatus, ProcessTimelineRow,
+    TrendRow,
 };
-pub use process_repo::{ProcessRecord, ProcessRepository};
+pub use process_repo::{ProcessRecord, ProcessRepository, ProcessTreeNode, MAX_TREE_DEPTH, MAX_TREE_NODES};
 pub use risk_repo::{RiskEventFilter, RiskEventRepository, RiskEventRow};

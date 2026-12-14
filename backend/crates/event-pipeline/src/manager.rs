@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
-use usp_app_common::{USPError, USPResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
 use crate::backpressure::DropAudit;
 use crate::config::PipelineConfig;
@@ -31,7 +31,7 @@ pub struct PipelineManager {
 }
 
 impl PipelineManager {
-    pub fn new(config: PipelineConfig, sink: Arc<dyn EventSink>) -> USPResult<Self> {
+    pub fn new(config: PipelineConfig, sink: Arc<dyn EventSink>) -> AEGIRNResult<Self> {
         config.validate()?;
         let (tx, rx) = tokio::sync::mpsc::channel(config.queue_capacity);
         let (close, _) = tokio::sync::watch::channel(false);
@@ -48,18 +48,18 @@ impl PipelineManager {
     }
 
     /// 启动流水线，返回生产者句柄。
-    pub async fn start(&mut self) -> USPResult<PipelineResult> {
+    pub async fn start(&mut self) -> AEGIRNResult<PipelineResult> {
         if self.running {
-            return Err(USPError::Pipeline("pipeline already started".to_string()));
+            return Err(AEGIRNError::Pipeline("pipeline already started".to_string()));
         }
         let tx = self
             .tx
             .clone()
-            .ok_or_else(|| USPError::Pipeline("pipeline already started".to_string()))?;
+            .ok_or_else(|| AEGIRNError::Pipeline("pipeline already started".to_string()))?;
         let rx = self
             .rx
             .take()
-            .ok_or_else(|| USPError::Pipeline("pipeline already started".to_string()))?;
+            .ok_or_else(|| AEGIRNError::Pipeline("pipeline already started".to_string()))?;
 
         let producer = EventProducer::new(
             tx.clone(),
@@ -98,7 +98,7 @@ impl PipelineManager {
     }
 
     /// 优雅关闭：停止接收新事件，等待队列处理完成（带超时）。
-    pub async fn shutdown(&mut self) -> USPResult<()> {
+    pub async fn shutdown(&mut self) -> AEGIRNResult<()> {
         if !self.running {
             return Ok(());
         }
@@ -122,7 +122,7 @@ impl PipelineManager {
                 handle.abort();
             }
             warn!("pipeline shutdown timed out; aborting consumers");
-            return Err(USPError::Pipeline("pipeline drain timed out".to_string()));
+            return Err(AEGIRNError::Pipeline("pipeline drain timed out".to_string()));
         }
         info!("pipeline shut down gracefully");
         Ok(())
@@ -239,8 +239,8 @@ mod tests {
     use async_trait::async_trait;
     use chrono::Utc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use usp_app_common::{DeviceId, USPResult};
-    use usp_event_model::{EventType, Severity, UnifiedEvent};
+    use aegirn_app_common::{DeviceId, AEGIRNResult};
+    use aegirn_event_model::{EventType, Severity, UnifiedEvent};
 
     struct CountingSink {
         count: Arc<AtomicUsize>,
@@ -248,7 +248,7 @@ mod tests {
 
     #[async_trait]
     impl EventSink for CountingSink {
-        async fn consume(&self, _event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+        async fn consume(&self, _event: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
             self.count.fetch_add(1, SeqCst);
             Ok(ConsumeOutcome::Success)
         }

@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use usp_app_common::{USPResult, DeviceId};
+use aegirn_app_common::{DeviceId, AEGIRNResult};
 
 use crate::database::Database;
 
@@ -20,7 +20,7 @@ pub struct IngestStat {
 pub struct IngestStatRepository;
 
 impl IngestStatRepository {
-    pub async fn record(db: &Database, stat: &IngestStat) -> USPResult<()> {
+    pub async fn record(db: &Database, stat: &IngestStat) -> AEGIRNResult<()> {
         sqlx::query(
             "INSERT INTO system_ingest_stat \
              (bucket_start, device_id, received, filtered, deduped, dropped, persisted) \
@@ -35,11 +35,15 @@ impl IngestStatRepository {
         .bind(stat.persisted as i64)
         .execute(db.pool())
         .await
-        .map_err(|e| usp_app_common::USPError::Database(format!("ingest stat failed: {}", e)))?;
+        .map_err(|e| aegirn_app_common::AEGIRNError::Database(format!("ingest stat failed: {}", e)))?;
         Ok(())
     }
 
-    pub async fn recent(db: &Database, device_id: DeviceId, limit: i64) -> USPResult<Vec<IngestRow>> {
+    pub async fn recent(
+        db: &Database,
+        device_id: DeviceId,
+        limit: i64,
+    ) -> AEGIRNResult<Vec<IngestRow>> {
         let rows = sqlx::query_as::<_, IngestRow>(
             "SELECT stat_id, bucket_start, received, filtered, deduped, dropped, persisted \
              FROM system_ingest_stat WHERE device_id = ? ORDER BY bucket_start DESC LIMIT ?",
@@ -48,7 +52,9 @@ impl IngestStatRepository {
         .bind(limit.clamp(1, 1000))
         .fetch_all(db.pool())
         .await
-        .map_err(|e| usp_app_common::USPError::Database(format!("ingest stat query failed: {}", e)))?;
+        .map_err(|e| {
+            aegirn_app_common::AEGIRNError::Database(format!("ingest stat query failed: {}", e))
+        })?;
         Ok(rows)
     }
 }

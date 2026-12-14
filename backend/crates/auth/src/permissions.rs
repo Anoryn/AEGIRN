@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use usp_app_common::{USPError, USPResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
 /// 本地 API 能力集合。遵循默认拒绝原则：未显式授予的能力一律拒绝。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -95,9 +95,9 @@ impl Role {
     /// V1 不实现网络阻断（ADR R3）：`ModifyNetworkAccess` 作为高风险能力保留在枚举中，
     /// 仅授予 `Administrator` 且当前**没有任何路由暴露**它，故无实际阻断面；
     /// 未授予 `Observer`/`Auditor`。
-    pub fn authorize(&self, permission: Permission) -> USPResult<()> {
+    pub fn authorize(&self, permission: Permission) -> AEGIRNResult<()> {
         if !self.has(permission) {
-            return Err(USPError::PermissionDenied(format!(
+            return Err(AEGIRNError::PermissionDenied(format!(
                 "role {:?} lacks {:?}",
                 self, permission
             )));

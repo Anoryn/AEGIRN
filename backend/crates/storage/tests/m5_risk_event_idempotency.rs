@@ -3,17 +3,17 @@
 //! 目的：证明风险事件无需新表/新持久化路径——它作为标准 Alert 事件回流
 //! 既有 `security_event` 表，重复处理时靠确定性 event_id 幂等，不产生第二条。
 //!
-//! 硬约束：单项测试 <15 秒；真实 MySQL 通过 `USP_DATABASE_URL` 启用，
+//! 硬约束：单项测试 <15 秒；真实 MySQL 通过 `AEGIRN_DATABASE_URL` 启用，
 //! 未设置则 SKIP 并如实记录；不修改任何数据库结构。
 
 use std::time::Duration;
 
 use chrono::Utc;
-use usp_app_common::{DeviceId, InstanceId};
-use usp_event_model::{
+use aegirn_app_common::{DeviceId, InstanceId};
+use aegirn_event_model::{
     EventType, RiskEventPayload, Severity, UnifiedEvent,
 };
-use usp_storage::{BatchWriter, BatchWriterConfig, Database};
+use aegirn_storage::{BatchWriter, BatchWriterConfig, Database};
 
 /// 风险事件 dedup_key：由 rule_id+version+源事件ID拼音+窗口桶 确定性派生。
 /// 口径：同一输入（含乱序）→ 同一 key；长度受 storage 列约束（≤128、ASCII）。
@@ -74,8 +74,8 @@ fn risk_event(
 #[tokio::test]
 async fn risk_event_persists_via_existing_table_and_is_idempotent() {
     // 单项超时上限 15s（测试体本身应远小于此）。
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-        eprintln!("SKIP: USP_DATABASE_URL not set (real MySQL risk-event test)");
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_DATABASE_URL not set (real MySQL risk-event test)");
         return;
     };
     let db = match tokio::time::timeout(

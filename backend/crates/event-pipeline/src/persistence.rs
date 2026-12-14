@@ -31,19 +31,21 @@
 //! 每批的起始 lane 轮转一位，因此任何 lane 最坏只等 `lane 数 − 1` 批就能排到第一位。
 //! 这既避免"文件队列洪峰吃满整批"，也避免"高权重 lane 永久饿死低权重 lane"。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::Utc;
 use serde::Serialize;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
-use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
-use usp_app_common::{USPError, USPResult};
-use usp_event_model::UnifiedEvent;
+use aegirn_app_common::metrics::{LatencyHistogram, LatencySnapshot};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_event_model::UnifiedEvent;
 
 use crate::isolation::{
     CollectorLane, IsolationConfig, IsolationHealth, LaneProducer, LaneSet, SchedulerConfig,
@@ -51,14 +53,14 @@ use crate::isolation::{
 use crate::queue::QueuedEvent;
 
 /// 批量端口定义在 event-model（与 `EventSink` 同层），此处 re-export 保持
-/// `usp_event_pipeline::persistence::*` 的既有路径可用。
-pub use usp_event_model::{BatchEventSink, BatchPersistOutcome, StagedBatch};
+/// `aegirn_event_pipeline::persistence::*` 的既有路径可用。
+pub use aegirn_event_model::{BatchEventSink, BatchPersistOutcome, StagedBatch};
 
 /// 事件预处理（过滤 → 规范化 → 去重）。返回 `None` 表示"有意过滤/重复"，
 /// 这类事件不进入 WAL，因此不占用 sequence（与既有 `ProcessingSink` 行为一致）。
 #[async_trait]
 pub trait EventPreprocessor: Send + Sync {
-    async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>>;
+    async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>>;
     fn name(&self) -> &'static str;
 }
 
@@ -96,6 +98,32 @@ pub struct SchedulerMetrics {
     pub persist_latency: Option<LatencySnapshot>,
     /// 关闭时仍未能落盘的批次数（应恒为 0；非 0 表示事件未进入 WAL，已如实告警）。
     pub pending_batches: u64,
+    /// 检测阶段生成的告警事件数（随同批写入 WAL 与 MySQL）。
+    pub alerts_generated: u64,
+    /// 因单批上限被丢弃的告警数（计数，不无界增长）。
+    pub alerts_dropped: u64,
+    /// 检测引擎规则错误（隔离执行，不影响主链路）。
+    pub detection_errors: u64,
+    /// 已进入检测阶段的事件数（用于区分"未运行"与"运行但无命中"）。
+    pub detection_events_scanned: u64,
+    /// 行为关联阶段建立的行为链数（含被去重抑制前的原始命中）。
+    pub behavior_hits: u64,
+    /// 行为关联阶段因单批上限被丢弃的告警数。
+    pub behavior_alerts_dropped: u64,
+    /// 行为关联阶段当前活跃主体数（有界）。
+    pub behavior_active_subjects: u64,
+    /// 聚合层：进入聚合层的原始命中总数。
+    pub alerts_raw_triggers: u64,
+    /// 聚合层：被合并进已有周期的命中数。
+    pub alerts_aggregated: u64,
+    /// 聚合层：冷却期内被抑制的命中数。
+    pub alerts_cooldown_suppressed: u64,
+    /// 聚合层：与已输出身份重复而被抑制的次数。
+    pub alerts_dedup_suppressed: u64,
+    /// 聚合层：周期表满载强制冲出的周期数。
+    pub alerts_forced_flushes: u64,
+    /// 聚合层：当前打开的聚合周期数（有界）。
+    pub alerts_active_buckets: u64,
     pub lanes: Vec<LanePersistMetrics>,
 }
 
@@ -111,6 +139,19 @@ struct SchedulerCounters {
     last_batch_size: AtomicU64,
     last_wait_us: AtomicU64,
     pending_batches: AtomicU64,
+    alerts_generated: AtomicU64,
+    alerts_dropped: AtomicU64,
+    detection_errors: AtomicU64,
+    detection_events_scanned: AtomicU64,
+    behavior_hits: AtomicU64,
+    behavior_alerts_dropped: AtomicU64,
+    behavior_active_subjects: AtomicU64,
+    alerts_raw_triggers: AtomicU64,
+    alerts_aggregated: AtomicU64,
+    alerts_cooldown_suppressed: AtomicU64,
+    alerts_dedup_suppressed: AtomicU64,
+    alerts_forced_flushes: AtomicU64,
+    alerts_active_buckets: AtomicU64,
     wait: LatencyHistogram,
     persist: LatencyHistogram,
 }
@@ -244,6 +285,19 @@ impl SchedulerCounters {
             batch_wait: self.wait.snapshot(),
             persist_latency: self.persist.snapshot(),
             pending_batches: self.pending_batches.load(Relaxed),
+            alerts_generated: self.alerts_generated.load(Relaxed),
+            alerts_dropped: self.alerts_dropped.load(Relaxed),
+            detection_errors: self.detection_errors.load(Relaxed),
+            detection_events_scanned: self.detection_events_scanned.load(Relaxed),
+            behavior_hits: self.behavior_hits.load(Relaxed),
+            behavior_alerts_dropped: self.behavior_alerts_dropped.load(Relaxed),
+            behavior_active_subjects: self.behavior_active_subjects.load(Relaxed),
+            alerts_raw_triggers: self.alerts_raw_triggers.load(Relaxed),
+            alerts_aggregated: self.alerts_aggregated.load(Relaxed),
+            alerts_cooldown_suppressed: self.alerts_cooldown_suppressed.load(Relaxed),
+            alerts_dedup_suppressed: self.alerts_dedup_suppressed.load(Relaxed),
+            alerts_forced_flushes: self.alerts_forced_flushes.load(Relaxed),
+            alerts_active_buckets: self.alerts_active_buckets.load(Relaxed),
             lanes: lanes
                 .iter()
                 .map(|(lane, counters)| LanePersistMetrics {
@@ -299,6 +353,13 @@ pub struct PersistenceScheduler {
     close: watch::Sender<bool>,
     /// 下一批的起始 lane，轮转以消除固定起点带来的偏置。
     start_lane: usize,
+    /// 检测阶段（单实例；None 表示关闭检测）。
+    detection: Option<crate::detection_stage::DetectionStage>,
+    /// 行为关联阶段（单实例；None 表示关闭跨维度关联）。
+    behavior: Option<crate::behavior_stage::BehaviorStage>,
+    /// 聚合到期告警的暂存队列：批次无余量时暂存，下一批优先写出。
+    /// 上限等于批大小（有界），溢出计数丢弃并可在指标中观测。
+    deferred_alerts: VecDeque<UnifiedEvent>,
 }
 
 impl PersistenceScheduler {
@@ -313,10 +374,12 @@ impl PersistenceScheduler {
         preprocessor: Arc<dyn EventPreprocessor>,
         sink: Arc<dyn BatchEventSink>,
         notify: Arc<Notify>,
-    ) -> USPResult<Self> {
+        detection: Option<crate::detection_stage::DetectionStage>,
+        behavior: Option<crate::behavior_stage::BehaviorStage>,
+    ) -> AEGIRNResult<Self> {
         isolation.scheduler.validate()?;
         if receivers.is_empty() {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "persistence scheduler requires at least one collector lane".to_string(),
             ));
         }
@@ -341,6 +404,9 @@ impl PersistenceScheduler {
             notify,
             close,
             start_lane: 0,
+            detection,
+            behavior,
+            deferred_alerts: VecDeque::new(),
         })
     }
 
@@ -367,6 +433,42 @@ impl PersistenceScheduler {
         }
     }
 
+    /// 补发暂存告警，并把检测/行为阶段到期的聚合告警并入本批。
+    ///
+    /// `capacity` 是本批事件总数的硬上限（`batch_size` + 告警预算），三个来源共享：
+    /// 先补发上一批暂存，再直接把到期告警放入本批，放不下的进入暂存队列
+    /// （队列上限为批大小，队列也满时计数丢弃 —— 有界降级，可观测）。
+    fn collect_aggregated_alerts(&mut self, events: &mut Vec<UnifiedEvent>, capacity: usize) {
+        let queue_cap = self.config.batch_size;
+        while events.len() < capacity {
+            let Some(alert) = self.deferred_alerts.pop_front() else {
+                break;
+            };
+            self.counters.alerts_generated.fetch_add(1, Relaxed);
+            events.push(alert);
+        }
+
+        let now = Utc::now();
+        let mut due: Vec<UnifiedEvent> = Vec::new();
+        if let Some(detection) = self.detection.as_mut() {
+            due.extend(detection.flush_due(now));
+        }
+        if let Some(behavior) = self.behavior.as_mut() {
+            due.extend(behavior.flush_due(now));
+        }
+        for alert in due {
+            if events.len() < capacity {
+                self.counters.alerts_generated.fetch_add(1, Relaxed);
+                events.push(alert);
+            } else if self.deferred_alerts.len() < queue_cap {
+                self.deferred_alerts.push_back(alert);
+            } else {
+                self.counters.alerts_dropped.fetch_add(1, Relaxed);
+                warn!("aggregated alert deferred queue is full; alert dropped");
+            }
+        }
+    }
+
     async fn run(&mut self, mut close: watch::Receiver<bool>) {
         info!(
             lanes = self.readers.len(),
@@ -376,17 +478,19 @@ impl PersistenceScheduler {
             "persistence scheduler started"
         );
         let batch_size = self.config.batch_size;
+        let fill_capacity = self.fill_capacity();
+        debug_assert_eq!(batch_size, fill_capacity, "填充容量必须等于批大小");
         let max_wait = Duration::from_millis(self.config.max_wait_ms);
 
         loop {
-            let mut batch: Vec<PendingEvent> = Vec::with_capacity(batch_size);
+            let mut batch: Vec<PendingEvent> = Vec::with_capacity(fill_capacity);
             let deadline = Instant::now() + max_wait;
             let mut closing = *close.borrow();
 
             // 组批：不足一批则等到 max_wait，或等到关闭信号。
             loop {
-                let disconnected = self.fill(&mut batch, batch_size);
-                if batch.len() >= batch_size {
+                let disconnected = self.fill(&mut batch, fill_capacity);
+                if batch.len() >= fill_capacity {
                     break;
                 }
                 if disconnected && batch.is_empty() {
@@ -411,7 +515,7 @@ impl PersistenceScheduler {
                 if closing {
                     // 采集器已停止写入：把 lane 中剩余事件取走（受 batch_size 约束，
                     // 其余由关闭阶段的排空循环处理）。
-                    self.fill(&mut batch, batch_size);
+                    self.fill(&mut batch, fill_capacity);
                     break;
                 }
             }
@@ -428,8 +532,9 @@ impl PersistenceScheduler {
             if closing {
                 // 关闭阶段：持续取剩余事件直到 lane 空。
                 loop {
-                    let mut rest: Vec<PendingEvent> = Vec::with_capacity(batch_size);
-                    self.fill(&mut rest, batch_size);
+                    let capacity = self.fill_capacity();
+                    let mut rest: Vec<PendingEvent> = Vec::with_capacity(capacity);
+                    self.fill(&mut rest, capacity);
                     if rest.is_empty() {
                         break;
                     }
@@ -487,6 +592,41 @@ impl PersistenceScheduler {
         self.all_disconnected()
     }
 
+    /// 本批可填充的**采集事件**数。
+    ///
+    /// 固定等于 `batch_size`：批次构成不得因为「是否为告警预留位置」而被压缩。
+    /// 回归背景（P3 收尾）：上一版把告警余量从填充容量里预先扣掉，
+    /// `m4h_scheduler_fairness::commit_retry_never_restages_or_duplicates_sequences`
+    /// 中 50 条事件 / `batch_size=64` 因此被压到 48 填充位，同一逻辑批被拆成 48+2，
+    /// 两次 stage（`stage_calls` 由 1 变 2），违背「重试不重复 stage」的批次语义。
+    fn fill_capacity(&self) -> usize {
+        self.config.batch_size.max(1)
+    }
+
+    /// 告警预算 `(detection, behavior)`：在 `batch_size` **之外**给告警留出的追加空间。
+    ///
+    /// 告警不占用采集事件的批次位置，而是作为追加事件写入同一批次（同一 WAL 序号区间）。
+    /// 这样「满载批次仍能写出告警（不饿死）」与「批次大小稳定（不拆分）」同时成立。
+    /// 预算上限为 `batch_size / 4`，避免小批次配置被告警预算淹没。
+    fn alert_budget(&self) -> (usize, usize) {
+        let detection = self
+            .detection
+            .as_ref()
+            .map_or(0, |stage| stage.max_alerts_per_batch());
+        let behavior = self
+            .behavior
+            .as_ref()
+            .map_or(0, |stage| stage.max_alerts_per_batch());
+        let total = detection + behavior;
+        if total == 0 {
+            return (0, 0);
+        }
+        let budget = total.min(self.config.batch_size / 4).max(1);
+        // 按各阶段自身上限的比例切分：两个阶段都能拿到空间，且不会互相饿死。
+        let detection_budget = detection * budget / total;
+        (detection_budget, budget - detection_budget)
+    }
+
     fn all_disconnected(&self) -> bool {
         self.readers.iter().all(|reader| reader.rx.is_closed())
     }
@@ -521,9 +661,103 @@ impl PersistenceScheduler {
         if filtered > 0 {
             self.counters.events_filtered.fetch_add(filtered, Relaxed);
         }
+        // 1.4) 聚合窗口收口：即使本批没有原始事件也必须执行，
+        // 否则到期的聚合告警只能等到下一批有事件时才写出。
+        // 告警预算在 `batch_size` 之外追加，因此满载批次也不会把告警饿死。
+        let (detection_budget, behavior_budget) = self.alert_budget();
+        let detection_limit = self.config.batch_size.saturating_add(detection_budget);
+        let hard_limit = detection_limit.saturating_add(behavior_budget);
+        self.collect_aggregated_alerts(&mut events, hard_limit);
         if events.is_empty() {
             return;
         }
+
+        // 1.5) 检测：告警随同批 stage/commit（同一 WAL 序号区间），保证不丢失、可重放。
+        // 只在批量路径执行，ETW 采集回调不承担检测成本；告警事件本身不再进入检测。
+        if let Some(detection) = self.detection.as_mut() {
+            let room = detection_limit.saturating_sub(events.len());
+            let alerts = detection.scan(&events, room);
+            if !alerts.is_empty() {
+                self.counters
+                    .alerts_generated
+                    .fetch_add(alerts.len() as u64, Relaxed);
+                events.extend(alerts);
+            }
+            let metrics = detection.metrics();
+            self.counters
+                .alerts_dropped
+                .store(metrics.alerts_dropped, Relaxed);
+            self.counters
+                .detection_errors
+                .store(metrics.detection_errors, Relaxed);
+            self.counters
+                .detection_events_scanned
+                .store(metrics.events_scanned, Relaxed);
+        }
+
+        // 1.6) 跨维度行为关联：与检测阶段同批 stage/commit，保证行为告警同样不丢失、可重放。
+        // 只看本批原始事件（不含刚生成的告警），避免告警回流成链。
+        if let Some(behavior) = self.behavior.as_mut() {
+            // 即使本批没有余量也必须扫描：关联状态需要连续推进，否则行为链永远不成立。
+            // 无余量时的命中进入有界待发队列，下一批优先写出（不丢、不无界）。
+            let room = hard_limit.saturating_sub(events.len());
+            let hits = behavior.scan(&events, room);
+            if !hits.is_empty() {
+                self.counters
+                    .alerts_generated
+                    .fetch_add(hits.len() as u64, Relaxed);
+                events.extend(hits);
+            }
+            let metrics = behavior.metrics();
+            self.counters
+                .behavior_alerts_dropped
+                .store(metrics.alerts_dropped, Relaxed);
+            self.counters
+                .behavior_hits
+                .store(metrics.hits, Relaxed);
+            self.counters
+                .behavior_active_subjects
+                .store(metrics.active_subjects, Relaxed);
+        }
+
+        // 1.7) 聚合层指标汇总（检测 + 行为两处聚合器，口径统一到一个快照）。
+        // 这些数值回答「原始触发多少、聚合后留多少、冷却抑制多少」，
+        // 是判断告警风暴是否被控制的一手依据。
+        {
+            let mut raw = 0u64;
+            let mut aggregated = 0u64;
+            let mut cooldown = 0u64;
+            let mut dedup = 0u64;
+            let mut forced = 0u64;
+            let mut buckets = 0u64;
+            if let Some(detection) = self.detection.as_ref() {
+                let unit = detection.metrics().aggregation;
+                raw += unit.raw_triggers;
+                aggregated += unit.aggregated_triggers;
+                cooldown += unit.cooldown_suppressed;
+                dedup += unit.dedup_suppressed;
+                forced += unit.forced_flushes;
+                buckets += unit.active_buckets;
+            }
+            if let Some(behavior) = self.behavior.as_ref() {
+                let unit = behavior.metrics().aggregation;
+                raw += unit.raw_triggers;
+                aggregated += unit.aggregated_triggers;
+                cooldown += unit.cooldown_suppressed;
+                dedup += unit.dedup_suppressed;
+                forced += unit.forced_flushes;
+                buckets += unit.active_buckets;
+            }
+            self.counters.alerts_raw_triggers.store(raw, Relaxed);
+            self.counters.alerts_aggregated.store(aggregated, Relaxed);
+            self.counters
+                .alerts_cooldown_suppressed
+                .store(cooldown, Relaxed);
+            self.counters.alerts_dedup_suppressed.store(dedup, Relaxed);
+            self.counters.alerts_forced_flushes.store(forced, Relaxed);
+            self.counters.alerts_active_buckets.store(buckets, Relaxed);
+        }
+
 
         let wait = metadata
             .iter()
@@ -531,10 +765,9 @@ impl PersistenceScheduler {
             .max()
             .unwrap_or_default();
         self.counters.wait.record(wait);
-        self.counters.last_wait_us.store(
-            wait.as_micros().min(u64::MAX as u128) as u64,
-            Relaxed,
-        );
+        self.counters
+            .last_wait_us
+            .store(wait.as_micros().min(u64::MAX as u128) as u64, Relaxed);
         self.counters
             .last_batch_size
             .store(events.len() as u64, Relaxed);
@@ -667,7 +900,8 @@ pub struct PersistenceHandle {
 
 impl PersistenceHandle {
     pub fn metrics(&self) -> SchedulerMetrics {
-        self.counters.snapshot(&self.lanes, self.running.load(Relaxed))
+        self.counters
+            .snapshot(&self.lanes, self.running.load(Relaxed))
     }
 
     /// 供 `IsolatedPipeline::view` 构造无锁采样视图。
@@ -694,23 +928,23 @@ impl PersistenceHandle {
     /// 仍在后台持有 lane 接收端/在途批次，而下方 `running` 已被置为 false，
     /// 造成“已关闭但仍在写入”的状态不一致。改为可变借用并在超时分支
     /// `abort()` 并等待任务退出。超时也可能发生在 stage 或预处理期间。
-    pub async fn shutdown(&mut self, timeout: Duration) -> USPResult<()> {
+    pub async fn shutdown(&mut self, timeout: Duration) -> AEGIRNResult<()> {
         self.close.send_replace(true);
         let Some(mut handle) = self.handle.take() else {
             return Ok(());
         };
         let result = match tokio::time::timeout(timeout, &mut handle).await {
             Ok(Ok(())) if self.counters.pending_batches.load(Relaxed) > 0 => Err(
-                USPError::Pipeline("persistence scheduler stopped with batches outside WAL".into()),
+                AEGIRNError::Pipeline("persistence scheduler stopped with batches outside WAL".into()),
             ),
             Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(USPError::Pipeline(format!(
+            Ok(Err(error)) => Err(AEGIRNError::Pipeline(format!(
                 "persistence scheduler task failed: {error}"
             ))),
             Err(_) => {
                 handle.abort();
                 let _ = handle.await;
-                Err(USPError::Pipeline(
+                Err(AEGIRNError::Pipeline(
                     "persistence scheduler drain timed out".to_string(),
                 ))
             }
@@ -738,7 +972,7 @@ impl IsolatedPipeline {
         backpressure: crate::backpressure::BackpressureConfig,
         preprocessor: Arc<dyn EventPreprocessor>,
         sink: Arc<dyn BatchEventSink>,
-    ) -> USPResult<Self> {
+    ) -> AEGIRNResult<Self> {
         isolation.validate()?;
         let lanes = LaneSet::new(isolation.clone(), backpressure)?;
         Ok(Self {
@@ -751,24 +985,40 @@ impl IsolatedPipeline {
         })
     }
 
-    pub fn start(&mut self) -> USPResult<()> {
+    pub fn start(&mut self) -> AEGIRNResult<()> {
         if self.handle.is_some() {
-            return Err(USPError::Pipeline(
+            return Err(AEGIRNError::Pipeline(
                 "isolated pipeline already started".to_string(),
             ));
         }
         let receivers = self.lanes.take_receivers();
         if receivers.is_empty() {
-            return Err(USPError::Pipeline(
+            return Err(AEGIRNError::Pipeline(
                 "isolated pipeline has no collector lane".to_string(),
             ));
         }
+        let detection = self.isolation.detection.enabled.then(|| {
+            crate::detection_stage::DetectionStage::new(
+                aegirn_detection::DetectorConfig::default(),
+                self.isolation.detection.max_alerts_per_batch,
+            )
+        });
+        // 行为关联：配置在装配期已校验，这里再判一次上限，避免非法值进入运行期。
+        let behavior = (self.isolation.behavior.enabled && self.isolation.behavior.validate())
+            .then(|| {
+                crate::behavior_stage::BehaviorStage::new(
+                    self.isolation.behavior.engine_config(),
+                    self.isolation.behavior.max_alerts_per_batch,
+                )
+            });
         let scheduler = PersistenceScheduler::new(
             &self.isolation,
             receivers,
             self.preprocessor.clone(),
             self.sink.clone(),
             self.lanes.notifier(),
+            detection,
+            behavior,
         )?;
         self.handle = Some(scheduler.start());
         Ok(())
@@ -790,11 +1040,7 @@ impl IsolatedPipeline {
                 handle.running_flag(),
                 handle.lane_counters(),
             ),
-            None => (
-                None,
-                Arc::new(AtomicBool::new(false)),
-                Vec::new(),
-            ),
+            None => (None, Arc::new(AtomicBool::new(false)), Vec::new()),
         };
         PipelineView {
             lanes: self.lanes.view_parts(),
@@ -817,7 +1063,7 @@ impl IsolatedPipeline {
             .is_some_and(PersistenceHandle::is_running)
     }
 
-    pub async fn shutdown(&mut self) -> USPResult<()> {
+    pub async fn shutdown(&mut self) -> AEGIRNResult<()> {
         let Some(mut handle) = self.handle.take() else {
             return Ok(());
         };
@@ -844,8 +1090,8 @@ mod tests {
     use std::sync::Mutex;
 
     use chrono::Utc;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity};
 
     use crate::backpressure::BackpressureConfig;
     use crate::isolation::LaneConfig;
@@ -858,6 +1104,7 @@ mod tests {
         commit_failures: AtomicU64,
         next_sequence: AtomicU64,
         persisted: Mutex<Vec<(u64, String)>>,
+        persisted_types: Mutex<Vec<EventType>>,
     }
 
     impl TestSink {
@@ -869,11 +1116,21 @@ mod tests {
                 commit_failures: AtomicU64::new(commit_failures),
                 next_sequence: AtomicU64::new(0),
                 persisted: Mutex::new(Vec::new()),
+                persisted_types: Mutex::new(Vec::new()),
             }
         }
 
         fn persisted_count(&self) -> usize {
             self.persisted.lock().unwrap().len()
+        }
+
+        fn alert_count(&self) -> usize {
+            self.persisted_types
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|kind| **kind == EventType::Alert)
+                .count()
         }
 
         fn persisted_sequences(&self) -> Vec<u64> {
@@ -888,11 +1145,11 @@ mod tests {
 
     #[async_trait]
     impl BatchEventSink for TestSink {
-        async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+        async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
             self.stage_calls.fetch_add(1, SeqCst);
             if self.stage_failures.load(SeqCst) > 0 {
                 self.stage_failures.fetch_sub(1, SeqCst);
-                return Err(USPError::Database("wal unavailable".to_string()));
+                return Err(AEGIRNError::Database("wal unavailable".to_string()));
             }
             let first = self.next_sequence.fetch_add(events.len() as u64, SeqCst) + 1;
             Ok(StagedBatch {
@@ -906,19 +1163,21 @@ mod tests {
             &self,
             staged: &StagedBatch,
             events: &[UnifiedEvent],
-        ) -> USPResult<BatchPersistOutcome> {
+        ) -> AEGIRNResult<BatchPersistOutcome> {
             self.commit_calls.fetch_add(1, SeqCst);
             if self.commit_failures.load(SeqCst) > 0 {
                 self.commit_failures.fetch_sub(1, SeqCst);
-                return Err(USPError::Database("mysql unavailable".to_string()));
+                return Err(AEGIRNError::Database("mysql unavailable".to_string()));
             }
             assert_eq!(staged.events, events.len());
             let mut guard = self.persisted.lock().unwrap();
+            let mut types = self.persisted_types.lock().unwrap();
             for (index, event) in events.iter().enumerate() {
                 guard.push((
                     staged.first_sequence + index as u64,
                     event.event_id.to_string(),
                 ));
+                types.push(event.event_type);
             }
             Ok(BatchPersistOutcome {
                 persisted: events.len() as u64,
@@ -936,7 +1195,7 @@ mod tests {
 
     #[async_trait]
     impl EventPreprocessor for PassThrough {
-        async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+        async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>> {
             Ok(Some(event))
         }
         fn name(&self) -> &'static str {
@@ -949,7 +1208,7 @@ mod tests {
 
     #[async_trait]
     impl EventPreprocessor for DropOdd {
-        async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+        async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>> {
             let odd = event
                 .payload
                 .get("seq")
@@ -993,6 +1252,8 @@ mod tests {
                 max_retry_backoff_ms: 20,
                 shutdown_timeout_ms: 5_000,
             },
+            detection: crate::isolation::DetectionConfig::default(),
+            behavior: Default::default(),
         }
     }
 
@@ -1004,6 +1265,96 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("condition not reached within 5s");
+    }
+
+    fn process_start(
+        instance: aegirn_app_common::InstanceId,
+        parent: Option<aegirn_app_common::InstanceId>,
+        path: &str,
+        seq: u64,
+    ) -> UnifiedEvent {
+        let payload = serde_json::json!({
+            "action": "start", "pid": 4000 + seq as u32, "parent_pid": 4000,
+            "image_path": path, "command_line": null, "user_name": null,
+            "signature_status": 0, "signer": null, "sha256": null,
+            "process_name": "p4-sched.exe", "user_sid": null, "session_id": null,
+            "exit_status": null, "completeness": [],
+            "collector": {"provider":"test","provider_event_id":1,"provider_event_version":1,"recorded_at":"2026-12-13T00:00:00Z"}
+        });
+        let mut event = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Process,
+            Utc::now(),
+            "persistence.test",
+            Severity::Info,
+            payload,
+        );
+        event.process_instance_id = Some(instance);
+        event.parent_instance_id = parent;
+        event.correlation_id = Some(aegirn_app_common::CorrelationId::new());
+        event.dedup_key = Some(format!("p4:{seq}:{}", event.event_id));
+        event
+    }
+
+    #[tokio::test]
+    async fn detection_alerts_are_staged_and_persisted_with_batch() {
+        let sink = Arc::new(TestSink::new(0, 0));
+        let mut isolation = config(100, 20, 10, 2);
+        isolation.detection = crate::isolation::DetectionConfig {
+            enabled: true,
+            max_alerts_per_batch: 8,
+        };
+        let mut pipeline = IsolatedPipeline::with_backpressure(
+            isolation,
+            BackpressureConfig::default(),
+            Arc::new(PassThrough),
+            sink.clone(),
+        )
+        .unwrap();
+        pipeline.start().unwrap();
+
+        let producer = pipeline.producer(CollectorLane::Process);
+        let parent = aegirn_app_common::InstanceId::new();
+        assert!(producer
+            .send(process_start(
+                parent,
+                None,
+                "C:////Windows////System32////services.exe",
+                0
+            ))
+            .await
+            .is_accepted());
+        for seq in 1..=30u64 {
+            assert!(producer
+                .send(process_start(
+                    aegirn_app_common::InstanceId::new(),
+                    Some(parent),
+                    "C:////Windows////System32////cmd.exe",
+                    seq,
+                ))
+                .await
+                .is_accepted());
+        }
+
+        wait_until(|| {
+            pipeline
+                .metrics()
+                .is_some_and(|metrics| metrics.events_persisted >= 31)
+        })
+        .await;
+        let metrics = pipeline.metrics().unwrap();
+        assert_eq!(
+            metrics.alerts_generated, 1,
+            "burst rule fires once at threshold"
+        );
+        assert_eq!(sink.alert_count(), 1, "alert persisted with the batch");
+        assert_eq!(
+            sink.persisted_count(),
+            32,
+            "31 originals + 1 alert in same staged batch"
+        );
+        assert_eq!(metrics.persist_failures, 0);
+        pipeline.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1021,7 +1372,10 @@ mod tests {
         for lane in CollectorLane::ALL {
             let producer = pipeline.producer(lane);
             for seq in 0..200u64 {
-                assert!(producer.send(event(EventType::File, seq)).await.is_accepted());
+                assert!(producer
+                    .send(event(EventType::File, seq))
+                    .await
+                    .is_accepted());
             }
         }
 
@@ -1064,7 +1418,12 @@ mod tests {
         for seq in 0..150u64 {
             producer.send(event(EventType::Process, seq)).await;
         }
-        wait_until(|| pipeline.metrics().is_some_and(|m| m.events_persisted == 150)).await;
+        wait_until(|| {
+            pipeline
+                .metrics()
+                .is_some_and(|m| m.events_persisted == 150)
+        })
+        .await;
 
         let sequences = sink.persisted_sequences();
         assert_eq!(sequences.len(), 150);
@@ -1173,6 +1532,8 @@ mod tests {
             Arc::new(PassThrough),
             Arc::new(TestSink::new(0, 0)),
             lanes.notifier(),
+            None,
+            None,
         )
         .unwrap();
 
@@ -1214,6 +1575,8 @@ mod tests {
             Arc::new(PassThrough),
             Arc::new(TestSink::new(0, 0)),
             lanes.notifier(),
+            None,
+            None,
         )
         .unwrap();
 

@@ -5,22 +5,25 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use usp_app_api::monitoring::{
-    MetricHistoryPoint, MonitoringReceiver, MonitoringSnapshot, PipelineHealthSnapshot,
-    PipelineMetrics,
+use aegirn_app_api::monitoring::{
+    CapacityMetrics, MetricHistoryPoint, MonitoringReceiver, MonitoringSnapshot,
+    PipelineHealthSnapshot, PipelineMetrics,
 };
-use usp_app_common::metrics::SampleWindow;
-use usp_app_common::USPResult;
-use usp_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
-use usp_event_pipeline::processing::ProcessingSink;
-use usp_event_pipeline::{
+use aegirn_app_common::metrics::SampleWindow;
+use aegirn_app_common::AEGIRNResult;
+use aegirn_config::{model::MetricsConfig, AppConfig, MaintenanceConfig, ResolvedPaths};
+use aegirn_event_pipeline::processing::ProcessingSink;
+use aegirn_event_pipeline::{
     BatchEventSink, CollectorLane, DedupConfig, DedupPolicy, Intake, IsolatedPipeline,
     PipelineConfig, PipelineView,
 };
-use usp_storage::wal::{
+use aegirn_storage::wal::{
     BatchSink, BatchSinkMetrics, WalBatchSink, WalManager, WalMetrics, WalOnlyBatchSink,
 };
-use usp_storage::{BatchWriter, BatchWriterConfig, Database, DatabaseMetrics, FlushPolicy, WalConfig};
+use aegirn_storage::{
+    retention, BatchWriter, BatchWriterConfig, CapacityGuard, Database, DatabaseMetrics,
+    FailureCounters, FlushPolicy, RetentionParams, WalConfig,
+};
 
 /// 流水线去重配置。
 ///
@@ -71,6 +74,10 @@ struct Sources {
     database: Option<Arc<Database>>,
     writer: Option<Arc<BatchWriter>>,
     batch: Option<Arc<BatchSink>>,
+    /// 容量写入保护状态（四态 + 丢弃计数），用于可观测性。
+    capacity: Arc<CapacityGuard>,
+    /// 告警证据固定集合指标。
+    evidence_pins: Arc<aegirn_storage::EvidencePinSet>,
     recovering: AtomicBool,
     stopping: AtomicBool,
 }
@@ -82,6 +89,7 @@ pub struct RuntimeMonitor {
     sampler: JoinHandle<()>,
     replay: Option<JoinHandle<()>>,
     maintenance: Option<JoinHandle<()>>,
+    retention: Option<JoinHandle<()>>,
 }
 
 impl RuntimeMonitor {
@@ -89,7 +97,7 @@ impl RuntimeMonitor {
         config: &AppConfig,
         paths: &ResolvedPaths,
         database: Option<Database>,
-    ) -> USPResult<(Self, MonitoringReceiver)> {
+    ) -> AEGIRNResult<(Self, MonitoringReceiver)> {
         let database = database.map(Arc::new);
         let wal_config = WalConfig {
             dir: paths.wal_dir.clone(),
@@ -118,43 +126,81 @@ impl RuntimeMonitor {
         let mut stages = None;
         let mut writer = None;
         let mut batch = None;
+        // 容量写入保护：Protect 态下批量写入只保留重要安全数据行与告警证据。
+        let capacity_guard = Arc::new(CapacityGuard::new(
+            config.maintenance.db_capacity_bytes,
+            config.maintenance.db_warning_pct,
+        ));
+        // 告警证据固定集合：写入路径与清理路径共享同一实例。
+        let evidence_pins = Arc::new(aegirn_storage::EvidencePinSet::default());
+        // 跨重启补种（P3.2）：证据固定集合是进程内状态，重启即清空；这里用已持久化的
+        // 告警载荷（source_event_ids）在启动时重建，避免重启后旧证据先于告警被清理。
+        // 只读、有界（时间窗口 + 行数上限），失败不阻断启动，但如实告警。
+        if let Some(db) = database.as_ref() {
+            match aegirn_storage::hydrate_from_database(db, evidence_pins.as_ref()).await {
+                Ok(report) => {
+                    if report.truncated {
+                        tracing::warn!(
+                            alerts = report.alerts_scanned,
+                            pinned = report.references_pinned,
+                            "alert evidence hydration hit the row limit; older references are not pinned"
+                        );
+                    } else {
+                        tracing::info!(
+                            alerts = report.alerts_scanned,
+                            pinned = report.references_pinned,
+                            "alert evidence pins hydrated from stored alerts"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "alert evidence hydration failed; pins start empty (evidence gaps stay visible)"
+                    );
+                }
+            }
+        }
         if let Some(wal) = wal.as_ref() {
             // MySQL 批量写入器的批次上限与调度器一致：调度器产出的批次必须能被
             // `write_batch` 接受（它拒绝超过自身 batch_size 的批次）。
+            // 批次上限必须与调度器的**硬上限**一致：调度器在 `batch_size` 之外为
+            // 检测/行为告警追加事件（同批 stage），写入器按同一上限接收，否则满批告警被拒。
             let writer_config = BatchWriterConfig {
-                batch_size: config.isolation.scheduler.batch_size,
+                batch_size: config.isolation.batch_hard_limit(),
                 ..Default::default()
             };
-            let (sink, handle): (Arc<dyn BatchEventSink>, BatchSinkHandle) =
-                match database.as_ref() {
-                    Some(db) => {
-                        let batch_writer = Arc::new(BatchWriter::new(writer_config)?);
-                        let batch_sink = Arc::new(BatchSink::new(
-                            db.clone(),
-                            batch_writer.clone(),
-                            wal.clone(),
-                        ));
-                        writer = Some(batch_writer.clone());
-                        batch = Some(batch_sink.clone());
-                        let wal_batch = Arc::new(WalBatchSink::new(
-                            db.clone(),
-                            batch_writer,
-                            wal.clone(),
-                        ));
-                        (wal_batch.clone(), BatchSinkHandle::Database(wal_batch))
-                    }
-                    None => {
-                        let wal_only = Arc::new(WalOnlyBatchSink::new(wal.clone()));
-                        (wal_only.clone(), BatchSinkHandle::WalOnly(wal_only))
-                    }
-                };
+            let (sink, handle): (Arc<dyn BatchEventSink>, BatchSinkHandle) = match database.as_ref()
+            {
+                Some(db) => {
+                    let batch_writer = Arc::new(
+                        BatchWriter::new(writer_config)?
+                            .with_capacity_guard(capacity_guard.clone())
+                            .with_evidence_pins(evidence_pins.clone()),
+                    );
+                    let batch_sink = Arc::new(BatchSink::new(
+                        db.clone(),
+                        batch_writer.clone(),
+                        wal.clone(),
+                    ));
+                    writer = Some(batch_writer.clone());
+                    batch = Some(batch_sink.clone());
+                    let wal_batch =
+                        Arc::new(WalBatchSink::new(db.clone(), batch_writer, wal.clone()));
+                    (wal_batch.clone(), BatchSinkHandle::Database(wal_batch))
+                }
+                None => {
+                    let wal_only = Arc::new(WalOnlyBatchSink::new(wal.clone()));
+                    (wal_only.clone(), BatchSinkHandle::WalOnly(wal_only))
+                }
+            };
             let processing = Arc::new(ProcessingSink::staged(
                 Default::default(),
                 Default::default(),
                 processing_dedup_config(),
             )?);
             let pipeline_config = PipelineConfig::default();
-            let preprocessor: Arc<dyn usp_event_pipeline::EventPreprocessor> = processing.clone();
+            let preprocessor: Arc<dyn aegirn_event_pipeline::EventPreprocessor> = processing.clone();
             let mut isolated = IsolatedPipeline::with_backpressure(
                 config.isolation.clone(),
                 pipeline_config.backpressure.clone(),
@@ -179,6 +225,7 @@ impl RuntimeMonitor {
             }
         }
         let recovering = recovering && batch.is_some();
+        let db_for_retention = database.clone();
         let sources = Arc::new(Sources {
             intake,
             batch_sink: batch_sink_handle,
@@ -187,6 +234,8 @@ impl RuntimeMonitor {
             database,
             writer,
             batch,
+            capacity: capacity_guard.clone(),
+            evidence_pins: evidence_pins.clone(),
             recovering: AtomicBool::new(recovering),
             stopping: AtomicBool::new(false),
         });
@@ -222,6 +271,15 @@ impl RuntimeMonitor {
                 }
             })
         });
+        // 数据保留清理与容量治理（阶段 3）：周期刷新容量状态、分批清理过期数据、
+        // 回收过期日志。随 RuntimeMonitor::shutdown 一起停止，不影响退出。
+        let retention_task = spawn_retention_task(
+            db_for_retention,
+            capacity_guard,
+            evidence_pins,
+            config.maintenance.clone(),
+            paths.log_dir.clone(),
+        );
         let (snapshots, receiver) = watch::channel(None);
         let sampler = tokio::spawn(sample(
             sources.clone(),
@@ -236,6 +294,7 @@ impl RuntimeMonitor {
                 sampler,
                 replay,
                 maintenance,
+                retention: retention_task,
             },
             receiver,
         ))
@@ -279,7 +338,10 @@ impl RuntimeMonitor {
                 tracing::error!(code = error.code(), "pipeline failed to drain");
             }
         }
-        for task in [self.replay, self.maintenance].into_iter().flatten() {
+        for task in [self.replay, self.maintenance, self.retention]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
             let _ = task.await;
         }
@@ -289,6 +351,132 @@ impl RuntimeMonitor {
             }
         }
     }
+}
+
+/// 容量治理快照：把四态与丢弃计数暴露给监控 API，
+/// 使「普通事件被丢弃」不再只存在于日志里。
+fn capacity_metrics(guard: &CapacityGuard) -> CapacityMetrics {
+    CapacityMetrics {
+        state: guard.state(),
+        capacity_bytes: guard.capacity_bytes(),
+        used_bytes: guard.used_bytes(),
+        percent_used: guard.percent_used(),
+        dropped_ordinary: guard.dropped_ordinary(),
+        dropped_process: guard.dropped_of("process"),
+        dropped_file: guard.dropped_of("file"),
+        dropped_network: guard.dropped_of("network"),
+        dropped_dns: guard.dropped_of("dns"),
+        transitions: guard.transitions(),
+        protect_entries: guard.protect_entries(),
+        last_change_at: guard.last_change_at(),
+        disk_pressure: guard.disk_pressure(),
+        binlog_pressure: guard.binlog_pressure(),
+        protecting: guard.protecting(),
+        binlog_bytes: guard.binlog_bytes(),
+    }
+}
+
+/// 启动数据保留清理与容量治理任务。
+///
+/// 周期执行：容量刷新 → 分批清理过期数据（普通事件/重要数据/进程实例/统计）
+/// → 日志保留清理。失败计入连续失败次数，超过上限后本会话暂停对应目标
+/// （不允许无限重试）；abort 即随生命周期停止，不影响正常退出。
+fn spawn_retention_task(
+    database: Option<Arc<Database>>,
+    guard: Arc<CapacityGuard>,
+    pins: Arc<aegirn_storage::EvidencePinSet>,
+    config: MaintenanceConfig,
+    log_dir: std::path::PathBuf,
+) -> Option<JoinHandle<()>> {
+    if !config.enabled {
+        return None;
+    }
+    let params = RetentionParams {
+        delete_batch_size: config.delete_batch_size,
+        max_batches_per_cycle: config.max_batches_per_cycle,
+        event_retention_days: config.event_retention_days,
+        protected_retention_days: config.protected_retention_days,
+        process_retention_days: config.process_retention_days,
+        stat_retention_days: config.stat_retention_days,
+        max_consecutive_failures: config.max_consecutive_failures,
+        disk_free_floor_bytes: config.disk_free_floor_bytes,
+        binlog_budget_bytes: config.binlog_budget_bytes,
+        binlog_protect_bytes: config.binlog_protect_bytes,
+        cleanup_time_budget_ms: config.cleanup_time_budget_ms,
+    };
+    let interval = Duration::from_secs(config.interval_sec);
+    let log_retention_days = config.log_retention_days;
+    let log_max_total_bytes = config.log_max_total_bytes;
+    Some(tokio::spawn(async move {
+        let mut failures = FailureCounters::default();
+        // 启动后稍作延迟，避免与 WAL 恢复重放和预热竞争；随后按间隔循环。
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        loop {
+            if let Some(db) = database.as_ref() {
+                // 物理磁盘保护：探测数据库真实落盘卷（含 binlog/undo/redo）的剩余空间。
+                // 探测失败不伪造数值（None），此时仅按逻辑预算判定。
+                let disk_free = match db.data_volume_free_bytes().await {
+                    Ok(free) => Some(free),
+                    Err(error) => {
+                        tracing::warn!(%error, "disk free-space probe failed; logical budget only");
+                        None
+                    }
+                };
+                // binlog 总量：文件系统口径（不依赖 REPLICATION CLIENT 权限），
+                // 探测失败如实记为未知，不伪造 0。
+                let binlog = match db.binlog_footprint().await {
+                    Ok(footprint) => Some((footprint.total_bytes, footprint.files)),
+                    Err(error) => {
+                        tracing::warn!(%error, "binlog footprint probe failed; binlog budget is unknown");
+                        None
+                    }
+                };
+                let report = retention::run_cycle(
+                    db,
+                    &guard,
+                    &params,
+                    &mut failures,
+                    Some(pins.as_ref()),
+                    disk_free,
+                    binlog,
+                )
+                .await;
+                if !report.errors.is_empty() {
+                    tracing::warn!(errors = ?report.errors, "retention cycle completed with errors");
+                }
+                tracing::info!(
+                    ordinary = report.ordinary_events_deleted,
+                    protected = report.protected_events_deleted,
+                    processes = report.processes_deleted,
+                    stats = report.stats_deleted,
+                    evidence_exempted = report.evidence_exempted,
+                    evidence_exempt_truncated = report.evidence_exempt_truncated,
+                    disk_free_bytes = ?report.disk_free_bytes,
+                    disk_pressure = report.disk_pressure,
+                    binlog_bytes = ?report.binlog_bytes,
+                    binlog_files = ?report.binlog_files,
+                    binlog_over_budget = report.binlog_over_budget,
+                    binlog_pressure = report.binlog_pressure,
+                    capacity_bytes = ?report.capacity_bytes,
+                    capacity_percent = ?report.capacity_percent,
+                    capacity_state = ?report.capacity_state,
+                    "retention cycle done"
+                );
+            }
+            let logs =
+                aegirn_diagnostics::cleanup_logs(&log_dir, log_retention_days, log_max_total_bytes);
+            if !logs.errors.is_empty() {
+                tracing::warn!(errors = ?logs.errors, "log cleanup completed with errors");
+            } else if logs.deleted_files > 0 {
+                tracing::info!(
+                    deleted = logs.deleted_files,
+                    freed_bytes = logs.freed_bytes,
+                    "expired logs cleaned"
+                );
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }))
 }
 
 async fn sample(
@@ -344,6 +532,8 @@ async fn sample(
             database,
             batch_writer: sources.writer.as_ref().map(|writer| writer.metrics()),
             persistence: sources.batch.as_ref().map(|batch| batch.metrics()),
+            capacity: Some(capacity_metrics(&sources.capacity)),
+            evidence_pins: Some(sources.evidence_pins.metrics()),
         };
         let mut health = PipelineHealthSnapshot::evaluate(
             &metrics,

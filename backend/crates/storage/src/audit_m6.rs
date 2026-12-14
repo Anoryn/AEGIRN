@@ -11,7 +11,7 @@
 //!
 //! 运行（手动触发的审计工具，非回归测试）：
 //! ```text
-//! USP_DATABASE_URL=... cargo test -p usp-storage --lib -- --ignored m6_a_audit --nocapture
+//! AEGIRN_DATABASE_URL=... cargo test -p aegirn-storage --lib -- --ignored m6_a_audit --nocapture
 //! ```
 
 use std::time::Instant;
@@ -50,9 +50,11 @@ async fn rows_of(db: &Database, label: &str, sql: &str) -> Option<Vec<sqlx::mysq
 }
 
 async fn scalar_of(db: &Database, label: &str, sql: &str) -> Option<i64> {
-    rows_of(db, label, sql)
-        .await
-        .map(|rows| rows.first().and_then(|r| r.try_get::<i64, _>(0).ok()).unwrap_or(0))
+    rows_of(db, label, sql).await.map(|rows| {
+        rows.first()
+            .and_then(|r| r.try_get::<i64, _>(0).ok())
+            .unwrap_or(0)
+    })
 }
 
 fn window() -> String {
@@ -108,7 +110,12 @@ async fn section_raw_samples(db: &Database) {
                 r.try_get::<serde_json::Value, _>("payload").is_ok()
             );
             if let Ok(value) = r.try_get::<serde_json::Value, _>("payload") {
-                println!("    dns payload keys = {:?}", value.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()));
+                println!(
+                    "    dns payload keys = {:?}",
+                    value
+                        .as_object()
+                        .map(|o| o.keys().cloned().collect::<Vec<_>>())
+                );
             }
         }
         Ok(None) => println!("    （无 dns 事件）"),
@@ -152,8 +159,12 @@ async fn section_totals(db: &Database) {
         if let Some(r) = rows.first() {
             println!(
                 "  event_time=[{:?} .. {:?}]",
-                r.try_get::<Option<chrono::NaiveDateTime>, _>("lo").ok().flatten(),
-                r.try_get::<Option<chrono::NaiveDateTime>, _>("hi").ok().flatten()
+                r.try_get::<Option<chrono::NaiveDateTime>, _>("lo")
+                    .ok()
+                    .flatten(),
+                r.try_get::<Option<chrono::NaiveDateTime>, _>("hi")
+                    .ok()
+                    .flatten()
             );
         }
     }
@@ -168,16 +179,21 @@ async fn section_totals(db: &Database) {
     );
     println!(
         "  全表计数（强制分区扫描，仅作规模参考）≈ {:?}",
-        scalar_of(db, "COUNT(*) 分区扫描", "SELECT COUNT(*) FROM security_event").await
+        scalar_of(
+            db,
+            "COUNT(*) 分区扫描",
+            "SELECT COUNT(*) FROM security_event"
+        )
+        .await
     );
 }
 
 async fn section_by_type(db: &Database) {
     println!("\n== 2. 按 event_type 计数（走 idx_type_time，index-only）==");
-    for event_type in ["process", "file", "network", "dns", "alert", "system", "api", "security", "audit"] {
-        let sql = format!(
-            "SELECT COUNT(*) FROM security_event WHERE event_type = '{event_type}'"
-        );
+    for event_type in [
+        "process", "file", "network", "dns", "alert", "system", "api", "security", "audit",
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM security_event WHERE event_type = '{event_type}'");
         if let Some(count) = scalar_of(db, &format!("{event_type} 总量"), &sql).await {
             let win = scalar_of(
                 db,
@@ -210,7 +226,8 @@ async fn section_coverage(db: &Database) {
                 ORDER BY event_time DESC LIMIT 20000 ) t",
         window()
     );
-    if let Some(rows) = rows_of(db, "process 字段覆盖（最近 20000 条样本）", &sql).await {
+    if let Some(rows) = rows_of(db, "process 字段覆盖（最近 20000 条样本）", &sql).await
+    {
         if let Some(r) = rows.first() {
             println!(
                 "    process total={} no_instance={} start={} exit={} has_pid={} has_parent_pid={}",
@@ -312,7 +329,8 @@ async fn section_distributions(db: &Database) {
            ORDER BY event_time DESC LIMIT 20000 ) t GROUP BY a ORDER BY cnt DESC",
         window()
     );
-    if let Some(rows) = rows_of(db, "file process_attribution（最近 20000 条样本）", &sql).await {
+    if let Some(rows) = rows_of(db, "file process_attribution（最近 20000 条样本）", &sql).await
+    {
         for r in rows {
             println!(
                 "    process_attribution={:?} count={}",
@@ -487,7 +505,10 @@ async fn section_shipping_queries(db: &Database) {
         ),
     )
     .await
-    .and_then(|rows| rows.first().and_then(|r| r.try_get::<Option<i64>, _>("pid").ok().flatten()))
+    .and_then(|rows| {
+        rows.first()
+            .and_then(|r| r.try_get::<Option<i64>, _>("pid").ok().flatten())
+    })
     .unwrap_or(0);
     println!("  样本实例 PID = {pid}");
 
@@ -548,8 +569,15 @@ async fn section_shipping_queries(db: &Database) {
     for (label, sql) in probes {
         let t0 = Instant::now();
         match sqlx::query(&sql).fetch_all(db.pool()).await {
-            Ok(rows) => println!("  [{:>6}ms] {label} -> {} rows", t0.elapsed().as_millis(), rows.len()),
-            Err(error) => println!("  [{:>6}ms] {label} -> FAILED {error}", t0.elapsed().as_millis()),
+            Ok(rows) => println!(
+                "  [{:>6}ms] {label} -> {} rows",
+                t0.elapsed().as_millis(),
+                rows.len()
+            ),
+            Err(error) => println!(
+                "  [{:>6}ms] {label} -> FAILED {error}",
+                t0.elapsed().as_millis()
+            ),
         }
     }
 }
@@ -605,14 +633,14 @@ async fn section_json_decode(url: &str) {
 #[tokio::test]
 #[ignore = "read-only audit probe; run with --ignored --nocapture"]
 async fn m6_a_audit_real_database() {
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-        println!("SKIP: USP_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        println!("SKIP: AEGIRN_DATABASE_URL not set");
         return;
     };
     let db = Database::connect(&url, 2, std::time::Duration::from_secs(5))
         .await
         .expect("audit connection");
-    println!("USP M6-A data audit probe (read-only)");
+    println!("AEGIRN M6-A data audit probe (read-only)");
 
     section_raw_samples(&db).await;
     section_totals(&db).await;
@@ -635,15 +663,31 @@ async fn m6_a_audit_real_database() {
 #[ignore = "one-off test-artifact cleanup"]
 async fn m6_cleanup_legacy_test_rows() {
     use sqlx::Row;
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else { return };
-    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5)).await.unwrap();
-    let before = sqlx::query("SELECT COUNT(*) AS n FROM security_event WHERE dedup_key LIKE 'm6:%'")
-        .fetch_one(db.pool()).await.unwrap().try_get::<i64, _>("n").unwrap_or(0);
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        return;
+    };
+    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    let before =
+        sqlx::query("SELECT COUNT(*) AS n FROM security_event WHERE dedup_key LIKE 'm6:%'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+            .try_get::<i64, _>("n")
+            .unwrap_or(0);
     println!("before = {before}");
     let deleted = sqlx::query("DELETE FROM security_event WHERE dedup_key LIKE 'm6:%'")
-        .execute(db.pool()).await.unwrap().rows_affected();
+        .execute(db.pool())
+        .await
+        .unwrap()
+        .rows_affected();
     let after = sqlx::query("SELECT COUNT(*) AS n FROM security_event WHERE dedup_key LIKE 'm6:%'")
-        .fetch_one(db.pool()).await.unwrap().try_get::<i64, _>("n").unwrap_or(0);
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+        .try_get::<i64, _>("n")
+        .unwrap_or(0);
     println!("deleted = {deleted}, after = {after}");
     assert_eq!(after, 0, "legacy m6 test rows must be gone");
     db.close().await;
@@ -658,8 +702,12 @@ async fn m6_cleanup_legacy_test_rows() {
 #[ignore = "one-off test-artifact cleanup"]
 async fn m6_cleanup_leaked_test_rows() {
     use sqlx::Row;
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else { return };
-    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5)).await.unwrap();
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        return;
+    };
+    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
     // (source 标记, event_type)
     const MARKERS: &[(&str, &str)] = &[
         ("m5fe.monitoring.api.test", "alert"),
@@ -675,23 +723,30 @@ async fn m6_cleanup_leaked_test_rows() {
         let before = sqlx::query(count_sql)
             .bind(*event_type)
             .bind(*marker)
-            .fetch_one(db.pool()).await.unwrap()
-            .try_get::<i64, _>("n").unwrap_or(0);
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+            .try_get::<i64, _>("n")
+            .unwrap_or(0);
         if before == 0 {
             println!("{marker}: clean");
             continue;
         }
-        let deleted = sqlx::query(
-            "DELETE FROM security_event WHERE event_type = ? AND source = ?",
-        )
-        .bind(*event_type)
-        .bind(*marker)
-        .execute(db.pool()).await.unwrap().rows_affected();
+        let deleted = sqlx::query("DELETE FROM security_event WHERE event_type = ? AND source = ?")
+            .bind(*event_type)
+            .bind(*marker)
+            .execute(db.pool())
+            .await
+            .unwrap()
+            .rows_affected();
         println!("{marker}: before={before} deleted={deleted}");
     }
     let left = sqlx::query("SELECT COUNT(*) AS n FROM security_event WHERE dedup_key LIKE 'm6:%'")
-        .fetch_one(db.pool()).await.unwrap()
-        .try_get::<i64, _>("n").unwrap_or(0);
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+        .try_get::<i64, _>("n")
+        .unwrap_or(0);
     println!("remaining m6 dedup rows = {left}");
     db.close().await;
 }
@@ -704,8 +759,12 @@ async fn m6_cleanup_leaked_test_rows() {
 #[ignore = "read-only environment audit"]
 async fn m6_environment_db_audit() {
     use sqlx::Row;
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else { return };
-    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5)).await.unwrap();
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        return;
+    };
+    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
 
     let one = |sql: &'static str| {
         let db = db.clone();
@@ -730,14 +789,22 @@ async fn m6_environment_db_audit() {
     }
 
     println!("== 2. 未写入的表（证明未产生测试数据）==");
-    println!("  process_instance 行数 = {}", one("SELECT COUNT(*) FROM process_instance").await);
+    println!(
+        "  process_instance 行数 = {}",
+        one("SELECT COUNT(*) FROM process_instance").await
+    );
 
     println!("== 3. 事务与连接 ==");
-    println!("  未提交事务数 = {}", one("SELECT COUNT(*) FROM information_schema.INNODB_TRX").await);
+    println!(
+        "  未提交事务数 = {}",
+        one("SELECT COUNT(*) FROM information_schema.INNODB_TRX").await
+    );
     let rows = sqlx::query(
         "SELECT ID, USER, HOST, DB, COMMAND, TIME FROM information_schema.PROCESSLIST ORDER BY ID",
     )
-    .fetch_all(db.pool()).await.unwrap();
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
     println!("  当前连接数 = {}", rows.len());
     for r in rows {
         println!(
@@ -762,15 +829,22 @@ async fn m6_environment_db_audit() {
          LEFT JOIN security_event e ON e.event_id = t.sid \
          WHERE e.event_id IS NULL",
     )
-    .fetch_one(db.pool()).await.unwrap_or(-1);
+    .fetch_one(db.pool())
+    .await
+    .unwrap_or(-1);
     println!("  引用但不存在的事件数 = {orphan}");
 
     println!("== 5. 库身份 ==");
-    let row = sqlx::query("SELECT DATABASE() AS db, NOW() AS now").fetch_one(db.pool()).await.unwrap();
+    let row = sqlx::query("SELECT DATABASE() AS db, NOW() AS now")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
     println!(
         "  database={:?} server_now={:?}",
         row.try_get::<Option<String>, _>("db").ok().flatten(),
-        row.try_get::<Option<chrono::NaiveDateTime>, _>("now").ok().flatten()
+        row.try_get::<Option<chrono::NaiveDateTime>, _>("now")
+            .ok()
+            .flatten()
     );
 
     println!("== 6. 近 1 小时各类型事件量（确认采集仍在正常写入）==");
@@ -779,7 +853,10 @@ async fn m6_environment_db_audit() {
             "SELECT COUNT(*) FROM security_event FORCE INDEX (idx_type_time) \
              WHERE event_type = '{t}' AND event_time >= DATE_SUB(NOW(), INTERVAL 1 HOUR)"
         );
-        let n: i64 = sqlx::query_scalar(&sql).fetch_one(db.pool()).await.unwrap_or(-1);
+        let n: i64 = sqlx::query_scalar(&sql)
+            .fetch_one(db.pool())
+            .await
+            .unwrap_or(-1);
         println!("  {t} = {n}");
     }
 
@@ -791,8 +868,12 @@ async fn m6_environment_db_audit() {
 #[ignore = "read-only audit detail"]
 async fn m6_environment_db_audit_detail() {
     use sqlx::Row;
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else { return };
-    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5)).await.unwrap();
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        return;
+    };
+    let db = Database::connect(&url, 1, std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
 
     println!("== 遗留测试行明细 ==");
     let rows = sqlx::query(
@@ -810,8 +891,12 @@ async fn m6_environment_db_audit_detail() {
             r.try_get::<String, _>("event_type").ok(),
             r.try_get::<Option<String>, _>("source").ok().flatten(),
             r.try_get::<i64, _>("n").unwrap_or(0),
-            r.try_get::<Option<chrono::NaiveDateTime>, _>("first_t").ok().flatten(),
-            r.try_get::<Option<chrono::NaiveDateTime>, _>("last_t").ok().flatten(),
+            r.try_get::<Option<chrono::NaiveDateTime>, _>("first_t")
+                .ok()
+                .flatten(),
+            r.try_get::<Option<chrono::NaiveDateTime>, _>("last_t")
+                .ok()
+                .flatten(),
         );
     }
 
@@ -829,7 +914,9 @@ async fn m6_environment_db_audit_detail() {
          WHERE a.event_type='alert' AND e.event_id IS NULL \
          LIMIT 15",
     )
-    .fetch_all(db.pool()).await.unwrap_or_default();
+    .fetch_all(db.pool())
+    .await
+    .unwrap_or_default();
     if rows.is_empty() {
         println!("  （查询未返回明细，可能 JSON_TABLE 用法与 8.4 差异）");
     }
@@ -838,7 +925,9 @@ async fn m6_environment_db_audit_detail() {
             "  alert={:?} source={:?} alert_time={:?} missing_ref={:?}",
             r.try_get::<Option<String>, _>("aid").ok().flatten(),
             r.try_get::<Option<String>, _>("asrc").ok().flatten(),
-            r.try_get::<Option<chrono::NaiveDateTime>, _>("at").ok().flatten(),
+            r.try_get::<Option<chrono::NaiveDateTime>, _>("at")
+                .ok()
+                .flatten(),
             r.try_get::<Option<String>, _>("sid").ok().flatten(),
         );
     }
@@ -848,7 +937,9 @@ async fn m6_environment_db_audit_detail() {
         "SELECT source, COUNT(*) AS n FROM security_event \
          FORCE INDEX (idx_type_time) WHERE event_type='alert' GROUP BY source ORDER BY n DESC",
     )
-    .fetch_all(db.pool()).await.unwrap();
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
     for r in rows {
         println!(
             "  source={:?} n={}",

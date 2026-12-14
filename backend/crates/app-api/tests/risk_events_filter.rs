@@ -7,7 +7,7 @@
 //! - SQL 注入字符串作为绑定参数处理，不改变结果、不产生 SQL 错误；
 //! - `EXPLAIN` 证明查询命中 `idx_type_time`，不出现全表扫描（`type != ALL`）。
 //!
-//! 真实 MySQL 用例通过 `USP_M9_DATABASE_URL` 启用，未设置时如实 SKIP；
+//! 真实 MySQL 用例通过 `AEGIRN_M9_DATABASE_URL` 启用，未设置时如实 SKIP；
 //! 所有用例均为确定性短查询，单项远小于 15 秒，并在结束时按精确 `event_id` 自清理。
 
 use std::sync::Arc;
@@ -18,14 +18,14 @@ use axum::http::{Request, StatusCode};
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use usp_app_api::routes::build_router;
-use usp_app_api::state::AppState;
-use usp_app_common::{DeviceId, InstanceId};
-use usp_auth::{Role, TokenVerifier};
-use usp_diagnostics::HealthAggregator;
-use usp_event_model::{EventType, RiskEventPayload, Severity, UnifiedEvent};
-use usp_storage::repositories::{EventOrder, RiskEventFilter, RiskEventRepository};
-use usp_storage::{run_migrations, BatchWriter, Database};
+use aegirn_app_api::routes::build_router;
+use aegirn_app_api::state::AppState;
+use aegirn_app_common::{DeviceId, InstanceId};
+use aegirn_auth::{Role, TokenVerifier};
+use aegirn_diagnostics::HealthAggregator;
+use aegirn_event_model::{EventType, RiskEventPayload, Severity, UnifiedEvent};
+use aegirn_storage::repositories::{EventOrder, RiskEventFilter, RiskEventRepository};
+use aegirn_storage::{run_migrations, BatchWriter, Database};
 
 const TOKEN: &str = "risk-events-filter-token";
 /// 本测试专用的 fixture 来源标记：仅用于清理上一次中断运行遗留的行，
@@ -225,11 +225,11 @@ async fn cleanup(url: &str, ids: &[String]) {
 
 /// 超时限制说明：真实 MySQL；连接超时 5 秒、查询内部上限 2 秒，fixture 7 行、
 /// 全部为确定性短查询与一次 EXPLAIN，实测 < 1 秒，远小于 15 秒。未设置
-/// `USP_M9_DATABASE_URL` 时立即 SKIP。
+/// `AEGIRN_M9_DATABASE_URL` 时立即 SKIP。
 #[tokio::test]
 async fn mysql_pushdown_filters_match_old_application_logic() {
-    let Ok(url) = std::env::var("USP_M9_DATABASE_URL") else {
-        eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
         return;
     };
     let db = Database::connect(&url, 4, Duration::from_secs(5))
@@ -521,8 +521,8 @@ async fn mysql_pushdown_filters_match_old_application_logic() {
 /// 超时限制说明：真实 MySQL；单次 EXPLAIN，实测 < 0.1 秒。
 #[tokio::test]
 async fn mysql_pushdown_plan_uses_type_time_index() {
-    let Ok(url) = std::env::var("USP_M9_DATABASE_URL") else {
-        eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
         return;
     };
     let db = Database::connect(&url, 2, Duration::from_secs(5))

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tracing::{error, info, warn};
-use usp_event_model::UnifiedEvent;
+use aegirn_event_model::UnifiedEvent;
 
 use super::config::WalStatus;
 use super::error::WalError;
@@ -200,8 +200,8 @@ mod tests {
     use crate::wal::format::WalRecord;
     use crate::wal::segment::{encode_event_record, SegmentWriter};
     use chrono::Utc;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity, UnifiedEvent};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity, UnifiedEvent};
 
     fn sample_event() -> UnifiedEvent {
         UnifiedEvent::new(

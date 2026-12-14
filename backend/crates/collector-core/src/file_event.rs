@@ -25,7 +25,7 @@
 
 use crate::event::file_name_of;
 use chrono::{DateTime, Datelike, Utc};
-use usp_event_model::FileOperation;
+use aegirn_event_model::FileOperation;
 
 /// 文件事件缺失字段的稳定标识。写入 `FilePayload.completeness`。
 pub mod file_fields {
@@ -50,7 +50,7 @@ pub const ETW_FILE_SOURCE: &str = "etw.kernel_file";
 /// 提供程序名称，用于诊断与审计（不写入事件字段）。
 pub const ETW_FILE_PROVIDER: &str = "Microsoft-Windows-Kernel-File";
 
-/// 文件事件动作。与 `usp_event_model::FileOperation` 的映射在 [`FileEventKind::operation`]。
+/// 文件事件动作。与 `aegirn_event_model::FileOperation` 的映射在 [`FileEventKind::operation`]。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileEventKind {
     /// 创建新文件（ETW `CreateNewFile`，事件 ID 30）。

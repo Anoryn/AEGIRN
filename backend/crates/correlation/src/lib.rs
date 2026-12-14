@@ -1,7 +1,7 @@
-//! USP 关联分析 crate（阶段 4 / M6）。
+//! AEGIRN 关联分析 crate（阶段 4 / M6）。
 //!
 //! 本 crate **只承载关联语义的纯逻辑**：证据等级、关联类型、关联依据、
-//! 时间窗校验与算法版本号。它不访问数据库、不依赖 `usp-storage`、不缓存状态，
+//! 时间窗校验与算法版本号。它不访问数据库、不依赖 `aegirn-storage`、不缓存状态，
 //! 因此所有判定都可在毫秒级纯内存测试中验证。
 //!
 //! 设计原则（M6 第一原则）：
@@ -12,6 +12,7 @@
 //! 3. **PID 永不作唯一标识**：所有基于 PID 的匹配必须附带时间窗判定。
 
 pub mod attribution;
+pub mod behavior;
 pub mod evidence;
 pub mod instance;
 pub mod lineage;
@@ -20,6 +21,10 @@ pub mod temporal;
 pub use attribution::{
     attribute_by_instance_id, attribute_by_pid, link_dns_to_connection, Attribution,
     CollectorAttribution, DnsConnectionInput,
+};
+pub use behavior::{
+    BehaviorConfig, BehaviorCorrelator, BehaviorEvidence, BehaviorHit, BehaviorRisk,
+    BehaviorStats, Observation, ObservationKind, BEHAVIOR_ALGORITHM_VERSION,
 };
 pub use evidence::{
     CorrelationBasis, CorrelationKind, CorrelationReason, EvidenceLevel, ALGORITHM_VERSION,

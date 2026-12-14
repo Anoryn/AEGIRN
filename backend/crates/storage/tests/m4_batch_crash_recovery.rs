@@ -11,17 +11,17 @@
 //!
 //! MySQL 侧的幂等（重启后重复写入不产生重复行）由
 //! `wal_sink::tests::full_chain_mysql_commit_then_ack_then_replay_idempotent` 覆盖，
-//! 该用例需要 `USP_DATABASE_URL`，此处不重复。
+//! 该用例需要 `AEGIRN_DATABASE_URL`，此处不重复。
 
 use std::sync::Arc;
 
 use chrono::Utc;
-use usp_app_common::DeviceId;
-use usp_event_model::{BatchEventSink, EventType, Severity, UnifiedEvent};
-use usp_storage::wal::config::{FlushPolicy, WalConfig};
-use usp_storage::wal::manager::WalManager;
-use usp_storage::wal::recovery::RecoveryReport;
-use usp_storage::wal::wal_sink::WalOnlyBatchSink;
+use aegirn_app_common::DeviceId;
+use aegirn_event_model::{BatchEventSink, EventType, Severity, UnifiedEvent};
+use aegirn_storage::wal::config::{FlushPolicy, WalConfig};
+use aegirn_storage::wal::manager::WalManager;
+use aegirn_storage::wal::recovery::RecoveryReport;
+use aegirn_storage::wal::wal_sink::WalOnlyBatchSink;
 
 fn wal_config(dir: &std::path::Path) -> WalConfig {
     WalConfig {

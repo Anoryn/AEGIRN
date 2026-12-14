@@ -14,11 +14,11 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use tracing::{error, info};
-use usp_collector_core::dns_event::{
+use aegirn_collector_core::dns_event::{
     is_service_side, EVENT_DNS_NETWORK_QUERY_COMPLETE, EVENT_DNS_NETWORK_QUERY_START,
     EVENT_DNS_QUERY_COMPLETE, EVENT_DNS_QUERY_START,
 };
-use usp_collector_core::{dns_fields, BridgeOffer, DnsCollectorMetrics, QueryPhase, RawDnsEvent};
+use aegirn_collector_core::{dns_fields, BridgeOffer, DnsCollectorMetrics, QueryPhase, RawDnsEvent};
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::System::Diagnostics::Etw::EVENT_RECORD;
@@ -163,7 +163,7 @@ fn build_event(
 /// DNS 事件回调上下文。由会话持有 `Arc`，回调通过 `EVENT_RECORD.UserContext` 取回。
 pub struct DnsCallbackContext {
     pub metrics: Arc<DnsCollectorMetrics>,
-    pub bridge: usp_collector_core::bridge::Bridge<RawDnsEvent>,
+    pub bridge: aegirn_collector_core::bridge::Bridge<RawDnsEvent>,
     /// 已记录过属性表的事件 ID 位掩码（诊断每个事件 ID 一次，避免刷日志）。
     schema_seen: AtomicU64,
 }
@@ -171,7 +171,7 @@ pub struct DnsCallbackContext {
 impl DnsCallbackContext {
     pub fn new(
         metrics: Arc<DnsCollectorMetrics>,
-        bridge: usp_collector_core::bridge::Bridge<RawDnsEvent>,
+        bridge: aegirn_collector_core::bridge::Bridge<RawDnsEvent>,
     ) -> Self {
         Self {
             metrics,

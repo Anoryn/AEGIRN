@@ -5,8 +5,8 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use usp_app_common::{CorrelationId, DeviceId};
-use usp_event_model::{EventType, RiskEventPayload, Severity, UnifiedEvent};
+use aegirn_app_common::{CorrelationId, DeviceId};
+use aegirn_event_model::{EventType, RiskEventPayload, Severity, UnifiedEvent};
 use uuid::Uuid;
 
 /// 风险等级。文本口径与 `RiskEventPayload.risk_level` 一致。
@@ -101,7 +101,11 @@ impl RuleHit {
     /// 幂等键：`(rule_id, rule_version, 排序后的 source_event_ids, window_bucket)`。
     /// 与 `module-contract.md` 第 3 节一致；不含 `detected_at`，因此重复处理同一批事件结果一致。
     pub fn dedup_key(&self, window_secs: u64) -> String {
-        let mut ids: Vec<String> = self.source_event_ids.iter().map(|id| id.to_string()).collect();
+        let mut ids: Vec<String> = self
+            .source_event_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
         ids.sort_unstable();
         let bucket = self
             .source_event_time
@@ -154,7 +158,11 @@ impl From<RuleHit> for RiskEventPayload {
             reason: hit.reason,
             confidence: hit.confidence,
             evidence: hit.evidence,
-            source_event_ids: hit.source_event_ids.iter().map(|id| id.to_string()).collect(),
+            source_event_ids: hit
+                .source_event_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect(),
             detected_at: hit.detected_at,
             source_event_time: hit.source_event_time,
         }
@@ -216,9 +224,7 @@ impl DetectorConfig {
             max_subjects: self.max_subjects.clamp(1, HARD_MAX_SUBJECTS),
             window_events: self.window_events.clamp(1, HARD_MAX_WINDOW_EVENTS),
             window_secs: self.window_secs.clamp(1, 86_400),
-            max_rules_per_event: self
-                .max_rules_per_event
-                .clamp(1, HARD_MAX_RULES_PER_EVENT),
+            max_rules_per_event: self.max_rules_per_event.clamp(1, HARD_MAX_RULES_PER_EVENT),
         }
     }
 }

@@ -31,9 +31,9 @@ export default function App() {
   const [openHealth, setOpenHealth] = useState(false);
   const [investigation, setInvestigation] = useState<InvestigationTarget | null>(null);
   const main = useRef<HTMLElement>(null);
-  const appearance = useLocalPreference('usp.appearance', 'system', decodeTheme);
+  const appearance = useLocalPreference('aegirn.appearance', 'system', decodeTheme);
   const reviews = useLocalPreference(REVIEW_KEY, {}, decodeReviews);
-  const notifications = useLocalPreference('usp.priority-reminders', true, (value) => value !== false);
+  const notifications = useLocalPreference('aegirn.priority-reminders', true, (value) => value !== false);
 
   function navigate(page: Page) {
     if (selected === page) return;

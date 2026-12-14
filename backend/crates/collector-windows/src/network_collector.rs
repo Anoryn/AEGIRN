@@ -1,6 +1,6 @@
 //! Windows 网络事件采集器：独立 ETW 会话、单线程分发、连接字节归并。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -9,9 +9,9 @@ use chrono::{DateTime, Utc};
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
-use usp_app_common::{DeviceId, USPError, USPResult};
-use usp_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
-use usp_collector_core::{
+use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
+use aegirn_collector_core::{
     channel, network_fields, InstanceTracker, NetworkCollectorConfig, NetworkCollectorMetrics,
     NetworkDirection, NetworkEventSink, NetworkProcessAttribution, RawNetworkEvent, SubmitOutcome,
 };
@@ -30,7 +30,7 @@ pub struct WindowsNetworkCollector {
     metrics: Arc<NetworkCollectorMetrics>,
     tracker: Option<Arc<Mutex<InstanceTracker>>>,
     session: Option<EtwSession>,
-    bridge: Option<usp_collector_core::bridge::Bridge<RawNetworkEvent>>,
+    bridge: Option<aegirn_collector_core::bridge::Bridge<RawNetworkEvent>>,
     dispatcher: Option<JoinHandle<()>>,
     state: CollectorState,
     last_error: Option<String>,
@@ -90,12 +90,21 @@ impl WindowsNetworkCollector {
         }
     }
 
-    pub async fn start_with_device(&mut self, device_id: DeviceId) -> USPResult<()> {
+    pub async fn start_with_device(&mut self, device_id: DeviceId) -> AEGIRNResult<()> {
         if matches!(
             self.state,
             CollectorState::Running | CollectorState::Degraded
         ) {
-            return Ok(());
+            if self
+                .session
+                .as_ref()
+                .is_some_and(EtwSession::is_running)
+            {
+                return Ok(());
+            }
+
+            warn!(session = %self.config.session_name, "network ETW consumer exited; restarting collector");
+            self.stop_collector().await?;
         }
         self.config.validate()?;
         self.state = CollectorState::Starting;
@@ -144,7 +153,7 @@ impl WindowsNetworkCollector {
         Ok(())
     }
 
-    pub async fn stop_collector(&mut self) -> USPResult<()> {
+    pub async fn stop_collector(&mut self) -> AEGIRNResult<()> {
         if self.state == CollectorState::Stopped {
             return Ok(());
         }
@@ -160,7 +169,7 @@ impl WindowsNetworkCollector {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => result = Err(error),
                 Err(join_error) => {
-                    result = Err(USPError::Internal(format!(
+                    result = Err(AEGIRNError::Internal(format!(
                         "network ETW stop task failed: {join_error}"
                     )))
                 }
@@ -168,7 +177,7 @@ impl WindowsNetworkCollector {
         }
         // EtwSession::stop 已按 CloseTrace → ControlTraceW(STOP) → join 执行。
         if session_exists_named(&self.config.session_name) {
-            result = Err(USPError::Internal(
+            result = Err(AEGIRNError::Internal(
                 "network ETW session still exists after stop".to_string(),
             ));
         }
@@ -182,11 +191,11 @@ impl WindowsNetworkCollector {
             {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    result = Err(USPError::Internal(format!(
+                    result = Err(AEGIRNError::Internal(format!(
                         "network dispatcher failed: {error}"
                     )))
                 }
-                Err(_) => result = Err(USPError::Timeout),
+                Err(_) => result = Err(AEGIRNError::Timeout),
             }
         }
         self.state = if result.is_ok() {
@@ -204,7 +213,12 @@ impl WindowsNetworkCollector {
     fn health_status(&self) -> HealthStatus {
         match self.state {
             CollectorState::Starting => HealthStatus::Starting,
-            CollectorState::Running if self.metrics.snapshot().has_loss() => HealthStatus::Degraded,
+            CollectorState::Running
+                if self.metrics.snapshot().has_loss()
+                    || !self.session.as_ref().is_some_and(EtwSession::is_running) =>
+            {
+                HealthStatus::Degraded
+            }
             CollectorState::Running => HealthStatus::Healthy,
             CollectorState::Degraded => HealthStatus::Degraded,
             CollectorState::Stopping | CollectorState::Stopped => HealthStatus::Stopped,
@@ -214,9 +228,10 @@ impl WindowsNetworkCollector {
 
     fn health_message(&self) -> String {
         format!(
-            "state={} session={} elevated={} send_recv={} process_tracking={} {}",
+            "state={} session={} session_active={} elevated={} send_recv={} process_tracking={} {}",
             self.state.as_str(),
             self.config.session_name,
+            self.session.as_ref().is_some_and(EtwSession::is_running),
             self.probe.elevated,
             self.config.include_send_recv,
             self.tracker.is_some(),
@@ -225,19 +240,27 @@ impl WindowsNetworkCollector {
     }
 }
 
+impl WindowsNetworkCollector {
+    /// 同步健康快照。与 `Module::health` 等价但不含任何 await，
+    /// 供 bootstrap 健康刷新任务在不持 tokio 锁跨 await 的前提下取样。
+    pub fn health_snapshot(&self) -> ModuleHealth {
+        ModuleHealth::new(self.name(), self.health_status()).with_message(self.health_message())
+    }
+}
+
 #[async_trait]
 impl Module for WindowsNetworkCollector {
     fn name(&self) -> &'static str {
         "collector-network"
     }
-    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()> {
+    async fn start(&mut self, ctx: &ModuleContext) -> AEGIRNResult<()> {
         self.start_with_device(ctx.device_id).await
     }
-    async fn stop(&mut self) -> USPResult<()> {
+    async fn stop(&mut self) -> AEGIRNResult<()> {
         self.stop_collector().await
     }
     async fn health(&self) -> ModuleHealth {
-        ModuleHealth::new(self.name(), self.health_status()).with_message(self.health_message())
+        self.health_snapshot()
     }
 }
 
@@ -252,26 +275,39 @@ struct ConnectionBytes {
 #[derive(Debug)]
 struct ConnectionCache {
     entries: HashMap<u64, ConnectionBytes>,
+    eviction_order: BTreeSet<(DateTime<Utc>, u64)>,
+    capacity: usize,
 }
 
 impl ConnectionCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            eviction_order: BTreeSet::new(),
+            capacity: CONNECTION_CACHE_CAPACITY,
+        }
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            eviction_order: BTreeSet::new(),
+            capacity,
         }
     }
 
     fn observe(&mut self, event: &mut RawNetworkEvent, include_send_recv: bool) {
         let Some(conn_id) = event.conn_id else { return };
         let now = event.timestamp;
-        if self.entries.len() >= CONNECTION_CACHE_CAPACITY && !self.entries.contains_key(&conn_id) {
-            if let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, value)| value.last_seen.unwrap_or(now))
-                .map(|(key, _)| *key)
-            {
-                self.entries.remove(&oldest);
+        if let Some(last_seen) = self
+            .entries
+            .get(&conn_id)
+            .and_then(|entry| entry.last_seen)
+        {
+            self.eviction_order.remove(&(last_seen, conn_id));
+        } else if self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.eviction_order.pop_first() {
+                self.entries.remove(&oldest.1);
             }
         }
         let entry = self.entries.entry(conn_id).or_default();
@@ -295,8 +331,10 @@ impl ConnectionCache {
             }
         }
         entry.last_seen = Some(now);
+        self.eviction_order.insert((now, conn_id));
         if event.event_id == 13 {
             self.entries.remove(&conn_id);
+            self.eviction_order.remove(&(now, conn_id));
         }
     }
 }
@@ -319,7 +357,7 @@ async fn dispatch_loop(
         if !process.is_matched() {
             NetworkCollectorMetrics::inc(&metrics.unattributed);
         }
-        let resolved = usp_collector_core::ResolvedNetworkEvent { raw, process };
+        let resolved = aegirn_collector_core::ResolvedNetworkEvent { raw, process };
         match sink.submit(resolved).await {
             Ok(SubmitOutcome::Accepted) => NetworkCollectorMetrics::inc(&metrics.submitted),
             Ok(SubmitOutcome::Dropped | SubmitOutcome::ProtectionFailed) => {
@@ -343,7 +381,8 @@ fn attribute(
     let Some(tracker) = tracker.as_ref() else {
         return NetworkProcessAttribution::Unmatched;
     };
-    let resolution = lock(tracker).resolve_pid(raw.pid, raw.timestamp);
+    // 先查追踪表；未命中时按 OS 真实创建时间收养（前置进程 / start 事件晚到）。
+    let resolution = lock(tracker).resolve_or_adopt(raw.pid, raw.timestamp, crate::paths::process_identity);
     if resolution.mismatched {
         return NetworkProcessAttribution::Mismatch;
     }
@@ -362,7 +401,7 @@ fn lock<T>(mutex: &Arc<Mutex<T>>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn describe(error: &USPError) -> String {
+fn describe(error: &AEGIRNError) -> String {
     format!("{}: {}", error.code(), error)
         .chars()
         .take(300)
@@ -378,7 +417,7 @@ mod tests {
             event_id: 10,
             event_version: 0,
             pid: 4242,
-            protocol: usp_collector_core::NetworkProtocol::Tcp,
+            protocol: aegirn_collector_core::NetworkProtocol::Tcp,
             direction,
             local_addr: None,
             remote_addr: None,
@@ -422,5 +461,34 @@ mod tests {
         cache.observe(&mut close, true);
         assert_eq!((close.bytes_sent, close.bytes_recv), (Some(5), Some(0)));
         assert!(cache.entries.is_empty());
+        assert!(cache.eviction_order.is_empty());
+    }
+
+    #[test]
+    fn connection_cache_evicts_oldest_without_scanning_entries() {
+        let mut cache = ConnectionCache::with_capacity(2);
+        let first = event_at(1, 1);
+        let second = event_at(2, 2);
+        let third = event_at(3, 3);
+
+        cache.observe(&mut first.clone(), false);
+        cache.observe(&mut second.clone(), false);
+        cache.observe(&mut third.clone(), false);
+
+        assert!(!cache.entries.contains_key(&1));
+        assert!(cache.entries.contains_key(&2));
+        assert!(cache.entries.contains_key(&3));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.eviction_order.len(), 2);
+    }
+
+    fn event_at(conn_id: u64, second: u32) -> RawNetworkEvent {
+        let mut event = event(conn_id, NetworkDirection::Outbound, 0);
+        event.timestamp = DateTime::parse_from_rfc3339(&format!(
+            "2026-12-11T10:00:{second:02}Z"
+        ))
+        .unwrap()
+        .with_timezone(&Utc);
+        event
     }
 }

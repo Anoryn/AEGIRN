@@ -2,12 +2,12 @@
 //!
 //! 运行：
 //! ```text
-//! cargo test -p usp-event-pipeline --test m4h_scheduler_fairness
+//! cargo test -p aegirn-event-pipeline --test m4h_scheduler_fairness
 //! ```
 //!
 //! 设计约束：
 //! - 全部使用内存 sink，不依赖 MySQL / WAL 文件；
-//! - 只通过 `usp_event_pipeline` 的公开 API 驱动 `IsolatedPipeline`；
+//! - 只通过 `aegirn_event_pipeline` 的公开 API 驱动 `IsolatedPipeline`；
 //! - 断言结构性事实（公平性、sequence 连续性、commit 不跨前缀、stage 不重复），
 //!   不依赖固定吞吐数字。
 
@@ -18,11 +18,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use usp_app_common::{DeviceId, USPError, USPResult};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::{
-    BatchEventSink, BatchPersistOutcome, CollectorLane, EventPreprocessor, IsolationConfig,
-    IsolatedPipeline, LaneConfig, SchedulerConfig, SchedulerMetrics, StagedBatch,
+use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::{
+    BatchEventSink, BatchPersistOutcome, CollectorLane, EventPreprocessor, IsolatedPipeline,
+    IsolationConfig, LaneConfig, SchedulerConfig, SchedulerMetrics, StagedBatch,
 };
 
 const SEQ: Ordering = Ordering::SeqCst;
@@ -57,11 +57,7 @@ impl AuditSink {
         Self::with_options(Duration::ZERO, stage_failures, commit_failures)
     }
 
-    fn with_options(
-        delay_per_event: Duration,
-        stage_failures: u64,
-        commit_failures: u64,
-    ) -> Self {
+    fn with_options(delay_per_event: Duration, stage_failures: u64, commit_failures: u64) -> Self {
         Self {
             stage_calls: AtomicU64::new(0),
             commit_calls: AtomicU64::new(0),
@@ -108,13 +104,16 @@ impl AuditSink {
 
 #[async_trait]
 impl BatchEventSink for AuditSink {
-    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+    async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
         self.stage_calls.fetch_add(1, SEQ);
         if self.stage_failures.load(SEQ) > 0 {
             self.stage_failures.fetch_sub(1, SEQ);
-            return Err(USPError::Database("in-memory WAL unavailable".to_string()));
+            return Err(AEGIRNError::Database("in-memory WAL unavailable".to_string()));
         }
-        assert!(!events.is_empty(), "scheduler must not stage an empty batch");
+        assert!(
+            !events.is_empty(),
+            "scheduler must not stage an empty batch"
+        );
         let n = events.len() as u64;
         let first = self.next_sequence.fetch_add(n, SEQ) + 1;
         let last = first + n - 1;
@@ -136,11 +135,13 @@ impl BatchEventSink for AuditSink {
         &self,
         staged: &StagedBatch,
         events: &[UnifiedEvent],
-    ) -> USPResult<BatchPersistOutcome> {
+    ) -> AEGIRNResult<BatchPersistOutcome> {
         self.commit_calls.fetch_add(1, SEQ);
         if self.commit_failures.load(SEQ) > 0 {
             self.commit_failures.fetch_sub(1, SEQ);
-            return Err(USPError::Database("in-memory MySQL unavailable".to_string()));
+            return Err(AEGIRNError::Database(
+                "in-memory MySQL unavailable".to_string(),
+            ));
         }
         // 与生产 WalBatchSink::check_staged 同口径：批次句柄与事件切片必须一致。
         assert_eq!(staged.events, events.len(), "staged/events count mismatch");
@@ -172,7 +173,7 @@ struct PassThrough;
 
 #[async_trait]
 impl EventPreprocessor for PassThrough {
-    async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+    async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>> {
         Ok(Some(event))
     }
 
@@ -186,9 +187,9 @@ struct RejectFile;
 
 #[async_trait]
 impl EventPreprocessor for RejectFile {
-    async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+    async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>> {
         if event.event_type == EventType::File {
-            return Err(USPError::InvalidInput("lane poison".to_string()));
+            return Err(AEGIRNError::InvalidInput("lane poison".to_string()));
         }
         Ok(Some(event))
     }
@@ -224,6 +225,12 @@ fn config(process_capacity: usize, batch_size: usize, quantum: u32) -> Isolation
             max_retry_backoff_ms: 20,
             shutdown_timeout_ms: 5_000,
         },
+        // M4 调度语义测试：关闭检测，保持批次/序号断言与既有口径一致。
+        detection: aegirn_event_pipeline::isolation::DetectionConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        behavior: Default::default(),
     }
 }
 
@@ -262,7 +269,10 @@ async fn wait_until<F: Fn() -> bool>(timeout: Duration, condition: F) {
         if condition() {
             return;
         }
-        assert!(Instant::now() < deadline, "condition not met within {timeout:?}");
+        assert!(
+            Instant::now() < deadline,
+            "condition not met within {timeout:?}"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -289,7 +299,11 @@ async fn file_flood_does_not_starve_other_lanes() {
             if flood_stop.load(Ordering::Relaxed) {
                 break;
             }
-            if file.send(event(CollectorLane::File, seq)).await.is_accepted() {
+            if file
+                .send(event(CollectorLane::File, seq))
+                .await
+                .is_accepted()
+            {
                 accepted += 1;
             }
         }
@@ -388,7 +402,11 @@ async fn every_lane_gets_wal_and_persist_opportunity() {
         }));
     }
     for flood in floods {
-        assert_eq!(flood.await.unwrap(), PER_LANE, "all lanes must accept their events");
+        assert_eq!(
+            flood.await.unwrap(),
+            PER_LANE,
+            "all lanes must accept their events"
+        );
     }
     pipeline.shutdown().await.unwrap();
     let metrics = pipeline.metrics().unwrap();
@@ -446,7 +464,11 @@ async fn sequences_contiguous_and_commits_never_skip_prefix() {
 
     let staged = sink.staged_ranges();
     let committed = sink.committed_ranges();
-    assert_eq!(staged.len(), committed.len(), "every staged batch must be committed exactly once");
+    assert_eq!(
+        staged.len(),
+        committed.len(),
+        "every staged batch must be committed exactly once"
+    );
 
     // stage 侧：区间首尾相接，严格递增无空洞。
     let mut next = 1u64;
@@ -494,14 +516,21 @@ async fn commit_retry_never_restages_or_duplicates_sequences() {
 
     let producer = pipeline.producer(CollectorLane::Process);
     for seq in 0..50u64 {
-        assert!(producer.send(event(CollectorLane::Process, seq)).await.is_accepted());
+        assert!(producer
+            .send(event(CollectorLane::Process, seq))
+            .await
+            .is_accepted());
     }
     pipeline.shutdown().await.unwrap();
     let metrics = pipeline.metrics().unwrap();
 
     assert_eq!(metrics.persist_failures, 3);
     assert_eq!(metrics.events_persisted, 50);
-    assert_eq!(sink.stage_calls(), 1, "commit retries must not call stage again");
+    assert_eq!(
+        sink.stage_calls(),
+        1,
+        "commit retries must not call stage again"
+    );
     assert_eq!(sink.commit_calls(), 4, "3 failures + 1 success");
     assert_eq!(sink.staged_ranges().len(), 1);
     assert_eq!(sink.committed_ranges().len(), 1);
@@ -535,7 +564,10 @@ async fn poisoned_lane_does_not_stall_other_lanes() {
     pipeline.shutdown().await.unwrap();
     let metrics = pipeline.metrics().unwrap();
 
-    assert_eq!(metrics.events_filtered, 30, "file lane events are rejected by preprocessor");
+    assert_eq!(
+        metrics.events_filtered, 30,
+        "file lane events are rejected by preprocessor"
+    );
     assert_eq!(lane_persisted(&metrics, CollectorLane::File), 0);
     for lane in [
         CollectorLane::Process,

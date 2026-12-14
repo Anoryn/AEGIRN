@@ -9,8 +9,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
-use usp_app_common::{DeviceId, InstanceId, USPError, USPResult};
-use usp_event_model::{EventType, Severity, UnifiedEvent, SCHEMA_VERSION};
+use aegirn_app_common::{DeviceId, InstanceId, AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent, SCHEMA_VERSION};
 
 /// 严重级别映射配置（将外部来源的级别文本映射到统一 Severity）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,14 +74,14 @@ pub struct Normalizer {
 }
 
 impl Normalizer {
-    pub fn new(config: NormalizeConfig) -> USPResult<Self> {
+    pub fn new(config: NormalizeConfig) -> AEGIRNResult<Self> {
         if config.target_schema_version == 0 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "normalize.target_schema_version must be > 0".to_string(),
             ));
         }
         if config.max_time_skew_sec < 0 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "normalize.max_time_skew_sec must be >= 0".to_string(),
             ));
         }
@@ -91,7 +91,7 @@ impl Normalizer {
     }
 
     /// 标准化事件。返回新事件，原事件不被修改。
-    pub fn normalize(&self, mut event: UnifiedEvent) -> USPResult<Normalized> {
+    pub fn normalize(&self, mut event: UnifiedEvent) -> AEGIRNResult<Normalized> {
         let mut warnings = Vec::new();
 
         // 1. 设备标识：本机事件使用配置设备 ID 填充
@@ -193,10 +193,7 @@ impl Normalizer {
             debug!(warnings = warnings.len(), "event normalized");
             let mut payload = event.payload.clone();
             if let Some(obj) = payload.as_object_mut() {
-                obj.insert(
-                    "_normalized".to_string(),
-                    serde_json::json!(true),
-                );
+                obj.insert("_normalized".to_string(), serde_json::json!(true));
             }
             event.payload = payload;
         }
@@ -250,7 +247,10 @@ mod tests {
         let n = Normalizer::new(NormalizeConfig::default()).unwrap();
         let result = n.normalize(raw_event()).unwrap();
         assert_eq!(result.event.severity, Severity::Critical);
-        assert!(result.warnings.iter().any(|w| w.contains("severity mapped")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("severity mapped")));
     }
 
     #[test]
@@ -258,15 +258,24 @@ mod tests {
         let n = Normalizer::new(NormalizeConfig::default()).unwrap();
         let result = n.normalize(raw_event()).unwrap();
         assert_eq!(result.event.schema_version, SCHEMA_VERSION);
-        assert!(result.warnings.iter().any(|w| w.contains("schema_version upgraded")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("schema_version upgraded")));
     }
 
     #[test]
     fn preserves_original_payload_fields() {
         let n = Normalizer::new(NormalizeConfig::default()).unwrap();
         let result = n.normalize(raw_event()).unwrap();
-        assert_eq!(result.event.payload.get("value"), Some(&serde_json::json!(42)));
-        assert_eq!(result.event.payload.get("_normalized"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            result.event.payload.get("value"),
+            Some(&serde_json::json!(42))
+        );
+        assert_eq!(
+            result.event.payload.get("_normalized"),
+            Some(&serde_json::json!(true))
+        );
     }
 
     #[test]

@@ -4,13 +4,13 @@ use std::panic::AssertUnwindSafe;
 
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::json;
-use usp_app_common::{DeviceId, InstanceId};
-use usp_detection::rules::HighConnRateRule;
-use usp_detection::{
-    default_rules, DetectionContext, DetectionRule, DetectorConfig, ObservationKind, RiskLevel,
-    RiskEventPayloadExt, RuleHit, RuleMeta, Thresholds,
+use aegirn_app_common::{DeviceId, InstanceId};
+use aegirn_detection::rules::HighConnRateRule;
+use aegirn_detection::{
+    default_rules, DetectionContext, DetectionRule, DetectorConfig, ObservationKind,
+    RiskEventPayloadExt, RiskLevel, RuleHit, RuleMeta, Thresholds,
 };
-use usp_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
 use uuid::Uuid;
 
 fn base() -> DateTime<Utc> {
@@ -27,7 +27,12 @@ fn config() -> DetectorConfig {
     }
 }
 
-fn net_payload(remote: &str, port: u16, completeness: &[&str], attribution: &str) -> serde_json::Value {
+fn net_payload(
+    remote: &str,
+    port: u16,
+    completeness: &[&str],
+    attribution: &str,
+) -> serde_json::Value {
     json!({
         "protocol": "tcp",
         "local_addr": "10.0.0.1",
@@ -112,7 +117,11 @@ fn threshold_boundary_high_conn_rate() {
     let device = DeviceId::new();
     let instance = InstanceId::new();
     let threshold = Thresholds::NET_HIGH_CONN_RATE;
-    for (count, should_hit) in [(threshold - 1, false), (threshold, true), (threshold + 1, true)] {
+    for (count, should_hit) in [
+        (threshold - 1, false),
+        (threshold, true),
+        (threshold + 1, true),
+    ] {
         let mut ctx = DetectionContext::new(config());
         let mut hits = Vec::new();
         for i in 0..count {
@@ -124,7 +133,10 @@ fn threshold_boundary_high_conn_rate() {
                 443,
             )));
         }
-        assert_eq!(!hits_by_rule(&hits, "net.high_conn_rate").is_empty(), should_hit);
+        assert_eq!(
+            !hits_by_rule(&hits, "net.high_conn_rate").is_empty(),
+            should_hit
+        );
     }
 }
 
@@ -136,14 +148,26 @@ fn missing_fields_and_unattributed_are_skipped() {
 
     // completeness 标记 remote_addr 缺失：不得当作恶意证据。
     for i in 0..Thresholds::NET_HIGH_CONN_RATE {
-        let mut event = net_event(device, instance, base() + chrono::Duration::seconds(i as i64), "", 0);
+        let mut event = net_event(
+            device,
+            instance,
+            base() + chrono::Duration::seconds(i as i64),
+            "",
+            0,
+        );
         event.payload = net_payload("", 0, &["remote_addr", "remote_port"], "live_instance");
         assert!(ctx.observe_and_evaluate(&event).is_empty());
     }
 
     // 有 PID 但未归因（unmatched）：整条事件跳过。
     for i in 0..Thresholds::NET_HIGH_CONN_RATE {
-        let mut event = net_event(device, instance, base() + chrono::Duration::seconds(100 + i as i64), "203.0.113.10", 443);
+        let mut event = net_event(
+            device,
+            instance,
+            base() + chrono::Duration::seconds(100 + i as i64),
+            "203.0.113.10",
+            443,
+        );
         event.process_instance_id = None;
         event.payload = net_payload("203.0.113.10", 443, &["process_instance"], "unmatched");
         assert!(ctx.observe_and_evaluate(&event).is_empty());
@@ -162,13 +186,7 @@ fn time_window_boundary() {
     // 旧事件与当前事件相差 61s，落在窗口外，不命中。
     let mut ctx = DetectionContext::new(cfg);
     for _ in 0..threshold {
-        ctx.observe_and_evaluate(&net_event(
-            device,
-            instance,
-            base(),
-            "203.0.113.10",
-            443,
-        ));
+        ctx.observe_and_evaluate(&net_event(device, instance, base(), "203.0.113.10", 443));
     }
     let outside = ctx.observe_and_evaluate(&net_event(
         device,
@@ -182,13 +200,7 @@ fn time_window_boundary() {
     // 恰好相差 window_secs（delta == 60）时计入窗口，命中。
     let mut ctx = DetectionContext::new(cfg);
     for _ in 0..threshold {
-        ctx.observe_and_evaluate(&net_event(
-            device,
-            instance,
-            base(),
-            "203.0.113.10",
-            443,
-        ));
+        ctx.observe_and_evaluate(&net_event(device, instance, base(), "203.0.113.10", 443));
     }
     let inside = ctx.observe_and_evaluate(&net_event(
         device,
@@ -452,11 +464,9 @@ fn out_of_order_events_are_sorted_by_event_time() {
     ));
     let matched = hits_by_rule(&hits, "net.high_conn_rate");
     assert_eq!(matched.len(), 1);
-    assert!(
-        matched[0].evidence["sample_remote_addrs"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-    );
+    assert!(matched[0].evidence["sample_remote_addrs"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
     assert_eq!(matched[0].source_event_ids.len(), threshold + 1);
 }
 
@@ -492,7 +502,9 @@ fn dedup_key_is_stable_and_repeated_event_is_idempotent() {
         }
     }
     // 同一事件重复处理不产生第二条命中。
-    assert!(first_ctx.observe_and_evaluate(events.last().unwrap()).is_empty());
+    assert!(first_ctx
+        .observe_and_evaluate(events.last().unwrap())
+        .is_empty());
 
     let mut second_ctx = DetectionContext::new(config());
     let mut second_key = None;
@@ -574,7 +586,10 @@ fn panicking_rule_is_isolated() {
     let instance = InstanceId::new();
     let mut ctx = DetectionContext::with_rules(
         config(),
-        vec![Box::new(PanicRule::new()), Box::new(HighConnRateRule::new())],
+        vec![
+            Box::new(PanicRule::new()),
+            Box::new(HighConnRateRule::new()),
+        ],
     );
     // catch_unwind 在本测试内再包一层，确保 panic 不会逃逸进程。
     let result = AssertUnwindSafe(|| {
@@ -643,7 +658,10 @@ fn max_rules_per_event_is_enforced() {
                 443,
             ))
             .len();
-        assert!(per_event <= 1, "max_rules_per_event=1 must cap rule execution");
+        assert!(
+            per_event <= 1,
+            "max_rules_per_event=1 must cap rule execution"
+        );
     }
 }
 
@@ -651,13 +669,10 @@ fn max_rules_per_event_is_enforced() {
 fn rule_metadata_is_readable() {
     let ctx = DetectionContext::new(config());
     let metas = ctx.rule_metas();
-    assert_eq!(metas.len(), 7);
+    assert_eq!(metas.len(), 10, "7 network/dns + 3 process");
     assert!(metas.iter().all(|m| m.enabled && !m.version.is_empty()));
-    assert_eq!(default_rules().len(), 7);
-    let high = metas
-        .iter()
-        .find(|m| m.id == "net.high_conn_rate")
-        .unwrap();
+    assert_eq!(default_rules().len(), 10, "7 network/dns + 3 process");
+    let high = metas.iter().find(|m| m.id == "net.high_conn_rate").unwrap();
     assert_eq!(high.event_types, &[EventType::Network]);
     assert_eq!(high.risk_level, RiskLevel::Medium);
 }
@@ -718,6 +733,8 @@ fn observation_kind_and_window_are_bounded() {
         443,
     ));
     assert_eq!(observations.len(), 2);
-    assert!(observations.iter().all(|o| o.kind == ObservationKind::Network));
+    assert!(observations
+        .iter()
+        .all(|o| o.kind == ObservationKind::Network));
     assert_eq!(ctx.metrics().observations_dropped, 8);
 }

@@ -1,5 +1,5 @@
 [package]
-name = "usp-diagnostics"
+name = "aegirn-diagnostics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,8 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-usp-app-common.workspace = true
-usp-app-core.workspace = true
+aegirn-app-common.workspace = true
+aegirn-app-core.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true

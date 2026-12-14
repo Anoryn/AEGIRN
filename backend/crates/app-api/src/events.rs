@@ -4,11 +4,11 @@ use axum::extract::{rejection::QueryRejection, Query, State};
 use axum::Json;
 use chrono::{DateTime, Datelike, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use usp_event_model::{EventType, FileOperation, ProcessAction, Severity};
-use usp_storage::repositories::{
+use aegirn_event_model::{EventType, FileOperation, ProcessAction, Severity};
+use aegirn_storage::repositories::{
     EventOrder, EventSummary, EventWindow, FileEventFilter, NetworkEventFilter,
 };
-use usp_storage::{Database, EventRepository};
+use aegirn_storage::{Database, EventRepository};
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -277,39 +277,53 @@ pub(crate) async fn event_query<'a, T, F>(
     query: impl FnOnce(&'a Database) -> F,
 ) -> Result<T, ApiFailure>
 where
-    F: std::future::Future<Output = usp_app_common::USPResult<T>>,
+    F: std::future::Future<Output = aegirn_app_common::AEGIRNResult<T>>,
 {
     let deadline = QUERY_DEADLINE.min(state.request_timeout / 2);
     event_query_with_deadline(state, deadline, query).await
 }
 
-/// 与 [`event_query`] 相同的数据库闸门与错误映射，但使用调用方给定的查询截止时间。
+/// 与 [`event_query`] 相同的错误映射，但使用调用方给定的查询截止时间。
 ///
 /// 用于监控聚合：其 JOIN/GROUP BY 在真实大库上可能超过事件列表的 2 秒预算，
 /// 但仍是受请求整体超时约束的低频只读查询，不应被列表级短截止时间误伤。
+///
+/// 并发由 sqlx 连接池自行排队；不引入额外 Semaphore 以免产生虚假 503。
+/// 双层超时：外层 10 秒兜底防止整个 handler 挂起；内层 `deadline` 控制 SQL 执行。
 pub(crate) async fn event_query_with_deadline<'a, T, F>(
     state: &'a AppState,
     deadline: std::time::Duration,
     query: impl FnOnce(&'a Database) -> F,
 ) -> Result<T, ApiFailure>
 where
-    F: std::future::Future<Output = usp_app_common::USPResult<T>>,
+    F: std::future::Future<Output = aegirn_app_common::AEGIRNResult<T>>,
 {
-    let database = state
-        .database
-        .as_ref()
-        .ok_or_else(|| ApiFailure::unavailable(ErrorCode::Database, "event database unavailable"))?;
-    let _permit = state.event_queries.try_acquire().map_err(|_| {
-        ApiFailure::unavailable(ErrorCode::QueryBusy, "event query is busy, retry shortly")
-    })?;
-    match tokio::time::timeout(deadline, query(database)).await {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(error)) => {
-            tracing::warn!(code = error.code(), "event query failed");
-            Err(ApiFailure::unavailable(ErrorCode::Database, "event database query failed"))
-        }
-        Err(_) => Err(ApiFailure::new(ErrorCode::QueryTimeout, "event query timed out")),
-    }
+    // 外层兜底：无论 SQL 执行耗时多久，10 秒后强制返回，释放所有资源。
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        async move {
+            let database = state
+                .database
+                .as_ref()
+                .ok_or_else(|| ApiFailure::unavailable(ErrorCode::Database, "event database unavailable"))?;
+            // 内层 SQL 执行超时：超时后 future 被 drop，连接归还连接池。
+            match tokio::time::timeout(deadline, query(database)).await {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(error)) => {
+                    // 详情只进日志（经脱敏），响应体只给静态文案：
+                    // 之前 `{error:?}` 会把 SQL/表结构/账户信息原样推给前端。
+                    tracing::error!(code = error.code(), %error, "event query failed");
+                    Err(ApiFailure::unavailable(
+                        ErrorCode::Database,
+                        "event query failed",
+                    ))
+                }
+                Err(_) => Err(ApiFailure::new(ErrorCode::QueryTimeout, "event query timed out")),
+            }
+        },
+    )
+    .await
+    .unwrap_or_else(|_| Err(ApiFailure::new(ErrorCode::QueryTimeout, "event query timed out")))
 }
 
 pub(crate) async fn list(
@@ -362,11 +376,11 @@ pub(crate) mod tests {
     };
     use serde_json::Value;
     use tower::ServiceExt;
-    use usp_app_common::{DeviceId, InstanceId};
-    use usp_auth::{Role, TokenVerifier};
-    use usp_diagnostics::HealthAggregator;
-    use usp_event_model::UnifiedEvent;
-    use usp_storage::BatchWriter;
+    use aegirn_app_common::{DeviceId, InstanceId};
+    use aegirn_auth::{Role, TokenVerifier};
+    use aegirn_diagnostics::HealthAggregator;
+    use aegirn_event_model::UnifiedEvent;
+    use aegirn_storage::BatchWriter;
 
     use super::*;
 
@@ -398,11 +412,11 @@ pub(crate) mod tests {
     }
 
     pub async fn database() -> Option<Database> {
-        let url = std::env::var("USP_M9_DATABASE_URL").ok()?;
+        let url = std::env::var("AEGIRN_M9_DATABASE_URL").ok()?;
         let db = Database::connect(&url, 4, Duration::from_secs(5))
             .await
             .unwrap();
-        usp_storage::run_migrations(&db).await.unwrap();
+        aegirn_storage::run_migrations(&db).await.unwrap();
         Some(db)
     }
 
@@ -595,10 +609,10 @@ pub(crate) mod tests {
         let device = DeviceId::new();
         let process = InstanceId::new();
         let fixtures = [
-            ("create", r"C:\Temp\UspFileFilters\a.txt"),
-            ("write", r"C:\Temp\UspFileFilters\a.txt"),
-            ("rename", r"C:\Temp\UspFileFilters\b.txt"),
-            ("delete", r"C:\Temp\UspFileFilters\b.txt"),
+            ("create", r"C:\Temp\AegirnFileFilters\a.txt"),
+            ("write", r"C:\Temp\AegirnFileFilters\a.txt"),
+            ("rename", r"C:\Temp\AegirnFileFilters\b.txt"),
+            ("delete", r"C:\Temp\AegirnFileFilters\b.txt"),
         ];
         let mut events = Vec::new();
         for (index, (operation, path)) in fixtures.iter().enumerate() {
@@ -642,7 +656,7 @@ pub(crate) mod tests {
 
         let (status, page) = request(
             &router,
-            &format!("{base}&path={}", url_encode(r"C:\Temp\UspFileFilters\a.txt")),
+            &format!("{base}&path={}", url_encode(r"C:\Temp\AegirnFileFilters\a.txt")),
             true,
         )
         .await;
@@ -652,7 +666,7 @@ pub(crate) mod tests {
         // 路径比较不区分大小写，与 Windows 语义一致。
         let (status, page) = request(
             &router,
-            &format!("{base}&path={}", url_encode(r"c:\temp\uspfilefilters\A.TXT")),
+            &format!("{base}&path={}", url_encode(r"c:\temp\aegirnfilefilters\A.TXT")),
             true,
         )
         .await;
@@ -661,7 +675,7 @@ pub(crate) mod tests {
 
         let (status, page) = request(
             &router,
-            &format!("{base}&path_prefix={}", url_encode(r"C:\Temp\UspFileFilters\b")),
+            &format!("{base}&path_prefix={}", url_encode(r"C:\Temp\AegirnFileFilters\b")),
             true,
         )
         .await;
@@ -671,7 +685,7 @@ pub(crate) mod tests {
         // 前缀中的 LIKE 通配符必须被转义，不能匹配到别的路径。
         let (status, page) = request(
             &router,
-            &format!("{base}&path_prefix={}", url_encode(r"C:\Temp\UspFileFilters\%")),
+            &format!("{base}&path_prefix={}", url_encode(r"C:\Temp\AegirnFileFilters\%")),
             true,
         )
         .await;

@@ -12,24 +12,24 @@ use chrono::Utc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use usp_app::monitoring::RuntimeMonitor;
-use usp_app_api::monitoring::{
+use aegirn_app::monitoring::RuntimeMonitor;
+use aegirn_app_api::monitoring::{
     MetricHistoryPoint, MonitoringReceiver, MonitoringSnapshot, PipelineHealthSnapshot,
     PipelineMetrics, RuntimeStatus,
 };
-use usp_app_common::metrics::SampleWindow;
-use usp_app_common::{DeviceId, USPResult};
-use usp_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::processing::ProcessingSink;
-use usp_event_pipeline::{
+use aegirn_app_common::metrics::SampleWindow;
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::processing::ProcessingSink;
+use aegirn_event_pipeline::{
     BatchEventSink, CollectorLane, DedupConfig, DedupPolicy, Intake, IsolatedPipeline,
     PipelineConfig, PipelineView,
 };
-use usp_storage::wal::{
+use aegirn_storage::wal::{
     BatchSink, BatchSinkMetrics, WalBatchSink, WalManager, WalMetrics, WalOnlyBatchSink,
 };
-use usp_storage::{
+use aegirn_storage::{
     BatchWriter, BatchWriterConfig, Database, DatabaseMetrics, FlushPolicy, WalConfig,
 };
 
@@ -48,13 +48,13 @@ async fn real_file_read_write_events_resolve_paths_by_association() {
     let _gate = HOT_PATH_TEST_GATE.lock().await;
     use std::io::Write as _;
 
-    use usp_collector_core::{FileEventNormalizer, FilePipelineEventSink};
-    use usp_collector_windows::WindowsFileCollector;
-    use usp_event_model::FilePayload;
-    use usp_storage::repositories::{EventOrder, EventWindow, FileEventFilter};
+    use aegirn_collector_core::{FileEventNormalizer, FilePipelineEventSink};
+    use aegirn_collector_windows::WindowsFileCollector;
+    use aegirn_event_model::FilePayload;
+    use aegirn_storage::repositories::{EventOrder, EventWindow, FileEventFilter};
 
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-        eprintln!("SKIP: USP_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
         return;
     };
 
@@ -84,12 +84,12 @@ async fn real_file_read_write_events_resolve_paths_by_association() {
             limit: 100,
             after: None,
         };
-        let Ok(summaries) = usp_storage::EventRepository::page(db, &window).await else {
+        let Ok(summaries) = aegirn_storage::EventRepository::page(db, &window).await else {
             return Vec::new();
         };
         let mut rows = Vec::new();
         for summary in summaries.into_iter().take(100) {
-            let Ok(Some(detail)) = usp_storage::EventRepository::detail(
+            let Ok(Some(detail)) = aegirn_storage::EventRepository::detail(
                 db,
                 uuid::Uuid::parse_str(&summary.event_id).unwrap_or_default(),
                 summary.event_time,
@@ -148,14 +148,14 @@ async fn real_file_read_write_events_resolve_paths_by_association() {
     config.paths.data_root = Some(temp.path().to_string_lossy().into_owned());
     config.metrics.sample_interval_ms = 250;
     config.metrics.probe_timeout_ms = 200;
-    config.file_collector.session_name = format!("USP-FileRwIntegration-{}", std::process::id());
+    config.file_collector.session_name = format!("AEGIRN-FileRwIntegration-{}", std::process::id());
     config.file_collector.enabled = true;
     config.file_collector.include_read_write = true;
 
     let db = Database::connect(&url, 4, Duration::from_secs(5))
         .await
         .unwrap();
-    usp_storage::run_migrations(&db).await.expect("schema");
+    aegirn_storage::run_migrations(&db).await.expect("schema");
     let paths = config.resolve_storage_paths(false).unwrap();
     std::fs::create_dir_all(&paths.wal_dir).unwrap();
 
@@ -231,7 +231,7 @@ async fn real_file_read_write_events_resolve_paths_by_association() {
 
     collector.stop_collector().await.unwrap();
     assert!(
-        !usp_collector_windows::session_exists_named(&config.file_collector.session_name),
+        !aegirn_collector_windows::session_exists_named(&config.file_collector.session_name),
         "停止后存在遗留文件 ETW 会话"
     );
     monitor.shutdown().await;

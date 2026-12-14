@@ -1,6 +1,6 @@
 //! M9 端到端集成测试：真实流水线写入 MySQL，再通过 HTTP 查询接口读取。
 //!
-//! 需要真实 MySQL 8.4，通过 `USP_M9_DATABASE_URL` 启用；未设置时自动跳过。
+//! 需要真实 MySQL 8.4，通过 `AEGIRN_M9_DATABASE_URL` 启用；未设置时自动跳过。
 
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -11,16 +11,16 @@ use axum::http::{Request, StatusCode};
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use usp_app_api::routes::build_router;
-use usp_app_api::state::AppState;
-use usp_app_common::DeviceId;
-use usp_auth::{Role, TokenVerifier};
-use usp_diagnostics::HealthAggregator;
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::processing::ProcessingSink;
-use usp_event_pipeline::{PipelineConfig, PipelineManager};
-use usp_storage::wal::{BatchSink, WalManager, WalSink};
-use usp_storage::{BatchWriter, Database, FlushPolicy, WalConfig};
+use aegirn_app_api::routes::build_router;
+use aegirn_app_api::state::AppState;
+use aegirn_app_common::DeviceId;
+use aegirn_auth::{Role, TokenVerifier};
+use aegirn_diagnostics::HealthAggregator;
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::processing::ProcessingSink;
+use aegirn_event_pipeline::{PipelineConfig, PipelineManager};
+use aegirn_storage::wal::{BatchSink, WalManager, WalSink};
+use aegirn_storage::{BatchWriter, Database, FlushPolicy, WalConfig};
 
 const TOKEN: &str = "m9-integration-token";
 
@@ -45,16 +45,16 @@ fn micros(time: DateTime<Utc>) -> DateTime<Utc> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipeline_events_are_queryable_through_the_api() {
-    let Ok(url) = std::env::var("USP_M9_DATABASE_URL") else {
-        eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
         return;
     };
     let db = Database::connect(&url, 8, Duration::from_secs(5))
         .await
         .expect("database connection");
-    usp_storage::run_migrations(&db).await.expect("migrations");
+    aegirn_storage::run_migrations(&db).await.expect("migrations");
 
-    let wal_dir = std::env::temp_dir().join(format!("usp-m9-e2e-{}", uuid::Uuid::new_v4()));
+    let wal_dir = std::env::temp_dir().join(format!("aegirn-m9-e2e-{}", uuid::Uuid::new_v4()));
     let wal_config = WalConfig {
         dir: wal_dir.clone(),
         flush: FlushPolicy::EveryRecord,

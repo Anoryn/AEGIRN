@@ -1,12 +1,12 @@
 #Requires -Version 5.1
 <#
-Isolated USP instance launcher (test-only).
+Isolated AEGIRN instance launcher (test-only).
 
 Purpose
 -------
-Run a second USP instance on a separate port with collectors disabled, so
+Run a second AEGIRN instance on a separate port with collectors disabled, so
 end-to-end tests can exercise the read-only API against the real database
-without touching the production service (USPCoreService, port 8787).
+without touching the production service (AegirnService, port 8787).
 
 Guarantees
 ----------
@@ -64,7 +64,7 @@ if (-not $RepoRoot) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 }
 
-$BinaryPath = Join-Path $RepoRoot 'backend\target\debug\usp-service.exe'
+$BinaryPath = Join-Path $RepoRoot 'backend\target\debug\aegirn-service.exe'
 $InstancesRoot = Join-Path $RepoRoot 'var\test-instances'
 $ProdPort = 8787
 
@@ -119,8 +119,8 @@ function Test-Identity($Record) {
     if (-not $proc.CommandLine -or $proc.CommandLine -notlike ('*' + $needle + '*')) {
         # The config path is passed via environment, so the command line check is
         # a best-effort second factor; the env-based marker below is authoritative.
-        if ($proc.CommandLine -notlike '*usp-service.exe*') {
-            return @{ Ok = $false; Why = 'command line does not look like usp-service' }
+        if ($proc.CommandLine -notlike '*aegirn-service.exe*') {
+            return @{ Ok = $false; Why = 'command line does not look like aegirn-service' }
         }
     }
     if ($Record.start_time) {
@@ -163,7 +163,7 @@ function New-InstanceConfig($Record) {
 
 function Invoke-Start {
     if (-not (Test-Path $BinaryPath)) {
-        Fail 2 ('build artifact missing: ' + $BinaryPath + ' (run: cargo build -p usp-app)')
+        Fail 2 ('build artifact missing: ' + $BinaryPath + ' (run: cargo build -p aegirn-app)')
     }
     if (Test-PortListening $ProdPort) {
         Write-Step ("production service is listening on " + $ProdPort + " (will not be touched)")
@@ -202,9 +202,9 @@ function Invoke-Start {
     New-InstanceConfig $recordObj
 
     $token = if ($ApiToken) { $ApiToken } else { [guid]::NewGuid().ToString('N') }
-    $env:USP_CONSOLE_MODE = '1'
-    $env:USP_CONFIG_PATH = $recordObj.config_path
-    $env:USP_API_TOKEN = $token
+    $env:AEGIRN_CONSOLE_MODE = '1'
+    $env:AEGIRN_CONFIG_PATH = $recordObj.config_path
+    $env:AEGIRN_API_TOKEN = $token
 
     Write-Step ("starting instance " + $id + " on port " + $Port)
     $proc = Start-Process -FilePath $BinaryPath -PassThru -WindowStyle Hidden `

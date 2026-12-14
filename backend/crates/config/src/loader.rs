@@ -1,27 +1,27 @@
 use std::path::{Path, PathBuf};
 
-use usp_app_common::{USPError, USPResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
 use crate::model::AppConfig;
 
 /// 配置文件路径解析顺序：
-/// 1. 环境变量 `USP_CONFIG_PATH`
+/// 1. 环境变量 `AEGIRN_CONFIG_PATH`
 /// 2. 当前目录下的 `config.json`（开发模式）
 /// 3. 系统 ProgramData 下的安装配置（由安装程序写入，阶段 6 实现）
 pub fn config_path_from_env() -> PathBuf {
-    std::env::var_os("USP_CONFIG_PATH")
+    std::env::var_os("AEGIRN_CONFIG_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("config.json"))
 }
 
 /// 从指定路径加载并校验配置。
-pub fn load_from_path(path: &Path) -> USPResult<AppConfig> {
+pub fn load_from_path(path: &Path) -> AEGIRNResult<AppConfig> {
     let raw = std::fs::read_to_string(path).map_err(|e| {
-        USPError::Config(format!("cannot read config file {}: {}", path.display(), e))
+        AEGIRNError::Config(format!("cannot read config file {}: {}", path.display(), e))
     })?;
 
     let config: AppConfig = serde_json::from_str(&raw).map_err(|e| {
-        USPError::Config(format!("invalid config file {}: {}", path.display(), e))
+        AEGIRNError::Config(format!("invalid config file {}: {}", path.display(), e))
     })?;
 
     config.validate()?;
@@ -29,12 +29,12 @@ pub fn load_from_path(path: &Path) -> USPResult<AppConfig> {
 }
 
 /// 使用默认路径解析加载配置。
-pub fn load() -> USPResult<AppConfig> {
+pub fn load() -> AEGIRNResult<AppConfig> {
     load_from_path(&config_path_from_env())
 }
 
 /// 写出默认配置模板（不覆盖已存在文件），用于首次部署。
-pub fn write_default_template(path: &Path) -> USPResult<()> {
+pub fn write_default_template(path: &Path) -> AEGIRNResult<()> {
     if path.exists() {
         return Ok(());
     }
@@ -43,7 +43,7 @@ pub fn write_default_template(path: &Path) -> USPResult<()> {
     }
     let template = AppConfig::default();
     let json = serde_json::to_string_pretty(&template)
-        .map_err(|e| USPError::Config(format!("cannot serialize default config: {}", e)))?;
+        .map_err(|e| AEGIRNError::Config(format!("cannot serialize default config: {}", e)))?;
     std::fs::write(path, json)?;
     Ok(())
 }

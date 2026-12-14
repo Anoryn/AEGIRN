@@ -51,6 +51,32 @@ pub fn resolve_image_path(pid: u32, expected_create: Option<DateTime<Utc>>) -> O
     }
 }
 
+/// 读取进程的**真实**创建时间与映像路径（用于未追踪进程的按需收养）。
+///
+/// 与 [`resolve_image_path`] 的区别：这里以创建时间为准，不从 ETW 载荷反推，
+/// 因此可用于"服务启动前就已存在"或"start 事件尚未到达"的进程。
+/// 打不开（受保护进程 / 已退出）时返回 `None`，调用方保持未归因，不做猜测。
+pub fn process_identity(pid: u32) -> Option<(DateTime<Utc>, Option<String>)> {
+    if pid == 0 || pid == u32::MAX {
+        return None;
+    }
+    unsafe {
+        let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let guard = HandleGuard(handle);
+        let created_at = process_creation_time(guard.0)?;
+        let mut buffer = vec![0u16; PATH_BUFFER_CHARS];
+        let mut size = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(guard.0, 0, buffer.as_mut_ptr(), &mut size);
+        let image_path = (ok != 0 && size > 0)
+            .then(|| String::from_utf16_lossy(&buffer[..size as usize]))
+            .filter(|path| !path.trim().is_empty());
+        Some((created_at, image_path))
+    }
+}
+
 /// 读取进程创建时间（UTC）。
 pub fn process_creation_time(handle: HANDLE) -> Option<DateTime<Utc>> {
     unsafe {

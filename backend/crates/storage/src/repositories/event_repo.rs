@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{FromRow, MySql, QueryBuilder};
-use usp_app_common::{USPError, USPResult};
-use usp_event_model::{EventType, ProcessAction, Severity};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{EventType, ProcessAction, Severity};
 use uuid::Uuid;
 
 use crate::database::Database;
@@ -50,7 +50,10 @@ impl FileEventFilter {
                 return Err("file operation must be a lowercase identifier");
             }
         }
-        for value in [self.path.as_deref(), self.path_prefix.as_deref()].into_iter().flatten() {
+        for value in [self.path.as_deref(), self.path_prefix.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             if value.trim().is_empty() {
                 return Err("file path filter must not be empty");
             }
@@ -152,16 +155,17 @@ impl NetworkEventFilter {
         if let Some(protocol) = self.protocol.as_deref() {
             if protocol.is_empty()
                 || protocol.len() > 16
-                || !protocol
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric())
+                || !protocol.bytes().all(|byte| byte.is_ascii_alphanumeric())
             {
                 return Err("protocol must be an alphanumeric protocol name");
             }
         }
-        for value in [self.local_address.as_deref(), self.remote_address.as_deref()]
-            .into_iter()
-            .flatten()
+        for value in [
+            self.local_address.as_deref(),
+            self.remote_address.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             if value.trim().is_empty() {
                 return Err("address filter must not be empty");
@@ -169,10 +173,7 @@ impl NetworkEventFilter {
             if value.len() > MAX_ADDRESS_BYTES {
                 return Err("address filter must be at most 64 bytes");
             }
-            if value
-                .bytes()
-                .any(|byte| byte < 0x21 || byte > 0x7e)
-            {
+            if value.bytes().any(|byte| byte < 0x21 || byte > 0x7e) {
                 return Err("address filter must be printable and contain no whitespace");
             }
         }
@@ -305,14 +306,13 @@ const EVENT_SUMMARY_COLUMN: &str = " CAST(SUBSTRING(CASE event_type \
      WHEN 'audit' THEN CONCAT(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.action')), ' ', JSON_UNQUOTE(JSON_EXTRACT(payload, '$.target'))) \
      END, 1, 160) AS CHAR CHARACTER SET utf8mb4) AS summary";
 
-
 impl EventRepository {
     /// Fetch one event by its full primary key, with a capped payload transfer.
     pub async fn detail(
         db: &Database,
         event_id: Uuid,
         event_time: DateTime<Utc>,
-    ) -> USPResult<Option<EventDetailRow>> {
+    ) -> AEGIRNResult<Option<EventDetailRow>> {
         let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
         query.push(EVENT_COLUMNS)
             .push(",")
@@ -324,10 +324,10 @@ impl EventRepository {
             .build_query_as()
             .fetch_optional(db.pool())
             .await
-            .map_err(|error| USPError::Database(format!("event lookup failed: {error}")))
+            .map_err(|error| AEGIRNError::Database(format!("event lookup failed: {error}")))
     }
     /// Bounded keyset query. The extra row lets the caller determine whether another page exists.
-    pub async fn page(db: &Database, filters: &EventWindow) -> USPResult<Vec<EventSummary>> {
+    pub async fn page(db: &Database, filters: &EventWindow) -> AEGIRNResult<Vec<EventSummary>> {
         Self::page_with_network(db, filters, &NetworkEventFilter::default()).await
     }
 
@@ -339,27 +339,27 @@ impl EventRepository {
         db: &Database,
         filters: &EventWindow,
         network: &NetworkEventFilter,
-    ) -> USPResult<Vec<EventSummary>> {
+    ) -> AEGIRNResult<Vec<EventSummary>> {
         if filters.start >= filters.end
             || filters.end - filters.start > chrono::Duration::days(7)
             || !(1..=100).contains(&filters.limit)
         {
-            return Err(USPError::InvalidInput("invalid event query bounds".into()));
+            return Err(AEGIRNError::InvalidInput("invalid event query bounds".into()));
         }
         filters
             .file
             .validate()
-            .map_err(|reason| USPError::InvalidInput(reason.to_string()))?;
+            .map_err(|reason| AEGIRNError::InvalidInput(reason.to_string()))?;
         network
             .validate()
-            .map_err(|reason| USPError::InvalidInput(reason.to_string()))?;
+            .map_err(|reason| AEGIRNError::InvalidInput(reason.to_string()))?;
         // 网络 / DNS 过滤必须与事件类型一致：未给出类型时自动收窄，给出其他类型视为冲突。
         let kind = network
             .kind()
-            .map_err(|reason| USPError::InvalidInput(reason.to_string()))?;
+            .map_err(|reason| AEGIRNError::InvalidInput(reason.to_string()))?;
         let event_type = match (filters.event_type, kind) {
             (Some(existing), Some(required)) if existing != required.event_type() => {
-                return Err(USPError::InvalidInput(
+                return Err(AEGIRNError::InvalidInput(
                     "network filters require event_type=network or dns".into(),
                 ));
             }
@@ -499,7 +499,7 @@ impl EventRepository {
             .build_query_as()
             .fetch_all(db.pool())
             .await
-            .map_err(|error| USPError::Database(format!("event query failed: {error}")))
+            .map_err(|error| AEGIRNError::Database(format!("event query failed: {error}")))
     }
 }
 
@@ -536,7 +536,10 @@ mod tests {
         filter.path = Some("   ".to_string());
         assert!(filter.validate().is_err());
         filter.path = Some("C:\\Temp\\a\u{0007}.txt".to_string());
-        assert!(filter.validate().is_err(), "control characters are rejected");
+        assert!(
+            filter.validate().is_err(),
+            "control characters are rejected"
+        );
         filter.path = Some("C:\\Temp\\a.txt".to_string());
         filter.validate().unwrap();
     }
@@ -559,7 +562,7 @@ mod tests {
     }
 
     async fn mysql() -> Option<Database> {
-        let url = std::env::var("USP_M9_DATABASE_URL").ok()?;
+        let url = std::env::var("AEGIRN_M9_DATABASE_URL").ok()?;
         Some(crate::test_support::connect(&url, 4).await)
     }
 
@@ -572,7 +575,10 @@ mod tests {
         assert_eq!(filter.kind().unwrap(), None);
 
         filter.protocol = Some("TCP".to_string());
-        assert!(filter.validate().is_ok(), "protocol compare is case-insensitive");
+        assert!(
+            filter.validate().is_ok(),
+            "protocol compare is case-insensitive"
+        );
         assert_eq!(filter.kind().unwrap(), Some(NetworkFilterKind::Network));
 
         filter.dns_query_name = Some("example.com".to_string());
@@ -613,15 +619,14 @@ mod tests {
     #[tokio::test]
     async fn mysql_network_and_dns_filters_select_the_right_events() {
         let Some(db) = mysql().await else {
-            eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+            eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
             return;
         };
-        use usp_app_common::{DeviceId, InstanceId};
-        use usp_event_model::{EventType, Severity, UnifiedEvent};
+        use aegirn_app_common::{DeviceId, InstanceId};
+        use aegirn_event_model::{EventType, Severity, UnifiedEvent};
 
         let time = chrono::Utc::now();
-        let time = time
-            - chrono::Duration::microseconds(i64::from(time.timestamp_subsec_micros()));
+        let time = time - chrono::Duration::microseconds(i64::from(time.timestamp_subsec_micros()));
         let device = DeviceId::new();
         let process = InstanceId::new();
         let network = [
@@ -679,7 +684,10 @@ mod tests {
             event.process_instance_id = Some(process);
             events.push(event);
         }
-        let expected: Vec<String> = events.iter().map(|event| event.event_id.to_string()).collect();
+        let expected: Vec<String> = events
+            .iter()
+            .map(|event| event.event_id.to_string())
+            .collect();
         crate::BatchWriter::new(Default::default())
             .expect("batch writer")
             .write_batch(&db, &events)
@@ -762,25 +770,19 @@ mod tests {
             protocol: Some("tcp".to_string()),
             ..Default::default()
         };
-        let error = crate::EventRepository::page_with_network(
-            &db,
-            &window(Some(EventType::Dns)),
-            &filter,
-        )
-        .await
-        .expect_err("type conflict must be rejected");
-        assert!(matches!(error, USPError::InvalidInput(_)), "{error}");
+        let error =
+            crate::EventRepository::page_with_network(&db, &window(Some(EventType::Dns)), &filter)
+                .await
+                .expect_err("type conflict must be rejected");
+        assert!(matches!(error, AEGIRNError::InvalidInput(_)), "{error}");
 
         // 6) 时间窗与分页不冲突：仓储返回 limit+1 行用于判断是否还有下一页。
         let mut paged = window(Some(EventType::Network));
         paged.limit = 2;
-        let rows = crate::EventRepository::page_with_network(
-            &db,
-            &paged,
-            &NetworkEventFilter::default(),
-        )
-        .await
-        .expect("paged query");
+        let rows =
+            crate::EventRepository::page_with_network(&db, &paged, &NetworkEventFilter::default())
+                .await
+                .expect("paged query");
         let rows = ids(rows);
         assert_eq!(rows.len(), 3, "limit+1 rows signal another page");
         assert_eq!(rows[..2], expected[..2]);
@@ -804,7 +806,7 @@ mod tests {
     #[tokio::test]
     async fn mysql_event_indexes_match_the_access_paths() {
         let Some(db) = mysql().await else {
-            eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+            eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
             return;
         };
         let rows = sqlx::query(
@@ -841,7 +843,7 @@ mod tests {
     #[tokio::test]
     async fn mysql_network_filter_plan_stays_inside_the_type_window() {
         let Some(db) = mysql().await else {
-            eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+            eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
             return;
         };
         for (label, sql) in [
@@ -879,7 +881,7 @@ mod tests {
     #[tokio::test]
     async fn mysql_time_window_plan_uses_range_index() {
         let Some(db) = mysql().await else {
-            eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+            eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
             return;
         };
         for (label, sql) in [
@@ -913,7 +915,10 @@ mod tests {
             let access = access.unwrap_or_default();
             let key: Option<String> = row.try_get(6).expect("key column");
             assert_ne!(access, "ALL", "{label} must not full-scan, key={key:?}");
-            assert!(key.is_some(), "{label} should use an index, access={access}");
+            assert!(
+                key.is_some(),
+                "{label} should use an index, access={access}"
+            );
         }
         db.close().await;
     }

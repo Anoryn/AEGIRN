@@ -12,24 +12,24 @@ use chrono::Utc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use usp_app::monitoring::RuntimeMonitor;
-use usp_app_api::monitoring::{
+use aegirn_app::monitoring::RuntimeMonitor;
+use aegirn_app_api::monitoring::{
     MetricHistoryPoint, MonitoringReceiver, MonitoringSnapshot, PipelineHealthSnapshot,
     PipelineMetrics, RuntimeStatus,
 };
-use usp_app_common::metrics::SampleWindow;
-use usp_app_common::{DeviceId, USPResult};
-use usp_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::processing::ProcessingSink;
-use usp_event_pipeline::{
+use aegirn_app_common::metrics::SampleWindow;
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::processing::ProcessingSink;
+use aegirn_event_pipeline::{
     BatchEventSink, CollectorLane, DedupConfig, DedupPolicy, Intake, IsolatedPipeline,
     PipelineConfig, PipelineView,
 };
-use usp_storage::wal::{
+use aegirn_storage::wal::{
     BatchSink, BatchSinkMetrics, WalBatchSink, WalManager, WalMetrics, WalOnlyBatchSink,
 };
-use usp_storage::{
+use aegirn_storage::{
     BatchWriter, BatchWriterConfig, Database, DatabaseMetrics, FlushPolicy, WalConfig,
 };
 
@@ -41,7 +41,7 @@ static HOT_PATH_TEST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// 进程归因）→ 标准化 → 流水线 → WAL → MySQL，并验证重命名前后路径、重复投递幂等、
 /// 重启恢复采集与停止后无遗留 ETW 会话。
 ///
-/// 需要：管理员/`LocalSystem`（ETW）+ `USP_DATABASE_URL`。缺任一条件时打印 SKIP 并返回，
+/// 需要：管理员/`LocalSystem`（ETW）+ `AEGIRN_DATABASE_URL`。缺任一条件时打印 SKIP 并返回，
 /// 由 test-report 记录为"未执行"，不视为通过。
 #[tokio::test]
 async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
@@ -49,15 +49,15 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     let _gate = HOT_PATH_TEST_GATE.lock().await;
     use std::process::{Command, Stdio};
 
-    use usp_collector_core::{
+    use aegirn_collector_core::{
         FileEventNormalizer, FilePipelineEventSink, PipelineEventSink, ProcessEventNormalizer,
     };
-    use usp_collector_windows::{WindowsFileCollector, WindowsProcessCollector};
-    use usp_event_model::FilePayload;
-    use usp_storage::repositories::{EventOrder, EventWindow, FileEventFilter};
+    use aegirn_collector_windows::{WindowsFileCollector, WindowsProcessCollector};
+    use aegirn_event_model::FilePayload;
+    use aegirn_storage::repositories::{EventOrder, EventWindow, FileEventFilter};
 
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-        eprintln!("SKIP: USP_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
         return;
     };
 
@@ -104,12 +104,12 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
                 path_prefix: Some(prefix.to_string()),
             },
         );
-        let Ok(summaries) = usp_storage::EventRepository::page(db, &window).await else {
+        let Ok(summaries) = aegirn_storage::EventRepository::page(db, &window).await else {
             return Vec::new();
         };
         let mut rows = Vec::new();
         for summary in summaries.into_iter().take(100) {
-            let Ok(Some(detail)) = usp_storage::EventRepository::detail(
+            let Ok(Some(detail)) = aegirn_storage::EventRepository::detail(
                 db,
                 uuid::Uuid::parse_str(&summary.event_id).unwrap_or_default(),
                 summary.event_time,
@@ -164,7 +164,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     let ops = tempfile::tempdir().unwrap();
     let ops_dir = ops.path();
     let prefix = format!("{}", ops_dir.display());
-    let batch = ops_dir.join("usp-m2-ops.bat");
+    let batch = ops_dir.join("aegirn-m2-ops.bat");
     // 创建 + 重命名由 cmd 子进程执行（进程实例归因验证）；
     // 删除不放在 cmd 批处理里：`cmd /c del` 走 SetDelete(18)  disposition 路径，
     // 探针实测只有 DeleteFileW（`std::fs::remove_file`）稳定产出 DeletePath(26)。
@@ -183,16 +183,16 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     config.paths.data_root = Some(temp.path().to_string_lossy().into_owned());
     config.metrics.sample_interval_ms = 250;
     config.metrics.probe_timeout_ms = 200;
-    // 唯一会话名：避免与正在运行的 Windows 服务（USP-ProcessCollector / USP-FileCollector）
+    // 唯一会话名：避免与正在运行的 Windows 服务（AEGIRN-ProcessCollector / AEGIRN-FileCollector）
     // 抢同名会话。默认不订阅高频读写事件（见 M2-A）。
-    config.collector.session_name = format!("USP-FileProcIntegration-{}", std::process::id());
-    config.file_collector.session_name = format!("USP-FileIntegration-{}", std::process::id());
+    config.collector.session_name = format!("AEGIRN-FileProcIntegration-{}", std::process::id());
+    config.file_collector.session_name = format!("AEGIRN-FileIntegration-{}", std::process::id());
     config.file_collector.enabled = true;
 
     let db = Database::connect(&url, 4, Duration::from_secs(5))
         .await
         .unwrap();
-    usp_storage::run_migrations(&db).await.expect("schema");
+    aegirn_storage::run_migrations(&db).await.expect("schema");
     let paths = config.resolve_storage_paths(false).unwrap();
     std::fs::create_dir_all(&paths.wal_dir).unwrap();
 
@@ -246,7 +246,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
         return;
     }
     assert!(
-        usp_collector_windows::session_exists_named(&config.file_collector.session_name),
+        aegirn_collector_windows::session_exists_named(&config.file_collector.session_name),
         "文件 ETW 会话应处于活动状态"
     );
     let status = file_collector.status();
@@ -275,7 +275,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     //    走 SetDelete disposition，不生成 DeletePath。
     std::fs::remove_file(ops_dir.join("b.txt")).expect("delete b.txt");
     assert!(!ops_dir.join("b.txt").exists(), "删除操作必须真实生效");
-    assert!(ops_dir.join("usp-m2-ops.bat").exists(), "脚本自身不得被删");
+    assert!(ops_dir.join("aegirn-m2-ops.bat").exists(), "脚本自身不得被删");
 
     // 2) 五类事件必须全部进入 MySQL（默认配置下 read/write 被解码层跳过）。
     //    按操作类型分别查询：`del`/`ren` 在时间序上最后，不按操作过滤会被
@@ -309,7 +309,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
                 limit: 50,
                 after: None,
             };
-            let raw = usp_storage::EventRepository::page(&db, &window)
+            let raw = aegirn_storage::EventRepository::page(&db, &window)
                 .await
                 .map(|rows| rows.len())
                 .unwrap_or(0);
@@ -593,7 +593,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
         after: None,
     };
     let count_probe = || async {
-        usp_storage::EventRepository::page(&db, &window_probe(FileEventFilter::default()))
+        aegirn_storage::EventRepository::page(&db, &window_probe(FileEventFilter::default()))
             .await
             .map(|rows| rows.len())
             .unwrap_or(0)
@@ -614,7 +614,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     // 10) 停止后不得遗留 ETW 会话。
     file_collector.stop_collector().await.unwrap();
     assert!(
-        !usp_collector_windows::session_exists_named(&config.file_collector.session_name),
+        !aegirn_collector_windows::session_exists_named(&config.file_collector.session_name),
         "停止后存在遗留文件 ETW 会话"
     );
 
@@ -629,7 +629,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
         Some(process_collector.tracker()),
     );
     restarted.start_with_device(device).await.unwrap();
-    assert!(usp_collector_windows::session_exists_named(
+    assert!(aegirn_collector_windows::session_exists_named(
         &config.file_collector.session_name
     ));
     // 重启恢复：并行测试下整机背压极重，MySQL 侧可能丢弃稀疏事件造成假阴性。
@@ -645,7 +645,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
             .unwrap();
         }
         let metrics = restarted.status().metrics.clone();
-        let session_active = usp_collector_windows::session_exists_named(
+        let session_active = aegirn_collector_windows::session_exists_named(
             &config.file_collector.session_name,
         );
         // 恢复的直接证据：会话活动 + Provider 启用 + 解码计数前进。
@@ -669,7 +669,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     let restart_rows = load_rows(&db, device, &prefix, Some("create")).await;
     eprintln!(
         "M2 重启恢复: session_active={} decoded={} submitted={} mysql_visible={}",
-        usp_collector_windows::session_exists_named(&config.file_collector.session_name),
+        aegirn_collector_windows::session_exists_named(&config.file_collector.session_name),
         restarted.status().metrics.decoded,
         restarted.status().metrics.submitted,
         restart_rows.iter().any(|row| row.path.contains("c0.txt")
@@ -678,11 +678,11 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     );
 
     restarted.stop_collector().await.unwrap();
-    assert!(!usp_collector_windows::session_exists_named(
+    assert!(!aegirn_collector_windows::session_exists_named(
         &config.file_collector.session_name
     ));
     process_collector.stop_collector().await.unwrap();
-    assert!(!usp_collector_windows::session_exists_named(
+    assert!(!aegirn_collector_windows::session_exists_named(
         &config.collector.session_name
     ));
     monitor.shutdown().await;

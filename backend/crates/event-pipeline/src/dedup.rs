@@ -10,8 +10,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::debug;
-use usp_app_common::USPResult;
-use usp_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_app_common::AEGIRNResult;
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
 
 /// 单类型去重策略。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,9 +130,9 @@ pub struct DedupEngine {
 }
 
 impl DedupEngine {
-    pub fn new(config: DedupConfig) -> USPResult<Self> {
+    pub fn new(config: DedupConfig) -> AEGIRNResult<Self> {
         if config.max_entries == 0 {
-            return Err(usp_app_common::USPError::Config(
+            return Err(aegirn_app_common::AEGIRNError::Config(
                 "dedup.max_entries must be > 0".to_string(),
             ));
         }
@@ -148,10 +148,10 @@ impl DedupEngine {
     }
 
     /// 热更新去重配置（版本必须递增）。
-    pub async fn update(&self, next: DedupConfig) -> USPResult<()> {
+    pub async fn update(&self, next: DedupConfig) -> AEGIRNResult<()> {
         let mut guard = self.config.write().await;
         if next.version <= guard.version {
-            return Err(usp_app_common::USPError::Config(
+            return Err(aegirn_app_common::AEGIRNError::Config(
                 "dedup config version must increase".to_string(),
             ));
         }
@@ -263,8 +263,8 @@ impl DedupEngine {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use usp_app_common::DeviceId;
-    use usp_event_model::Severity;
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::Severity;
 
     fn event(
         event_type: EventType,
@@ -366,7 +366,12 @@ mod tests {
         let mut config = DedupConfig::default();
         config.default_policy.enabled = false;
         let engine = DedupEngine::new(config).unwrap();
-        let e = event(EventType::Process, "test", Severity::Low, serde_json::json!({}));
+        let e = event(
+            EventType::Process,
+            "test",
+            Severity::Low,
+            serde_json::json!({}),
+        );
         assert_eq!(engine.check(&e).await, DedupOutcome::Unique);
         assert_eq!(engine.check(&e).await, DedupOutcome::Unique);
     }
@@ -388,7 +393,12 @@ mod tests {
 
     #[test]
     fn fingerprint_is_deterministic() {
-        let e = event(EventType::Dns, "dns", Severity::Low, serde_json::json!({"q": "x"}));
+        let e = event(
+            EventType::Dns,
+            "dns",
+            Severity::Low,
+            serde_json::json!({"q": "x"}),
+        );
         let f1 = DedupEngine::fingerprint(&e, &[]);
         let f2 = DedupEngine::fingerprint(&e, &[]);
         assert_eq!(f1, f2);

@@ -3,10 +3,10 @@
     "bind": "127.0.0.1",
     "port": 8787,
     "request_timeout_ms": 10000,
-    "token_env": "USP_API_TOKEN"
+    "token_env": "AEGIRN_API_TOKEN"
   },
   "database": {
-    "url_env": "USP_DATABASE_URL",
+    "url_env": "AEGIRN_DATABASE_URL",
     "max_connections": 10,
     "acquire_timeout_sec": 5,
     "migrate_on_start": true
@@ -33,7 +33,7 @@
   "collector": {
     "enabled": true,
     "required": false,
-    "session_name": "USP-ProcessCollector",
+    "session_name": "AEGIRN-ProcessCollector",
     "bridge_capacity": 8192,
     "max_tracked_instances": 100000,
     "resolve_image_path": true,
@@ -43,12 +43,53 @@
   "file_collector": {
     "enabled": true,
     "required": false,
-    "session_name": "USP-FileCollector",
+    "session_name": "AEGIRN-FileCollector",
     "include_read_write": false,
     "bridge_capacity": 16384,
     "path_cache_capacity": 16384,
     "path_cache_ttl_sec": 120,
     "resolve_process_instance": true,
-    "shutdown_timeout_ms": 5000
+    "shutdown_timeout_ms": 5000,
+    "excluded_paths": [
+      "C:\\Windows\\System32\\",
+      "C:\\Windows\\SysWOW64\\",
+      "\\target\\debug\\",
+      "\\target\\release\\",
+      "\\node_modules\\",
+      "C:\\ProgramData\\Microsoft\\Windows Defender\\"
+    ]
+  },
+  "network_collector": {
+    "enabled": true,
+    "required": false,
+    "session_name": "AEGIRN-NetworkCollector",
+    "include_send_recv": false,
+    "bridge_capacity": 8192,
+    "resolve_process_instance": true,
+    "shutdown_timeout_ms": 3000
+  },
+  "dns_collector": {
+    "enabled": true,
+    "required": false,
+    "session_name": "AEGIRN-DnsCollector",
+    "bridge_capacity": 4096,
+    "pair_timeout_ms": 5000,
+    "resolve_process_instance": true,
+    "shutdown_timeout_ms": 3000
+  },
+  "maintenance": {
+    "enabled": true,
+    "interval_sec": 3600,
+    "delete_batch_size": 500,
+    "max_batches_per_cycle": 200,
+    "event_retention_days": 3,
+    "protected_retention_days": 90,
+    "process_retention_days": 90,
+    "stat_retention_days": 3,
+    "log_retention_days": 7,
+    "log_max_total_bytes": 209715200,
+    "db_capacity_bytes": 1610612736,
+    "db_warning_pct": 80,
+    "max_consecutive_failures": 3
   }
 }

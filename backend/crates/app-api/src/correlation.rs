@@ -4,7 +4,7 @@
 //! 与既有监控端点共享同一并发闸门与查询截止时间。
 //!
 //! 设计约束（见 `docs/phase4/m6/api-contracts.md`）：
-//! 1. **证据等级由 `usp-correlation` 推导**，本层不参与判定，也不得提升等级。
+//! 1. **证据等级由 `aegirn-correlation` 推导**，本层不参与判定，也不得提升等级。
 //! 2. 每条关联都携带 `evidence_level` 与 `evidence_basis`，弱关联必须可被前端识别。
 //! 3. 缺失数据以 `gaps` 显式返回，绝不返回占位值或"疑似恶意"结论。
 //! 4. 所有查询经 Storage API；本层不持有 SQLx。
@@ -15,19 +15,18 @@ use axum::extract::{rejection::QueryRejection, Path, Query, State};
 use axum::Json;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use usp_app_common::USPResult;
-use usp_correlation::{
-    attribute_by_pid, link_dns_to_connection, resolve_children, resolve_parent,
-    Attribution, ChildrenResolution, CorrelationKind, CorrelationReason, DnsConnectionInput,
-    EvidenceLevel, InstanceCompleteness, InstanceFacts, ParentResolution, WindowPolicy,
+use aegirn_app_common::AEGIRNResult;
+use aegirn_correlation::{
+    attribute_by_pid, link_dns_to_connection, resolve_children, resolve_parent, Attribution,
+    ChildrenResolution, CorrelationKind, CorrelationReason, DnsConnectionInput, EvidenceLevel,
+    InstanceCompleteness, InstanceFacts, ParentResolution, WindowPolicy,
 };
-use usp_storage::repositories::{
-    alerts_referencing, dns_events_for_correlation, domain_timeline, event_facts, instance_event_ids,
-    instance_timeline, instances_with_parent_pid, instances_with_pid,
-    ip_timeline,
-    network_events_for_correlation, process_facts, process_facts_many, CorrDnsFilter,
-    CorrNetworkFilter, CorrPage,
-    DnsEventRow, NetworkEventRow, ProcessFactsRow, TimelineRow,
+use aegirn_storage::repositories::{
+    alerts_referencing, correlation_timeline, dns_events_for_correlation, domain_timeline,
+    event_facts, instance_event_ids, instance_timeline, instances_with_parent_pid,
+    instances_with_pid, ip_timeline, network_events_for_correlation, process_facts,
+    process_facts_many, CorrDnsFilter, CorrNetworkFilter, CorrPage, DnsEventRow, NetworkEventRow,
+    ProcessFactsRow, TimelineRow, CORRELATION_TIMELINE_TYPES,
 };
 use uuid::Uuid;
 
@@ -56,10 +55,10 @@ fn correlation_deadline(state: &AppState) -> std::time::Duration {
 
 async fn correlate<'a, T, F>(
     state: &'a AppState,
-    query: impl FnOnce(&'a usp_storage::Database) -> F,
+    query: impl FnOnce(&'a aegirn_storage::Database) -> F,
 ) -> Result<T, ApiFailure>
 where
-    F: std::future::Future<Output = USPResult<T>>,
+    F: std::future::Future<Output = AEGIRNResult<T>>,
 {
     event_query_with_deadline(state, correlation_deadline(state), query).await
 }
@@ -141,13 +140,58 @@ fn parse_page(limit: Option<u16>, after: Option<&str>) -> Result<CorrPage, ApiFa
     Ok(CorrPage { limit, after })
 }
 
+/// 解析 `types` 过滤（仅 `entity=correlation` 支持）。
+///
+/// 逗号分隔、严格按白名单校验：空串、任一项为空、重复项、未知类型、超过五种
+/// 全部返回 400。返回 `None` 表示未给出，仓储层据此覆盖全部五种类型。
+fn parse_timeline_types(raw: Option<&str>) -> Result<Option<Vec<String>>, ApiFailure> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.len() > 64 {
+        return Err(ApiFailure::invalid("types is too long"));
+    }
+    let mut types: Vec<String> = Vec::new();
+    for item in raw.split(',') {
+        let candidate = item.trim();
+        if candidate.is_empty() {
+            return Err(ApiFailure::invalid("types must not contain empty values"));
+        }
+        if !CORRELATION_TIMELINE_TYPES.contains(&candidate) {
+            return Err(ApiFailure::invalid(
+                "types must be one of process, file, network, dns, alert",
+            ));
+        }
+        if types.iter().any(|known| known == candidate) {
+            return Err(ApiFailure::invalid("types must not repeat"));
+        }
+        types.push(candidate.to_string());
+    }
+    if types.is_empty() {
+        return Err(ApiFailure::invalid("types must not be empty"));
+    }
+    Ok(Some(types))
+}
+
+/// 解析谱系实体标识：必须是合法 UUID，空白或畸形值一律 400。
+fn parse_entity_uuid(raw: &str, entity: &'static str) -> Result<Uuid, ApiFailure> {
+    Uuid::parse_str(raw).map_err(|_| {
+        ApiFailure::invalid(match entity {
+            "correlation" => "entity_id must be a UUID for entity=correlation",
+            _ => "entity_id must be a UUID",
+        })
+    })
+}
+
 impl ResolvedQuery {
     fn from_params(params: &WindowParams) -> Result<Self, ApiFailure> {
         let (start, end) = resolve_window(params.start, params.end)?;
         let page = parse_page(params.limit, params.after.as_deref())?;
         if let Some((time, _)) = page.after {
             if time < start || time >= end {
-                return Err(ApiFailure::invalid("after must fall inside the time window"));
+                return Err(ApiFailure::invalid(
+                    "after must fall inside the time window",
+                ));
             }
         }
         Ok(Self {
@@ -157,7 +201,6 @@ impl ResolvedQuery {
             page,
         })
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +265,8 @@ pub(crate) struct TimelineEntryDto {
     severity: i8,
     source: String,
     process_instance_id: Option<String>,
+    /// 进程谱系标识：同一谱系的进程/文件/网络/DNS 事件共享，可从任意维度回溯整条链。
+    correlation_id: Option<String>,
     related_entity: Option<String>,
     evidence: EvidenceDto,
 }
@@ -506,6 +551,20 @@ fn format_cursor(row: &TimelineRow) -> Option<String> {
 }
 
 fn timeline_page(rows: Vec<TimelineRow>, page: CorrPage) -> TimelinePageDto {
+    paged(rows, page, |row| annotate(row, None))
+}
+
+/// 谱系时间线分页：条目证据固定为 `correlation_id` 等值匹配（ID 级确定事实）。
+fn lineage_page(rows: Vec<TimelineRow>, page: CorrPage) -> TimelinePageDto {
+    paged(rows, page, annotate_lineage)
+}
+
+/// 分页收尾：截断到 `limit`，仅当确实还有更多时才给游标。
+fn paged(
+    rows: Vec<TimelineRow>,
+    page: CorrPage,
+    annotate_row: fn(&TimelineRow) -> TimelineEntryDto,
+) -> TimelinePageDto {
     let limit = usize::from(page.limit);
     let has_more = rows.len() > limit;
     let mut rows = rows;
@@ -516,9 +575,31 @@ fn timeline_page(rows: Vec<TimelineRow>, page: CorrPage) -> TimelinePageDto {
         None
     };
     TimelinePageDto {
-        items: rows.iter().map(|row| annotate(row, None)).collect(),
+        items: rows.iter().map(annotate_row).collect(),
         limit: page.limit,
         next_cursor,
+    }
+}
+
+/// 谱系条目标注：`correlation_id` 完全一致属 ID 级确定关联，不做任何推测。
+fn annotate_lineage(row: &TimelineRow) -> TimelineEntryDto {
+    TimelineEntryDto {
+        event_id: row.event_id.clone(),
+        event_time: row.event_time,
+        event_type: row.event_type.clone(),
+        severity: row.severity,
+        source: row.source.clone(),
+        process_instance_id: row.process_instance_id.clone(),
+        correlation_id: row.correlation_id.clone(),
+        related_entity: row.related_entity.clone(),
+        evidence: EvidenceDto {
+            level: EvidenceLevel::Exact.as_str(),
+            basis: vec!["correlation_id_match"],
+            summary: "确定：事件与目标共享同一 correlation_id（进程谱系）".to_string(),
+            algorithm_version: aegirn_correlation::ALGORITHM_VERSION.to_string(),
+            conclusive: true,
+            speculative: false,
+        },
     }
 }
 
@@ -530,14 +611,14 @@ fn annotate(row: &TimelineRow, attributed: Option<&InstanceFacts>) -> TimelineEn
     let evidence = match attributed {
         None => EvidenceDto::from_reason(&CorrelationReason::new(
             CorrelationKind::IpNetworkEvent,
-            vec![usp_correlation::CorrelationBasis::EntityFieldMatch],
+            vec![aegirn_correlation::CorrelationBasis::EntityFieldMatch],
         )),
         Some(facts) => match row.process_instance_id.as_deref() {
             Some(raw) if raw == facts.instance_id.to_string() => EvidenceDto {
                 level: EvidenceLevel::Exact.as_str(),
                 basis: vec!["instance_id_match"],
                 summary: "确定：进程实例标识完全一致".to_string(),
-                algorithm_version: usp_correlation::ALGORITHM_VERSION.to_string(),
+                algorithm_version: aegirn_correlation::ALGORITHM_VERSION.to_string(),
                 conclusive: true,
                 speculative: false,
             },
@@ -550,9 +631,9 @@ fn annotate(row: &TimelineRow, attributed: Option<&InstanceFacts>) -> TimelineEn
                 EvidenceDto::from_reason(&CorrelationReason::new(
                     kind,
                     vec![
-                        usp_correlation::CorrelationBasis::SameDevice,
-                        usp_correlation::CorrelationBasis::SamePid,
-                        usp_correlation::CorrelationBasis::WithinProcessLifetime,
+                        aegirn_correlation::CorrelationBasis::SameDevice,
+                        aegirn_correlation::CorrelationBasis::SamePid,
+                        aegirn_correlation::CorrelationBasis::WithinProcessLifetime,
                     ],
                 ))
             }
@@ -565,6 +646,7 @@ fn annotate(row: &TimelineRow, attributed: Option<&InstanceFacts>) -> TimelineEn
         severity: row.severity,
         source: row.source.clone(),
         process_instance_id: row.process_instance_id.clone(),
+        correlation_id: row.correlation_id.clone(),
         related_entity: row.related_entity.clone(),
         evidence,
     }
@@ -643,7 +725,9 @@ pub(crate) async fn process_bundle(
     let page = parse_page(params.limit, params.after.as_deref())?;
     if let Some((time, _)) = page.after {
         if time < start || time >= end {
-            return Err(ApiFailure::invalid("after must fall inside the time window"));
+            return Err(ApiFailure::invalid(
+                "after must fall inside the time window",
+            ));
         }
     }
     let window = policy();
@@ -794,9 +878,11 @@ pub(crate) async fn process_bundle(
         let timeline_rows = instance_timeline(
             db,
             instance_id,
-            facts
-                .as_ref()
-                .and_then(|facts| facts.lifetime(&window).map(|(lo, hi)| (facts.device_id, facts.pid, lo, hi))),
+            facts.as_ref().and_then(|facts| {
+                facts
+                    .lifetime(&window)
+                    .map(|(lo, hi)| (facts.device_id, facts.pid, lo, hi))
+            }),
             start,
             end,
             page,
@@ -855,47 +941,45 @@ pub(crate) async fn process_bundle(
         level: EvidenceLevel::Exact.as_str(),
         basis: vec!["instance_id_match"],
         summary: "确定：事件携带同一进程实例标识".to_string(),
-        algorithm_version: usp_correlation::ALGORITHM_VERSION.to_string(),
+        algorithm_version: aegirn_correlation::ALGORITHM_VERSION.to_string(),
         conclusive: true,
         speculative: false,
     };
     let inferred_evidence = EvidenceDto::from_reason(&CorrelationReason::new(
         CorrelationKind::ProcessNetwork,
         vec![
-            usp_correlation::CorrelationBasis::SameDevice,
-            usp_correlation::CorrelationBasis::SamePid,
-            usp_correlation::CorrelationBasis::WithinProcessLifetime,
+            aegirn_correlation::CorrelationBasis::SameDevice,
+            aegirn_correlation::CorrelationBasis::SamePid,
+            aegirn_correlation::CorrelationBasis::WithinProcessLifetime,
         ],
     ));
 
     // 网络关联按 (远端地址, 远端端口, 协议) 聚合为关系图边
     let mut network_groups: BTreeMap<String, (i64, DateTime<Utc>, DateTime<Utc>, bool)> =
         BTreeMap::new();
-    let mut push_network = |row_addr: Option<String>,
-                            row_port: Option<i64>,
-                            row_protocol: Option<String>,
-                            time: DateTime<Utc>,
-                            exact: bool,
-                            groups: &mut BTreeMap<
-        String,
-        (i64, DateTime<Utc>, DateTime<Utc>, bool),
-    >| {
-        let key = format!(
-            "{}:{}:{}",
-            row_addr.unwrap_or_default(),
-            row_port.unwrap_or_default(),
-            row_protocol.unwrap_or_default()
-        );
-        groups
-            .entry(key)
-            .and_modify(|entry| {
-                entry.0 += 1;
-                entry.1 = entry.1.min(time);
-                entry.2 = entry.2.max(time);
-                entry.3 = entry.3 && exact;
-            })
-            .or_insert((1, time, time, exact));
-    };
+    let mut push_network =
+        |row_addr: Option<String>,
+         row_port: Option<i64>,
+         row_protocol: Option<String>,
+         time: DateTime<Utc>,
+         exact: bool,
+         groups: &mut BTreeMap<String, (i64, DateTime<Utc>, DateTime<Utc>, bool)>| {
+            let key = format!(
+                "{}:{}:{}",
+                row_addr.unwrap_or_default(),
+                row_port.unwrap_or_default(),
+                row_protocol.unwrap_or_default()
+            );
+            groups
+                .entry(key)
+                .and_modify(|entry| {
+                    entry.0 += 1;
+                    entry.1 = entry.1.min(time);
+                    entry.2 = entry.2.max(time);
+                    entry.3 = entry.3 && exact;
+                })
+                .or_insert((1, time, time, exact));
+        };
     for row in &exact_network {
         push_network(
             row.remote_addr.clone(),
@@ -951,7 +1035,7 @@ pub(crate) async fn process_bundle(
         }
         let exact = exact_dns_ids.contains(&row.event_id.as_str());
         dns_groups
-            .entry(usp_correlation::temporal::normalize_domain(&raw))
+            .entry(aegirn_correlation::temporal::normalize_domain(&raw))
             .and_modify(|entry| {
                 entry.0 += 1;
                 entry.1 = entry.1.min(row.event_time);
@@ -1011,7 +1095,7 @@ pub(crate) async fn process_bundle(
                 level: EvidenceLevel::Exact.as_str(),
                 basis: vec!["alert_references_event"],
                 summary: "确定：风险事件显式引用了该实例的事件 ID".to_string(),
-                algorithm_version: usp_correlation::ALGORITHM_VERSION.to_string(),
+                algorithm_version: aegirn_correlation::ALGORITHM_VERSION.to_string(),
                 conclusive: true,
                 speculative: false,
             },
@@ -1207,7 +1291,9 @@ pub(crate) async fn event_process(
     let Query(params) =
         params.map_err(|_| ApiFailure::invalid("event_time is required and must be RFC3339"))?;
     if !valid_time(params.event_time) {
-        return Err(ApiFailure::invalid("event_time must be microsecond-aligned"));
+        return Err(ApiFailure::invalid(
+            "event_time must be microsecond-aligned",
+        ));
     }
     let event_time = params.event_time;
     let policy = policy();
@@ -1233,7 +1319,7 @@ pub(crate) async fn event_process(
                         Attribution::Exact {
                             reason: CorrelationReason::new(
                                 CorrelationKind::ProcessNetwork,
-                                vec![usp_correlation::CorrelationBasis::InstanceIdMatch],
+                                vec![aegirn_correlation::CorrelationBasis::InstanceIdMatch],
                             ),
                         },
                         candidates,
@@ -1336,7 +1422,7 @@ pub(crate) async fn event_process(
                         connections.push(LinkDto {
                             relation: CorrelationKind::DnsAnswerToConnection.as_str(),
                             target_type: "domain",
-                            target_id: usp_correlation::temporal::normalize_domain(
+                            target_id: aegirn_correlation::temporal::normalize_domain(
                                 row.query_name.as_deref().unwrap_or_default(),
                             ),
                             label: row.query_name.clone(),
@@ -1350,7 +1436,12 @@ pub(crate) async fn event_process(
             }
         }
 
-        Ok(Some((event, attribution, rows.iter().map(process_ref).collect(), connections)))
+        Ok(Some((
+            event,
+            attribution,
+            rows.iter().map(process_ref).collect(),
+            connections,
+        )))
     })
     .await?;
 
@@ -1435,11 +1526,11 @@ pub(crate) async fn ip_bundle(
         params.map_err(|_| ApiFailure::invalid("invalid ip correlation parameters"))?;
     if address.trim().is_empty()
         || address.len() > 64
-        || address
-            .bytes()
-            .any(|byte| !(0x21..=0x7e).contains(&byte))
+        || address.bytes().any(|byte| !(0x21..=0x7e).contains(&byte))
     {
-        return Err(ApiFailure::invalid("address must be printable and at most 64 bytes"));
+        return Err(ApiFailure::invalid(
+            "address must be printable and at most 64 bytes",
+        ));
     }
     let query = ResolvedQuery::from_params(&params)?;
     let ResolvedQuery {
@@ -1504,7 +1595,7 @@ pub(crate) async fn ip_bundle(
         let ids: Vec<Uuid> = instance_ids.keys().copied().collect();
         let facts = correlate(&state, move |db| async move {
             let mut all = Vec::new();
-            for chunk in ids.chunks(usp_storage::repositories::MAX_FACTS_BATCH) {
+            for chunk in ids.chunks(aegirn_storage::repositories::MAX_FACTS_BATCH) {
                 all.extend(process_facts_many(db, chunk, start, end).await?);
             }
             Ok(all)
@@ -1570,7 +1661,7 @@ pub(crate) async fn ip_bundle(
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_default();
-        let domain = usp_correlation::temporal::normalize_domain(
+        let domain = aegirn_correlation::temporal::normalize_domain(
             dns.query_name.as_deref().unwrap_or_default(),
         );
         if domain.is_empty() {
@@ -1691,7 +1782,7 @@ pub(crate) async fn domain_bundle(
         device_id,
         page,
     } = query;
-    let normalized = usp_correlation::temporal::normalize_domain(&domain);
+    let normalized = aegirn_correlation::temporal::normalize_domain(&domain);
     if normalized.is_empty() || normalized.split('.').any(str::is_empty) {
         return Err(ApiFailure::invalid("invalid domain"));
     }
@@ -1728,7 +1819,10 @@ pub(crate) async fn domain_bundle(
     let mut with_response = 0i64;
 
     for row in &dns_rows {
-        let state_label = row.query_status.clone().unwrap_or_else(|| "unknown".to_string());
+        let state_label = row
+            .query_status
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
         *status.entry(state_label).or_insert(0) += 1;
         let ips: Vec<String> = row
             .answer_ips_json
@@ -1746,13 +1840,15 @@ pub(crate) async fn domain_bundle(
             .as_deref()
             .and_then(|raw| Uuid::parse_str(raw).ok())
         {
-            processes.entry(instance.to_string()).or_insert(ProcessRefDto {
-                instance_id: instance.to_string(),
-                pid: row.pid.and_then(|v| u32::try_from(v).ok()),
-                process_name: None,
-                create_time: None,
-                exit_time: None,
-            });
+            processes
+                .entry(instance.to_string())
+                .or_insert(ProcessRefDto {
+                    instance_id: instance.to_string(),
+                    pid: row.pid.and_then(|v| u32::try_from(v).ok()),
+                    process_name: None,
+                    create_time: None,
+                    exit_time: None,
+                });
         }
     }
 
@@ -1787,15 +1883,15 @@ pub(crate) async fn domain_bundle(
         let reason = if network_rows.is_empty() {
             CorrelationReason::new_capped(
                 CorrelationKind::NetworkRemoteIp,
-                vec![usp_correlation::CorrelationBasis::DnsAnswerContainsRemote],
+                vec![aegirn_correlation::CorrelationBasis::DnsAnswerContainsRemote],
                 EvidenceLevel::Weak,
             )
         } else {
             CorrelationReason::new_capped(
                 CorrelationKind::NetworkRemoteIp,
                 vec![
-                    usp_correlation::CorrelationBasis::DnsAnswerContainsRemote,
-                    usp_correlation::CorrelationBasis::DnsPrecedesConnection,
+                    aegirn_correlation::CorrelationBasis::DnsAnswerContainsRemote,
+                    aegirn_correlation::CorrelationBasis::DnsPrecedesConnection,
                 ],
                 EvidenceLevel::Probable,
             )
@@ -1815,7 +1911,8 @@ pub(crate) async fn domain_bundle(
 
     let mut gaps = vec![GapDto {
         code: "dns_cache_and_cdn",
-        message: "DNS 缓存、CDN、共享 IP 与负载均衡使域名与连接的对应关系不可完全证明，已按证据等级标注",
+        message:
+            "DNS 缓存、CDN、共享 IP 与负载均衡使域名与连接的对应关系不可完全证明，已按证据等级标注",
     }];
     if with_response == 0 {
         gaps.push(GapDto {
@@ -1880,14 +1977,20 @@ pub(crate) async fn alert_bundle(
 
     let (brief, alert, rows) = correlate(&state, move |db| async move {
         let brief =
-            usp_storage::repositories::alert_brief(db, alert_event_id, device_id, start, end).await?;
+            aegirn_storage::repositories::alert_brief(db, alert_event_id, device_id, start, end)
+                .await?;
         if brief.is_none() {
             return Ok((None, None, Vec::new()));
         }
-        let alert =
-            usp_storage::repositories::referenced_event_ids(db, alert_event_id, device_id, start, end)
-                .await?;
-        let rows = usp_storage::repositories::alert_timeline(
+        let alert = aegirn_storage::repositories::referenced_event_ids(
+            db,
+            alert_event_id,
+            device_id,
+            start,
+            end,
+        )
+        .await?;
+        let rows = aegirn_storage::repositories::alert_timeline(
             db,
             alert_event_id,
             device_id,
@@ -1923,13 +2026,15 @@ pub(crate) async fn alert_bundle(
             .as_deref()
             .and_then(|raw| Uuid::parse_str(raw).ok())
         {
-            processes.entry(instance.to_string()).or_insert(ProcessRefDto {
-                instance_id: instance.to_string(),
-                pid: None,
-                process_name: None,
-                create_time: None,
-                exit_time: None,
-            });
+            processes
+                .entry(instance.to_string())
+                .or_insert(ProcessRefDto {
+                    instance_id: instance.to_string(),
+                    pid: None,
+                    process_name: None,
+                    create_time: None,
+                    exit_time: None,
+                });
         }
     }
 
@@ -1983,6 +2088,7 @@ fn annotate_for_alert(row: &TimelineRow) -> TimelineEntryDto {
         severity: row.severity,
         source: row.source.clone(),
         process_instance_id: row.process_instance_id.clone(),
+        correlation_id: row.correlation_id.clone(),
         related_entity: row.related_entity.clone(),
         evidence: EvidenceDto {
             level: if deterministic {
@@ -1996,7 +2102,7 @@ fn annotate_for_alert(row: &TimelineRow) -> TimelineEntryDto {
                 vec!["alert_references_event"]
             },
             summary: "确定：告警 payload 显式引用了该事件 ID".to_string(),
-            algorithm_version: usp_correlation::ALGORITHM_VERSION.to_string(),
+            algorithm_version: aegirn_correlation::ALGORITHM_VERSION.to_string(),
             conclusive: deterministic,
             speculative: !deterministic,
         },
@@ -2017,6 +2123,8 @@ pub(crate) struct TimelineParams {
     end: Option<DateTime<Utc>>,
     limit: Option<u16>,
     after: Option<String>,
+    /// 仅 `entity=correlation` 可用：`process,file,network,dns,alert` 的子集。
+    types: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2033,16 +2141,27 @@ pub(crate) async fn unified_timeline(
     State(state): State<AppState>,
     params: Result<Query<TimelineParams>, QueryRejection>,
 ) -> Result<Json<UnifiedTimelineDto>, ApiFailure> {
-    let Query(params) =
-        params.map_err(|_| ApiFailure::invalid("invalid timeline parameters"))?;
+    let Query(params) = params.map_err(|_| ApiFailure::invalid("invalid timeline parameters"))?;
     if params.entity_id.len() > MAX_FILTER_BYTES {
         return Err(ApiFailure::invalid("entity_id is too long"));
+    }
+    let types = parse_timeline_types(params.types.as_deref())?;
+    if types.is_some() && params.entity != "correlation" {
+        return Err(ApiFailure::invalid(
+            "types is only supported for entity=correlation",
+        ));
+    }
+    // 谱系分支在进入查询前就校验标识，缺失/空白/畸形都返回 400 而不是 404。
+    if params.entity == "correlation" {
+        parse_entity_uuid(&params.entity_id, "correlation")?;
     }
     let (start, end) = resolve_window(params.start, params.end)?;
     let page = parse_page(params.limit, params.after.as_deref())?;
     if let Some((time, _)) = page.after {
         if time < start || time >= end {
-            return Err(ApiFailure::invalid("after must fall inside the time window"));
+            return Err(ApiFailure::invalid(
+                "after must fall inside the time window",
+            ));
         }
     }
     let device_hint = params.device_id;
@@ -2058,9 +2177,11 @@ pub(crate) async fn unified_timeline(
                     return Ok(None);
                 };
                 let facts = facts_from_row(&row);
-                let scope = facts
-                    .as_ref()
-                    .and_then(|facts| facts.lifetime(&policy()).map(|(lo, hi)| (facts.device_id, facts.pid, lo, hi)));
+                let scope = facts.as_ref().and_then(|facts| {
+                    facts
+                        .lifetime(&policy())
+                        .map(|(lo, hi)| (facts.device_id, facts.pid, lo, hi))
+                });
                 let rows = instance_timeline(db, instance_id, scope, start, end, page).await?;
                 let device = row.device_id.clone();
                 Ok(Some((row.process_name.clone(), device, rows)))
@@ -2099,7 +2220,7 @@ pub(crate) async fn unified_timeline(
             let alert_event_id = Uuid::parse_str(&entity_id)
                 .map_err(|_| ApiFailure::invalid("entity_id must be a UUID for entity=alert"))?;
             let rows = correlate(&state, move |db| async move {
-                usp_storage::repositories::alert_timeline(
+                aegirn_storage::repositories::alert_timeline(
                     db,
                     alert_event_id,
                     device_hint,
@@ -2112,9 +2233,26 @@ pub(crate) async fn unified_timeline(
             .await?;
             (None, "alert", device_hint, rows)
         }
+        "correlation" => {
+            let correlation_id = parse_entity_uuid(&entity_id, "correlation")?;
+            let rows = correlate(&state, move |db| async move {
+                correlation_timeline(
+                    db,
+                    correlation_id,
+                    device_hint,
+                    types.as_deref(),
+                    start,
+                    end,
+                    page,
+                )
+                .await
+            })
+            .await?;
+            (None, "correlation", device_hint, rows)
+        }
         _ => {
             return Err(ApiFailure::invalid(
-                "entity must be one of process, ip, domain, alert",
+                "entity must be one of process, ip, domain, alert, correlation",
             ))
         }
     };
@@ -2135,7 +2273,11 @@ pub(crate) async fn unified_timeline(
         },
         device_id: device.map(|value| value.to_string()),
         window: WindowDto { start, end },
-        timeline: timeline_page(rows, page),
+        timeline: if kind == "correlation" {
+            lineage_page(rows, page)
+        } else {
+            timeline_page(rows, page)
+        },
         gaps,
         generated_at: Utc::now(),
     }))
@@ -2147,7 +2289,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use tower::util::ServiceExt;
-    use usp_auth::Permission;
+    use aegirn_auth::Permission;
 
     #[test]
     fn window_and_limit_validation() {
@@ -2162,6 +2304,31 @@ mod tests {
     }
 
     #[test]
+    fn timeline_row_carries_correlation_id() {
+        let row = TimelineRow {
+            event_id: "00000000-0000-0000-0000-000000000001".to_string(),
+            event_time: Utc::now(),
+            event_type: "file".to_string(),
+            severity: 1,
+            source: "etw.kernel_file".to_string(),
+            process_instance_id: Some("00000000-0000-0000-0000-000000000002".to_string()),
+            correlation_id: Some("00000000-0000-0000-0000-000000000003".to_string()),
+            related_entity: None,
+            pid: Some(4242),
+            remote_port: None,
+            protocol: None,
+        };
+        let dto = annotate(&row, None);
+        assert_eq!(
+            dto.correlation_id.as_deref(),
+            Some("00000000-0000-0000-0000-000000000003"),
+            "跨维度时间线必须带出谱系标识"
+        );
+        let json = serde_json::to_value(&dto).unwrap();
+        assert!(json.get("correlation_id").is_some());
+    }
+
+    #[test]
     fn cursor_roundtrip_and_window_bounds() {
         let now = Utc::now();
         let aligned = now.with_nanosecond(now.nanosecond() / 1000 * 1000).unwrap();
@@ -2173,9 +2340,16 @@ mod tests {
             end: Some(aligned + TimeDelta::hours(1)),
             device_id: None,
             limit: Some(10),
-            after: Some(format!("{}|{}", (aligned + TimeDelta::hours(5)).to_rfc3339(), id)),
+            after: Some(format!(
+                "{}|{}",
+                (aligned + TimeDelta::hours(5)).to_rfc3339(),
+                id
+            )),
         };
-        assert!(ResolvedQuery::from_params(&params).is_err(), "cursor outside window");
+        assert!(
+            ResolvedQuery::from_params(&params).is_err(),
+            "cursor outside window"
+        );
     }
 
     #[test]
@@ -2206,9 +2380,9 @@ mod tests {
     #[tokio::test]
     async fn correlation_requires_token_and_loopback_route() {
         use crate::routes::build_router;
-        use usp_app_core::ModuleHealth;
-        use usp_auth::TokenVerifier;
-        use usp_diagnostics::HealthAggregator;
+        use aegirn_app_core::ModuleHealth;
+        use aegirn_auth::TokenVerifier;
+        use aegirn_diagnostics::HealthAggregator;
 
         let health = HealthAggregator::new();
         health.update(ModuleHealth::healthy("test")).unwrap();
@@ -2216,7 +2390,7 @@ mod tests {
             TokenVerifier::from_token("secret-token"),
             std::sync::Arc::new(health),
             None,
-            usp_auth::Role::Administrator,
+            aegirn_auth::Role::Administrator,
             std::time::Duration::from_secs(5),
         );
         let router = build_router(state);
@@ -2262,11 +2436,174 @@ mod tests {
         assert_eq!(dto.completeness, "missing_exit");
     }
 
+    fn row(event_type: &str, correlation_id: Option<&str>, minutes: i64) -> TimelineRow {
+        TimelineRow {
+            event_id: Uuid::new_v4().to_string(),
+            event_time: Utc::now() - TimeDelta::minutes(minutes),
+            event_type: event_type.to_string(),
+            severity: 2,
+            source: "etw.test".to_string(),
+            process_instance_id: Some(Uuid::new_v4().to_string()),
+            correlation_id: correlation_id.map(str::to_string),
+            related_entity: None,
+            pid: Some(4242),
+            remote_port: None,
+            protocol: None,
+        }
+    }
+
+    fn state_without_db() -> AppState {
+        use aegirn_app_core::ModuleHealth;
+        use aegirn_auth::TokenVerifier;
+        use aegirn_diagnostics::HealthAggregator;
+
+        let health = HealthAggregator::new();
+        health.update(ModuleHealth::healthy("test")).unwrap();
+        AppState::new(
+            TokenVerifier::from_token("timeline-token"),
+            std::sync::Arc::new(health),
+            None,
+            aegirn_auth::Role::Administrator,
+            std::time::Duration::from_secs(5),
+        )
+    }
+
+    async fn timeline_status(uri: &str) -> StatusCode {
+        let router = crate::routes::build_router(state_without_db());
+        router
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", "Bearer timeline-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[test]
+    fn correlation_types_param_is_strictly_validated() {
+        assert_eq!(parse_timeline_types(None).unwrap(), None);
+        assert_eq!(
+            parse_timeline_types(Some("process,file,network,dns,alert")).unwrap(),
+            Some(vec![
+                "process".to_string(),
+                "file".to_string(),
+                "network".to_string(),
+                "dns".to_string(),
+                "alert".to_string(),
+            ])
+        );
+        assert_eq!(
+            parse_timeline_types(Some(" dns ")).unwrap(),
+            Some(vec!["dns".to_string()])
+        );
+        for bad in [
+            "",           // 空值
+            "   ",        // 全空白
+            ",",          // 只有分隔符
+            "process,",   // 尾部空项
+            ",dns",       // 首部空项
+            "process,,dns",
+            "system", // 未知类型
+            "DNS",    // 大小写不符白名单
+            "process,process",
+        ] {
+            assert!(parse_timeline_types(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn correlation_entity_id_must_be_uuid() {
+        assert!(parse_entity_uuid(&Uuid::nil().to_string(), "correlation").is_ok());
+        for bad in ["", "   ", "not-a-uuid", "82bae3b3-ca40-5210"] {
+            assert!(
+                parse_entity_uuid(bad, "correlation").is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn correlation_timeline_parameter_errors_are_400() {
+        let uuid = Uuid::nil().to_string();
+        for uri in [
+            "/api/v1/correlation/timeline?entity=correlation&entity_id=".to_string(),
+            // 完全缺失 entity_id
+            "/api/v1/correlation/timeline?entity=correlation".to_string(),
+            "/api/v1/correlation/timeline?entity=correlation&entity_id=%20%20".to_string(),
+            "/api/v1/correlation/timeline?entity=correlation&entity_id=not-a-uuid".to_string(),
+            format!("/api/v1/correlation/timeline?entity=correlation&entity_id={uuid}&types="),
+            format!("/api/v1/correlation/timeline?entity=correlation&entity_id={uuid}&types=%20"),
+            format!("/api/v1/correlation/timeline?entity=correlation&entity_id={uuid}&types=system"),
+            format!(
+                "/api/v1/correlation/timeline?entity=correlation&entity_id={uuid}&types=process,process"
+            ),
+            format!(
+                "/api/v1/correlation/timeline?entity=correlation&entity_id={uuid}&types=process,"
+            ),
+            // types 只对 correlation 生效
+            "/api/v1/correlation/timeline?entity=ip&entity_id=1.1.1.1&types=dns".to_string(),
+        ] {
+            assert_eq!(
+                timeline_status(&uri).await,
+                StatusCode::BAD_REQUEST,
+                "{uri} must be 400"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn correlation_timeline_passes_validation_then_needs_database() {
+        // 合法 UUID + 合法类型必须穿过参数校验，在没有数据库的状态下停在 503，
+        // 以此证明校验分支没有过度拒绝。
+        let uuid = Uuid::nil().to_string();
+        let uri = format!(
+            "/api/v1/correlation/timeline?entity=correlation&entity_id={uuid}&types=process,file"
+        );
+        assert_eq!(
+            timeline_status(&uri).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn lineage_entries_are_exact_and_paginated() {
+        let rows = vec![
+            row("process", Some("00000000-0000-0000-0000-00000000000a"), 0),
+            row("file", Some("00000000-0000-0000-0000-00000000000a"), 1),
+            row("alert", Some("00000000-0000-0000-0000-00000000000a"), 2),
+        ];
+        let page = lineage_page(rows, CorrPage { limit: 2, after: None });
+        assert_eq!(page.items.len(), 2);
+        assert!(page.next_cursor.is_some(), "more rows must yield a cursor");
+        for item in &page.items {
+            assert_eq!(item.evidence.level, "exact");
+            assert!(item.evidence.conclusive);
+            assert!(!item.evidence.speculative);
+            assert_eq!(item.evidence.basis, vec!["correlation_id_match"]);
+            assert_eq!(
+                item.correlation_id.as_deref(),
+                Some("00000000-0000-0000-0000-00000000000a")
+            );
+        }
+
+        let rows = vec![
+            row("process", Some("00000000-0000-0000-0000-00000000000a"), 0),
+            row("file", Some("00000000-0000-0000-0000-00000000000a"), 1),
+        ];
+        let page = lineage_page(rows, CorrPage { limit: 2, after: None });
+        assert_eq!(page.items.len(), 2);
+        assert!(page.next_cursor.is_none(), "exact fit must not paginate");
+    }
+
     #[test]
     fn evidence_dto_marks_speculative_links() {
         let weak = EvidenceDto::from_reason(&CorrelationReason::new(
             CorrelationKind::NetworkRemoteIp,
-            vec![usp_correlation::CorrelationBasis::SameTuple],
+            vec![aegirn_correlation::CorrelationBasis::SameTuple],
         ));
         assert!(!weak.conclusive);
         assert!(weak.speculative);
@@ -2274,7 +2611,7 @@ mod tests {
 
         let exact = EvidenceDto::from_reason(&CorrelationReason::new(
             CorrelationKind::ProcessNetwork,
-            vec![usp_correlation::CorrelationBasis::InstanceIdMatch],
+            vec![aegirn_correlation::CorrelationBasis::InstanceIdMatch],
         ));
         assert!(exact.conclusive);
         assert!(!exact.speculative);

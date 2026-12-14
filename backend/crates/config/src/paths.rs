@@ -3,9 +3,9 @@
 //! 设计目标：消除 Windows 服务工作目录（`C:\Windows\System32`）带来的相对路径不确定性。
 //!
 //! 解析规则（唯一、确定）：
-//! 1. 数据根目录优先级：`paths.data_root`（配置）> 环境变量 `USP_DATA_DIR` > 平台默认；
-//! 2. 平台默认：服务模式 `%ProgramData%\Unified Security Platform`，
-//!    控制台模式 `%LOCALAPPDATA%\USP`（开发/测试用，用户可写）；
+//! 1. 数据根目录优先级：`paths.data_root`（配置）> 环境变量 `AEGIRN_DATA_DIR` > 平台默认；
+//! 2. 平台默认：服务模式 `%ProgramData%\AEGIRN Security`，
+//!    控制台模式 `%LOCALAPPDATA%\AEGIRN`（开发/测试用，用户可写）；
 //! 3. 显式指定的根目录与 WAL/日志路径必须为绝对路径，否则报 `E_CONFIG`；
 //! 4. 相对路径一律相对**数据根目录**解析，绝不相对当前工作目录；
 //! 5. 路径中不允许出现 `..`，避免越界写入。
@@ -15,7 +15,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use usp_app_common::{USPError, USPResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
 use crate::model::AppConfig;
 
@@ -23,7 +23,7 @@ use crate::model::AppConfig;
 pub const MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 环境变量：显式指定数据根目录。
-pub const DATA_DIR_ENV: &str = "USP_DATA_DIR";
+pub const DATA_DIR_ENV: &str = "AEGIRN_DATA_DIR";
 
 /// 解析后的绝对路径集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +35,7 @@ pub struct ResolvedPaths {
 
 impl AppConfig {
     /// 按统一规则解析 WAL 与日志目录，返回绝对路径。
-    pub fn resolve_storage_paths(&self, console_mode: bool) -> USPResult<ResolvedPaths> {
+    pub fn resolve_storage_paths(&self, console_mode: bool) -> AEGIRNResult<ResolvedPaths> {
         let root = self.data_root(console_mode)?;
         Ok(ResolvedPaths {
             wal_dir: resolve_one(&root, &self.collection.wal_dir, "collection.wal_dir")?,
@@ -44,7 +44,7 @@ impl AppConfig {
         })
     }
 
-    fn data_root(&self, console_mode: bool) -> USPResult<PathBuf> {
+    fn data_root(&self, console_mode: bool) -> AEGIRNResult<PathBuf> {
         if let Some(explicit) = self.paths.data_root.as_deref() {
             return absolute(explicit, "paths.data_root");
         }
@@ -56,10 +56,10 @@ impl AppConfig {
     }
 }
 
-fn absolute(value: &str, source: &str) -> USPResult<PathBuf> {
+fn absolute(value: &str, source: &str) -> AEGIRNResult<PathBuf> {
     let path = PathBuf::from(value.trim());
     if !path.is_absolute() {
-        return Err(USPError::Config(format!(
+        return Err(AEGIRNError::Config(format!(
             "{source} must be an absolute path, got '{value}'"
         )));
     }
@@ -67,7 +67,7 @@ fn absolute(value: &str, source: &str) -> USPResult<PathBuf> {
     Ok(path)
 }
 
-fn resolve_one(root: &Path, configured: &str, source: &str) -> USPResult<PathBuf> {
+fn resolve_one(root: &Path, configured: &str, source: &str) -> AEGIRNResult<PathBuf> {
     let path = PathBuf::from(configured.trim());
     let resolved = if path.is_absolute() {
         path
@@ -78,9 +78,9 @@ fn resolve_one(root: &Path, configured: &str, source: &str) -> USPResult<PathBuf
     Ok(resolved)
 }
 
-fn reject_parent_dir(path: &Path, source: &str) -> USPResult<()> {
+fn reject_parent_dir(path: &Path, source: &str) -> AEGIRNResult<()> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(USPError::Config(format!(
+        return Err(AEGIRNError::Config(format!(
             "{source} must not contain '..': {}",
             path.display()
         )));
@@ -88,14 +88,14 @@ fn reject_parent_dir(path: &Path, source: &str) -> USPResult<()> {
     Ok(())
 }
 
-fn default_root(console_mode: bool) -> USPResult<PathBuf> {
+fn default_root(console_mode: bool) -> AEGIRNResult<PathBuf> {
     let (variable, leaf) = if console_mode {
-        ("LOCALAPPDATA", "USP")
+        ("LOCALAPPDATA", "AEGIRN")
     } else {
-        ("ProgramData", "Unified Security Platform")
+        ("ProgramData", "AEGIRN Security")
     };
     let base = std::env::var_os(variable).ok_or_else(|| {
-        USPError::Config(format!(
+        AEGIRNError::Config(format!(
             "{variable} is undefined; set {DATA_DIR_ENV} to an absolute data directory"
         ))
     })?;
@@ -104,45 +104,79 @@ fn default_root(console_mode: bool) -> USPResult<PathBuf> {
     Ok(root)
 }
 
+/// 路径是否落在 Windows 系统盘。
+///
+/// 用于启动时的**统一路径策略**校验：项目的运行数据（WAL/日志/设备标识）一旦落在
+/// 系统盘，就不满足「项目数据不进 C 盘」的约束，必须在启动日志中明确报警。
+pub fn is_on_system_drive(path: &Path) -> bool {
+    let Some(system) = std::env::var_os("SystemDrive") else {
+        return false;
+    };
+    let system_root = PathBuf::from(system)
+        .components()
+        .next()
+        .map(|component| component.as_os_str().to_os_string())
+        .unwrap_or_default();
+    let Some(path_root) = path.components().next() else {
+        return false;
+    };
+    path_root.as_os_str().to_ascii_lowercase() == system_root.to_ascii_lowercase()
+}
+
+/// 统一路径策略校验：返回落在系统盘的关键路径说明（空表示全部合规）。
+pub fn system_drive_violations(paths: &ResolvedPaths) -> Vec<String> {
+    let mut out = Vec::new();
+    for (label, path) in [
+        ("data_root", &paths.data_root),
+        ("wal_dir", &paths.wal_dir),
+        ("log_dir", &paths.log_dir),
+    ] {
+        if is_on_system_drive(path) {
+            out.push(format!("{label}={}", path.display()));
+        }
+    }
+    out
+}
+
 /// 启动预检：创建目录、验证可写、检查剩余空间。
 ///
 /// 失败时返回 `E_CONFIG` 并带上绝对路径，不做任何回退。
-pub fn ensure_storage_dir(path: &Path, label: &str) -> USPResult<()> {
+pub fn ensure_storage_dir(path: &Path, label: &str) -> AEGIRNResult<()> {
     if !path.is_absolute() {
-        return Err(USPError::Config(format!(
+        return Err(AEGIRNError::Config(format!(
             "{label} directory must be absolute: {}",
             path.display()
         )));
     }
     std::fs::create_dir_all(path).map_err(|error| {
-        USPError::Config(format!(
+        AEGIRNError::Config(format!(
             "cannot create {label} directory {}: {error}",
             path.display()
         ))
     })?;
 
-    let probe = path.join(".usp-write-probe");
+    let probe = path.join(".aegirn-write-probe");
     std::fs::write(&probe, b"ok").map_err(|error| {
-        USPError::Config(format!(
+        AEGIRNError::Config(format!(
             "{label} directory {} is not writable: {error}",
             path.display()
         ))
     })?;
     std::fs::remove_file(&probe).map_err(|error| {
-        USPError::Config(format!(
+        AEGIRNError::Config(format!(
             "cannot remove probe file in {label} directory {}: {error}",
             path.display()
         ))
     })?;
 
     let free = fs2::available_space(path).map_err(|error| {
-        USPError::Config(format!(
+        AEGIRNError::Config(format!(
             "cannot read free space for {label} directory {}: {error}",
             path.display()
         ))
     })?;
     if free < MIN_FREE_BYTES {
-        return Err(USPError::Config(format!(
+        return Err(AEGIRNError::Config(format!(
             "{label} directory {} has only {free} bytes free, need at least {MIN_FREE_BYTES}",
             path.display()
         )));
@@ -224,7 +258,7 @@ mod tests {
         let target = dir.path().join("wal");
         ensure_storage_dir(&target, "wal").unwrap();
         assert!(target.is_dir());
-        assert!(!target.join(".usp-write-probe").exists());
+        assert!(!target.join(".aegirn-write-probe").exists());
     }
 
     #[test]

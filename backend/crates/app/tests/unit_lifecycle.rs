@@ -1,7 +1,7 @@
 //! 轻量生命周期/编排测试（拆分自 `src/bootstrap.rs` 的内嵌单元测试，阶段 4 / M5-H-D）。
 //!
 //! 这两条用例不依赖真实 ETW/MySQL，运行毫秒级；与真实采集用例分属不同测试二进制，
-//! 使每条 `cargo test -p usp-app --test unit_lifecycle` 命令远小于 15 秒。
+//! 使每条 `cargo test -p aegirn-app --test unit_lifecycle` 命令远小于 15 秒。
 
 use tokio::sync::broadcast;
 
@@ -9,10 +9,10 @@ use tokio::sync::broadcast;
 #[tokio::test]
 async fn service_mode_rejects_missing_config() {
     let dir = tempfile::tempdir().unwrap();
-    std::env::set_var("USP_CONFIG_PATH", dir.path().join("missing.json"));
-    let result = usp_app::bootstrap::bootstrap(false).await;
+    std::env::set_var("AEGIRN_CONFIG_PATH", dir.path().join("missing.json"));
+    let result = aegirn_app::bootstrap::bootstrap(false).await;
     assert!(result.is_err());
-    std::env::remove_var("USP_CONFIG_PATH");
+    std::env::remove_var("AEGIRN_CONFIG_PATH");
 }
 
 /// 关闭通道必须有界（容量 4）且能正常投递/接收。

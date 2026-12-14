@@ -4,11 +4,13 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tokio::sync::watch;
-use usp_event_pipeline::backpressure::DropTotals;
-use usp_event_pipeline::processing::ProcessingMetrics;
-use usp_event_pipeline::{IsolationHealth, PipelineHealth, SchedulerMetrics};
-use usp_storage::wal::{BatchSinkMetrics, PersistenceMetrics, WalMetrics, WalStatus};
-use usp_storage::{BatchMetrics, DatabaseMetrics};
+use aegirn_event_pipeline::backpressure::DropTotals;
+use aegirn_event_pipeline::processing::ProcessingMetrics;
+use aegirn_event_pipeline::{IsolationHealth, PipelineHealth, SchedulerMetrics};
+use aegirn_storage::wal::{BatchSinkMetrics, PersistenceMetrics, WalMetrics, WalStatus};
+use aegirn_storage::{
+    BatchMetrics, CapacityState, DatabaseMetrics, EvidencePinMetrics,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +43,50 @@ pub struct PipelineMetrics {
     pub database: DatabaseMetrics,
     pub batch_writer: Option<BatchMetrics>,
     pub persistence: Option<PersistenceMetrics>,
+    /// 容量治理状态（P3 四态 + 普通事件丢弃计数）。旧客户端可忽略。
+    #[serde(default)]
+    pub capacity: Option<CapacityMetrics>,
+    /// 告警证据固定集合指标（P3）。旧客户端可忽略。
+    #[serde(default)]
+    pub evidence_pins: Option<EvidencePinMetrics>,
+}
+
+/// 容量治理快照（P3）。
+///
+/// `dropped_*` 是**真实丢弃计数**：Protect 态下普通事件被保护性丢弃时累加，
+/// 用于区分「容量保护生效」与「采集链路故障」。
+#[derive(Clone, Debug, Serialize)]
+pub struct CapacityMetrics {
+    /// `normal` / `warning` / `protect` / `recovery`
+    pub state: CapacityState,
+    /// 应用层预算（0 = 未启用上限）。
+    pub capacity_bytes: u64,
+    /// information_schema 实测 data+index 占用。
+    pub used_bytes: u64,
+    /// 占用百分比（预算未启用时为空）。
+    pub percent_used: Option<f64>,
+    pub dropped_ordinary: u64,
+    pub dropped_process: u64,
+    pub dropped_file: u64,
+    pub dropped_network: u64,
+    pub dropped_dns: u64,
+    /// 四态迁移次数。
+    pub transitions: u64,
+    /// 进入 Protect 的次数。
+    pub protect_entries: u64,
+    pub last_change_at: Option<DateTime<Utc>>,
+    /// 物理磁盘压力：数据库所在卷剩余空间低于保护线。
+    ///
+    /// 与 `state` 独立呈现：四态描述的是「业务数据相对预算」，
+    /// 磁盘/binlog 压力可以在 `state = normal` 时单独成立并限制普通事件写入，
+    /// 若只暴露 `state`，运维会看到「状态正常但事件被丢弃」的自相矛盾画面。
+    pub disk_pressure: bool,
+    /// binlog 总量是否达到保护线。
+    pub binlog_pressure: bool,
+    /// 有效保护：任一压力成立或处于 Protect 时，普通事件写入被限制。
+    pub protecting: bool,
+    /// 实测 binlog 总占用（探测失败为空，不伪造 0）。
+    pub binlog_bytes: Option<u64>,
 }
 
 /// 单个采集器的健康状态：与持久化健康分开呈现，避免"总队列正常"掩盖单点问题。
@@ -119,13 +165,12 @@ impl PipelineHealthSnapshot {
         let mut collectors: Vec<CollectorHealth> = Vec::new();
         if let Some(isolation) = metrics.isolation.as_ref() {
             for lane in &isolation.lanes {
-                let lane_persist = metrics
-                    .scheduler
-                    .as_ref()
-                    .and_then(|scheduler| {
-                        scheduler.lanes.iter().find(|entry| entry.lane == lane.lane)
-                    });
-                let persist_failures = lane_persist.map(|entry| entry.persist_failures).unwrap_or(0);
+                let lane_persist = metrics.scheduler.as_ref().and_then(|scheduler| {
+                    scheduler.lanes.iter().find(|entry| entry.lane == lane.lane)
+                });
+                let persist_failures = lane_persist
+                    .map(|entry| entry.persist_failures)
+                    .unwrap_or(0);
                 let persist_p99_ms = lane_persist
                     .and_then(|entry| entry.persist_latency.as_ref())
                     .map(|latency| latency.p99_us / 1_000);
@@ -346,10 +391,16 @@ pub type MonitoringReceiver = watch::Receiver<Option<Arc<MonitoringSnapshot>>>;
 mod tests {
     use super::*;
 
-    use usp_event_pipeline::backpressure::WatermarkMetrics;
-    use usp_event_pipeline::{IsolationHealth, LaneHealth};
+    use aegirn_event_pipeline::backpressure::WatermarkMetrics;
+    use aegirn_event_pipeline::{IsolationHealth, LaneHealth};
 
-    fn lane(name: &str, depth: usize, capacity: usize, watermark: &str, dropped: u64) -> LaneHealth {
+    fn lane(
+        name: &str,
+        depth: usize,
+        capacity: usize,
+        watermark: &str,
+        dropped: u64,
+    ) -> LaneHealth {
         LaneHealth {
             lane: name.to_string(),
             depth,
@@ -386,6 +437,8 @@ mod tests {
             wal: None,
             database: DatabaseMetrics::unavailable(),
             batch_writer: None,
+            capacity: None,
+            evidence_pins: None,
             persistence: None,
         }
     }
@@ -414,9 +467,7 @@ mod tests {
         assert_eq!(process.status, RuntimeStatus::Healthy);
         assert_ne!(file.status, RuntimeStatus::Healthy);
         assert!(file.dropped > 0);
-        assert!(health
-            .degradation_reasons
-            .contains(&"collector_event_loss"));
+        assert!(health.degradation_reasons.contains(&"collector_event_loss"));
     }
 
     #[test]
@@ -442,7 +493,7 @@ mod tests {
 
     #[test]
     fn scheduler_failures_degrade_but_do_not_mask_collectors() {
-        use usp_event_pipeline::SchedulerMetrics;
+        use aegirn_event_pipeline::SchedulerMetrics;
         let mut metrics = metrics_with(Some(isolation(vec![lane("file", 0, 32_768, "normal", 0)])));
         metrics.scheduler = Some(SchedulerMetrics {
             running: true,
@@ -459,6 +510,19 @@ mod tests {
             batch_wait: None,
             persist_latency: None,
             pending_batches: 0,
+            alerts_generated: 0,
+            alerts_dropped: 0,
+            detection_errors: 0,
+            detection_events_scanned: 0,
+            behavior_hits: 0,
+            behavior_alerts_dropped: 0,
+            behavior_active_subjects: 0,
+            alerts_raw_triggers: 0,
+            alerts_aggregated: 0,
+            alerts_cooldown_suppressed: 0,
+            alerts_dedup_suppressed: 0,
+            alerts_forced_flushes: 0,
+            alerts_active_buckets: 0,
             lanes: Vec::new(),
         });
         let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
@@ -483,6 +547,8 @@ mod tests {
             wal: None,
             database: DatabaseMetrics::unavailable(),
             batch_writer: None,
+            capacity: None,
+            evidence_pins: None,
             persistence: None,
         };
         let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);

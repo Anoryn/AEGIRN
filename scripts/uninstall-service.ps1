@@ -3,7 +3,7 @@
 # User data under var/ is preserved.
 
 $ErrorActionPreference = 'Stop'
-$ServiceName = 'USPCoreService'
+$ServiceName = 'AegirnService'
 
 Write-Host "=== AEGIRN core service uninstaller ===" -ForegroundColor Cyan
 

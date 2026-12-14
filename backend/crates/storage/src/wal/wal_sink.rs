@@ -14,9 +14,9 @@ use std::time::Instant;
 use async_trait::async_trait;
 use serde::Serialize;
 use tracing::{error, info, warn};
-use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
-use usp_app_common::{USPError, USPResult};
-use usp_event_model::{
+use aegirn_app_common::metrics::{LatencyHistogram, LatencySnapshot};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{
     BatchEventSink, BatchPersistOutcome, ConsumeOutcome, EventSink, StagedBatch, UnifiedEvent,
 };
 
@@ -62,7 +62,7 @@ impl WalSink {
 
 #[async_trait]
 impl EventSink for WalSink {
-    async fn consume(&self, event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+    async fn consume(&self, event: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
         self.consume_received(event, Instant::now()).await
     }
 
@@ -70,13 +70,13 @@ impl EventSink for WalSink {
         &self,
         event: UnifiedEvent,
         received_at: Instant,
-    ) -> USPResult<ConsumeOutcome> {
+    ) -> AEGIRNResult<ConsumeOutcome> {
         // 1. WAL 持久化（按策略刷盘）；失败时如实返回错误，不得当作成功
         let (_, seq) = self
             .wal
             .append(&event)
             .await
-            .map_err(|e| USPError::Database(format!("wal append failed: {e}")))?;
+            .map_err(|e| AEGIRNError::Database(format!("wal append failed: {e}")))?;
         self.last_seq.store(seq, Ordering::Relaxed);
 
         // 2. 交给下游（BatchSink → MySQL）
@@ -131,7 +131,7 @@ impl BatchSink {
         self.wal.acked_sequence()
     }
 
-    pub async fn commit(&self, event: UnifiedEvent, sequence: u64) -> USPResult<ConsumeOutcome> {
+    pub async fn commit(&self, event: UnifiedEvent, sequence: u64) -> AEGIRNResult<ConsumeOutcome> {
         self.commit_received(event, sequence, Instant::now()).await
     }
 
@@ -140,7 +140,7 @@ impl BatchSink {
         event: UnifiedEvent,
         sequence: u64,
         received_at: Instant,
-    ) -> USPResult<ConsumeOutcome> {
+    ) -> AEGIRNResult<ConsumeOutcome> {
         let result = match self
             .writer
             .write_batch(&self.db, std::slice::from_ref(&event))
@@ -175,11 +175,11 @@ impl BatchSink {
         &self,
         event: &UnifiedEvent,
         sequence: u64,
-        error: &USPError,
-    ) -> USPResult<()> {
-        let path = self
-            .dead_letter
-            .append(event, Some(sequence), error.code(), &error.to_string())?;
+        error: &AEGIRNError,
+    ) -> AEGIRNResult<()> {
+        let path =
+            self.dead_letter
+                .append(event, Some(sequence), error.code(), &error.to_string())?;
         self.event_quarantined.fetch_add(1, Ordering::Relaxed);
         warn!(
             event_id = %event.event_id,
@@ -204,9 +204,9 @@ impl BatchSink {
     }
 
     /// Replay in WAL order before opening live ingestion. Commit each batch before its Ack.
-    pub async fn replay(&self, report: &RecoveryReport) -> USPResult<()> {
+    pub async fn replay(&self, report: &RecoveryReport) -> AEGIRNResult<()> {
         if report.replay_events.len() != report.replay_sequences.len() {
-            return Err(USPError::InvalidInput(
+            return Err(AEGIRNError::InvalidInput(
                 "incomplete WAL replay sequence".into(),
             ));
         }
@@ -320,9 +320,9 @@ impl BatchCounters {
 
 /// 一次 `append_batch` + 序号区间推算。stage 失败必须原样上抛：
 /// 事件未进入 WAL 就是未持久化，任何吞错都会让调度器误以为可以提交。
-async fn stage_batch(wal: &WalManager, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+async fn stage_batch(wal: &WalManager, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
     if events.is_empty() {
-        return Err(USPError::InvalidInput(
+        return Err(AEGIRNError::InvalidInput(
             "cannot stage an empty batch".to_string(),
         ));
     }
@@ -337,9 +337,9 @@ async fn stage_batch(wal: &WalManager, events: &[UnifiedEvent]) -> USPResult<Sta
 
 /// `commit` 前的批次自校验：重试路径可能传入与 stage 不一致的事件切片，
 /// 一旦数量不符就必须拒绝，否则 ack 会越过未写入的事件。
-fn check_staged(staged: &StagedBatch, events: &[UnifiedEvent]) -> USPResult<()> {
+fn check_staged(staged: &StagedBatch, events: &[UnifiedEvent]) -> AEGIRNResult<()> {
     if events.is_empty() || staged.events != events.len() {
-        return Err(USPError::InvalidInput(format!(
+        return Err(AEGIRNError::InvalidInput(format!(
             "staged batch holds {} events, commit received {}",
             staged.events,
             events.len()
@@ -382,14 +382,12 @@ impl WalBatchSink {
         &self,
         event: &UnifiedEvent,
         sequence: u64,
-        error: &USPError,
-    ) -> USPResult<()> {
-        let path = self
-            .dead_letter
-            .append(event, Some(sequence), error.code(), &error.to_string())?;
-        self.counters
-            .quarantined
-            .fetch_add(1, Ordering::Relaxed);
+        error: &AEGIRNError,
+    ) -> AEGIRNResult<()> {
+        let path =
+            self.dead_letter
+                .append(event, Some(sequence), error.code(), &error.to_string())?;
+        self.counters.quarantined.fetch_add(1, Ordering::Relaxed);
         warn!(
             event_id = %event.event_id,
             sequence,
@@ -402,8 +400,12 @@ impl WalBatchSink {
 
     /// 前缀 Ack。失败时事件已入 WAL（可重放），但事务已提交——
     /// 不能当作成功返回，否则调度器会丢掉"未确认"这一事实。
-    async fn ack_batch(&self, staged: &StagedBatch) -> USPResult<()> {
-        match self.wal.ack_batch(staged.first_sequence, staged.last_sequence).await {
+    async fn ack_batch(&self, staged: &StagedBatch) -> AEGIRNResult<()> {
+        match self
+            .wal
+            .ack_batch(staged.first_sequence, staged.last_sequence)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(error) => {
                 self.counters.fail();
@@ -420,7 +422,7 @@ impl WalBatchSink {
 
 #[async_trait]
 impl BatchEventSink for WalBatchSink {
-    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+    async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
         stage_batch(&self.wal, events).await
     }
 
@@ -428,7 +430,7 @@ impl BatchEventSink for WalBatchSink {
         &self,
         staged: &StagedBatch,
         events: &[UnifiedEvent],
-    ) -> USPResult<BatchPersistOutcome> {
+    ) -> AEGIRNResult<BatchPersistOutcome> {
         check_staged(staged, events)?;
 
         let outcome = match self.writer.write_batch(&self.db, events).await {
@@ -521,7 +523,7 @@ impl WalOnlyBatchSink {
 
 #[async_trait]
 impl BatchEventSink for WalOnlyBatchSink {
-    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+    async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
         stage_batch(&self.wal, events).await
     }
 
@@ -529,7 +531,7 @@ impl BatchEventSink for WalOnlyBatchSink {
         &self,
         staged: &StagedBatch,
         events: &[UnifiedEvent],
-    ) -> USPResult<BatchPersistOutcome> {
+    ) -> AEGIRNResult<BatchPersistOutcome> {
         check_staged(staged, events)?;
         // 不 ack：没有数据库提交，就没有可确认的事实。
         self.counters.record(&BatchPersistOutcome::default());
@@ -547,8 +549,8 @@ mod tests {
     use crate::batch_writer::BatchWriterConfig;
     use crate::wal::config::{FlushPolicy, WalConfig};
     use chrono::Utc;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity};
 
     fn sample_event(i: u64) -> UnifiedEvent {
         UnifiedEvent::new(
@@ -600,11 +602,11 @@ mod tests {
     }
 
     /// 数据库集成测试：WAL → MySQL → ack → 重启无重放；重复重放幂等。
-    /// 未设置 USP_DATABASE_URL 时跳过。
+    /// 未设置 AEGIRN_DATABASE_URL 时跳过。
     #[tokio::test]
     async fn full_chain_mysql_commit_then_ack_then_replay_idempotent() {
-        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-            eprintln!("SKIP: USP_DATABASE_URL not set");
+        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -652,7 +654,7 @@ mod tests {
     /// 数据库不可用：WalSink 单独使用时事件保留 WAL、无确认。
     #[tokio::test]
     async fn recovery_replay_counts_real_commits_and_live_end_to_end() {
-        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -704,8 +706,8 @@ mod tests {
     /// 字段越界的事件无法写入 MySQL，但必须被隔离并确认，不能阻塞确认前缀。
     #[tokio::test]
     async fn poison_event_is_quarantined_and_prefix_advances() {
-        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-            eprintln!("SKIP: USP_DATABASE_URL not set");
+        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -728,7 +730,11 @@ mod tests {
 
         assert_eq!(batch.metrics().event_quarantined, 1);
         assert_eq!(wal.metrics().unwrap().unacked_events, 0, "prefix advanced");
-        assert_eq!(writer.metrics().event_persisted, 1, "only the valid event landed");
+        assert_eq!(
+            writer.metrics().event_persisted,
+            1,
+            "only the valid event landed"
+        );
 
         let dead_dir = dir.path().join("dead_letter");
         let record = std::fs::read_to_string(dead_dir.join("events.jsonl")).unwrap();
@@ -744,8 +750,8 @@ mod tests {
     /// 重放遇到永久非法事件时逐条降级，隔离后仍推进前缀，不得无限重试同一批。
     #[tokio::test]
     async fn replay_quarantines_unwritable_events() {
-        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-            eprintln!("SKIP: USP_DATABASE_URL not set");
+        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -825,8 +831,8 @@ mod tests {
     /// M4-C：stage 不确认；commit 提交后推进前缀；重试 commit 不得再次 append。
     #[tokio::test]
     async fn wal_batch_sink_commits_then_acks_prefix() {
-        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-            eprintln!("SKIP: USP_DATABASE_URL not set");
+        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -886,7 +892,7 @@ mod tests {
         assert!(wal_only.commit(&staged, &three).await.is_err());
         assert_eq!(wal.acked_sequence(), 0);
 
-        if let Ok(url) = std::env::var("USP_DATABASE_URL") {
+        if let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") {
             let db = Arc::new(crate::test_support::connect(&url, 2).await);
             let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
             let sink = WalBatchSink::new(db.clone(), writer, wal.clone());
@@ -901,7 +907,7 @@ mod tests {
             );
             db.close().await;
         } else {
-            eprintln!("SKIP (db part): USP_DATABASE_URL not set");
+            eprintln!("SKIP (db part): AEGIRN_DATABASE_URL not set");
         }
 
         wal.shutdown().await.unwrap();

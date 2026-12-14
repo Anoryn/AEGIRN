@@ -13,24 +13,24 @@ use chrono::Utc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use usp_app::monitoring::RuntimeMonitor;
-use usp_app_api::monitoring::{
+use aegirn_app::monitoring::RuntimeMonitor;
+use aegirn_app_api::monitoring::{
     MetricHistoryPoint, MonitoringReceiver, MonitoringSnapshot, PipelineHealthSnapshot,
     PipelineMetrics, RuntimeStatus,
 };
-use usp_app_common::metrics::SampleWindow;
-use usp_app_common::{DeviceId, USPResult};
-use usp_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::processing::ProcessingSink;
-use usp_event_pipeline::{
+use aegirn_app_common::metrics::SampleWindow;
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::processing::ProcessingSink;
+use aegirn_event_pipeline::{
     BatchEventSink, CollectorLane, DedupConfig, DedupPolicy, Intake, IsolatedPipeline,
     PipelineConfig, PipelineView,
 };
-use usp_storage::wal::{
+use aegirn_storage::wal::{
     BatchSink, BatchSinkMetrics, WalBatchSink, WalManager, WalMetrics, WalOnlyBatchSink,
 };
-use usp_storage::{
+use aegirn_storage::{
     BatchWriter, BatchWriterConfig, Database, DatabaseMetrics, FlushPolicy, WalConfig,
 };
 
@@ -133,16 +133,16 @@ async fn loopback_three_rounds() -> (u16, u16) {
 #[tokio::test]
 async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
     let _gate = HOT_PATH_TEST_GATE.lock().await;
-    use usp_collector_core::{
+    use aegirn_collector_core::{
         NetworkEventNormalizer, NetworkPipelineEventSink, PipelineEventSink,
         ProcessEventNormalizer,
     };
-    use usp_collector_windows::{WindowsNetworkCollector, WindowsProcessCollector};
-    use usp_event_model::NetworkPayload;
-    use usp_storage::repositories::{EventOrder, EventWindow, NetworkEventFilter};
+    use aegirn_collector_windows::{WindowsNetworkCollector, WindowsProcessCollector};
+    use aegirn_event_model::NetworkPayload;
+    use aegirn_storage::repositories::{EventOrder, EventWindow, NetworkEventFilter};
 
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-        eprintln!("SKIP: USP_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
         return;
     };
     /// 通过既有仓储查询到的网络事件（摘要 + 详情载荷 + 原始 JSON）。
@@ -181,7 +181,7 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
             ..Default::default()
         };
         let summaries =
-            match usp_storage::EventRepository::page_with_network(db, &window, &filter).await {
+            match aegirn_storage::EventRepository::page_with_network(db, &window, &filter).await {
                 Ok(summaries) => summaries,
                 Err(error) => {
                     eprintln!("网络事件查询失败（code={}）: {error}", error.code());
@@ -190,7 +190,7 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
             };
         let mut rows = Vec::new();
         for summary in summaries {
-            let Ok(Some(detail)) = usp_storage::EventRepository::detail(
+            let Ok(Some(detail)) = aegirn_storage::EventRepository::detail(
                 db,
                 uuid::Uuid::parse_str(&summary.event_id).unwrap_or_default(),
                 summary.event_time,
@@ -252,9 +252,9 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
     config.paths.data_root = Some(temp.path().to_string_lossy().into_owned());
     config.metrics.sample_interval_ms = 250;
     config.metrics.probe_timeout_ms = 200;
-    // 唯一会话名：避免与正在运行的 Windows 服务（USP-NetworkCollector）抢同名会话。
-    config.collector.session_name = format!("USP-NetProcInt-{}", std::process::id());
-    config.network_collector.session_name = format!("USP-NetInt-{}", std::process::id());
+    // 唯一会话名：避免与正在运行的 Windows 服务（AEGIRN-NetworkCollector）抢同名会话。
+    config.collector.session_name = format!("AEGIRN-NetProcInt-{}", std::process::id());
+    config.network_collector.session_name = format!("AEGIRN-NetInt-{}", std::process::id());
     config.network_collector.enabled = true;
     // 保持默认：不订阅高频 TCP SEND/RECV（占事件量 ~88%）。
     config.network_collector.include_send_recv = false;
@@ -262,7 +262,7 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
     let db = Database::connect(&url, 4, Duration::from_secs(5))
         .await
         .unwrap();
-    usp_storage::run_migrations(&db).await.expect("schema");
+    aegirn_storage::run_migrations(&db).await.expect("schema");
     let paths = config.resolve_storage_paths(false).unwrap();
     std::fs::create_dir_all(&paths.wal_dir).unwrap();
 
@@ -317,7 +317,7 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
     }
     let status = network.status();
     assert!(
-        usp_collector_windows::session_exists_named(&config.network_collector.session_name),
+        aegirn_collector_windows::session_exists_named(&config.network_collector.session_name),
         "网络 ETW 会话应处于活动状态"
     );
     assert!(status.session_active, "{status:?}");
@@ -524,7 +524,7 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
     // 7) 停止后不得遗留 ETW 会话。
     network.stop_collector().await.unwrap();
     assert!(
-        !usp_collector_windows::session_exists_named(&config.network_collector.session_name),
+        !aegirn_collector_windows::session_exists_named(&config.network_collector.session_name),
         "停止后存在遗留网络 ETW 会话"
     );
 
@@ -566,7 +566,7 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
     );
 
     process_collector.stop_collector().await.unwrap();
-    assert!(!usp_collector_windows::session_exists_named(
+    assert!(!aegirn_collector_windows::session_exists_named(
         &config.collector.session_name
     ));
     monitor.shutdown().await;
@@ -601,11 +601,11 @@ async fn real_network_connect_events_are_decoded_when_send_recv_enabled() {
     let _gate = HOT_PATH_TEST_GATE.lock().await;
     use std::sync::Mutex as StdMutex;
 
-    use usp_collector_core::{
+    use aegirn_collector_core::{
         NetworkEventNormalizer, NetworkEventSink, ResolvedNetworkEvent, SubmitOutcome,
     };
-    use usp_collector_windows::WindowsNetworkCollector;
-    use usp_event_model::NetworkPayload;
+    use aegirn_collector_windows::WindowsNetworkCollector;
+    use aegirn_event_model::NetworkPayload;
 
     struct CountingSink {
         normalizer: NetworkEventNormalizer,
@@ -614,12 +614,12 @@ async fn real_network_connect_events_are_decoded_when_send_recv_enabled() {
 
     #[async_trait::async_trait]
     impl NetworkEventSink for CountingSink {
-        async fn submit(&self, event: ResolvedNetworkEvent) -> USPResult<SubmitOutcome> {
+        async fn submit(&self, event: ResolvedNetworkEvent) -> AEGIRNResult<SubmitOutcome> {
             // 用生产标准化器构造真实事件与载荷，只把落库换成计数。
             let unified = self.normalizer.build(&event)?;
             let payload: NetworkPayload = serde_json::from_value(unified.payload.clone())
                 .map_err(|error| {
-                    usp_app_common::USPError::Internal(format!(
+                    aegirn_app_common::AEGIRNError::Internal(format!(
                         "network payload decode failed: {error}"
                     ))
                 })?;
@@ -639,7 +639,7 @@ async fn real_network_connect_events_are_decoded_when_send_recv_enabled() {
     let mut config = AppConfig::default();
     config.paths.data_root = Some(temp.path().to_string_lossy().into_owned());
     config.network_collector.session_name =
-        format!("USP-NetConnInt-{}", std::process::id());
+        format!("AEGIRN-NetConnInt-{}", std::process::id());
     config.network_collector.enabled = true;
     config.network_collector.include_send_recv = true;
 
@@ -739,7 +739,7 @@ async fn real_network_connect_events_are_decoded_when_send_recv_enabled() {
     );
 
     network.stop_collector().await.unwrap();
-    assert!(!usp_collector_windows::session_exists_named(
+    assert!(!aegirn_collector_windows::session_exists_named(
         &config.network_collector.session_name
     ));
 }
@@ -770,13 +770,13 @@ async fn real_network_connect_events_are_decoded_when_send_recv_enabled() {
 #[tokio::test]
 async fn real_network_default_config_must_capture_connect_events() {
     let _gate = HOT_PATH_TEST_GATE.lock().await;
-    use usp_collector_core::{NetworkEventNormalizer, NetworkPipelineEventSink};
-    use usp_collector_windows::WindowsNetworkCollector;
-    use usp_event_model::NetworkPayload;
-    use usp_storage::repositories::{EventOrder, EventWindow, NetworkEventFilter};
+    use aegirn_collector_core::{NetworkEventNormalizer, NetworkPipelineEventSink};
+    use aegirn_collector_windows::WindowsNetworkCollector;
+    use aegirn_event_model::NetworkPayload;
+    use aegirn_storage::repositories::{EventOrder, EventWindow, NetworkEventFilter};
 
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-        eprintln!("SKIP: USP_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
         return;
     };
     async fn connect_count(
@@ -806,13 +806,13 @@ async fn real_network_default_config_must_capture_connect_events() {
             ..Default::default()
         };
         let Ok(summaries) =
-            usp_storage::EventRepository::page_with_network(db, &window, &filter).await
+            aegirn_storage::EventRepository::page_with_network(db, &window, &filter).await
         else {
             return 0;
         };
         let mut count = 0;
         for summary in summaries {
-            let Ok(Some(detail)) = usp_storage::EventRepository::detail(
+            let Ok(Some(detail)) = aegirn_storage::EventRepository::detail(
                 db,
                 uuid::Uuid::parse_str(&summary.event_id).unwrap_or_default(),
                 summary.event_time,
@@ -840,14 +840,14 @@ async fn real_network_default_config_must_capture_connect_events() {
     config.metrics.sample_interval_ms = 250;
     config.metrics.probe_timeout_ms = 200;
     config.network_collector.session_name =
-        format!("USP-NetDefaultInt-{}", std::process::id());
+        format!("AEGIRN-NetDefaultInt-{}", std::process::id());
     config.network_collector.enabled = true;
     config.network_collector.include_send_recv = false;
 
     let db = Database::connect(&url, 4, Duration::from_secs(5))
         .await
         .unwrap();
-    usp_storage::run_migrations(&db).await.expect("schema");
+    aegirn_storage::run_migrations(&db).await.expect("schema");
     let paths = config.resolve_storage_paths(false).unwrap();
     std::fs::create_dir_all(&paths.wal_dir).unwrap();
 
@@ -906,7 +906,7 @@ async fn real_network_default_config_must_capture_connect_events() {
     );
 
     network.stop_collector().await.unwrap();
-    assert!(!usp_collector_windows::session_exists_named(
+    assert!(!aegirn_collector_windows::session_exists_named(
         &config.network_collector.session_name
     ));
     monitor.shutdown().await;

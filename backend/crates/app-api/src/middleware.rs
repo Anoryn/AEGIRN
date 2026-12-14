@@ -91,7 +91,7 @@ fn finish(mut response: Response, request_id: &str, path: &str) -> Response {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
     tracing::info!(
-        target: "usp::audit",
+        target: "aegirn::audit",
         event = "api_request",
         request_id = %request_id,
         path = %path,

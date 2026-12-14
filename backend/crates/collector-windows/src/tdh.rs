@@ -6,7 +6,9 @@
 //!
 //! 类型不匹配、尺寸异常或取值失败一律返回 `None`，由上层记录为字段缺失，绝不猜测。
 
+use std::collections::HashMap;
 use std::ptr;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
 use windows_sys::Win32::System::Diagnostics::Etw::{
@@ -40,6 +42,39 @@ const MAX_PROPERTIES: usize = 512;
 /// 单属性取值上限（字节）。
 const MAX_PROPERTY_BYTES: u32 = 64 * 1024;
 
+/// 事件 schema 缓存键：`(provider GUID 字节, event_id, version)`。
+type SchemaKey = ([u8; 16], u16, u8);
+
+/// 全局事件 schema 缓存。
+///
+/// `TdhGetEventInformation` 的解析结果只依赖 (provider, event_id, version)，
+/// 与单条事件载荷无关，可安全跨事件复用，避免每条 ETW 事件都重新解析并分配
+/// 属性名表。`OnceLock` 负责静态初始化，`Mutex<HashMap>` 做键值缓存；
+/// 解析（慢路径）在锁外执行，缓存锁只保护短暂的读写。
+fn schema_cache() -> &'static Mutex<HashMap<SchemaKey, Arc<EventSchema>>> {
+    static CACHE: OnceLock<Mutex<HashMap<SchemaKey, Arc<EventSchema>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 缓存条目上限：防御异常提供程序产生大量唯一 schema 导致内存无界增长。
+const SCHEMA_CACHE_MAX: usize = 512;
+
+/// 从事件记录提取缓存键。
+fn schema_key(record: &EVENT_RECORD) -> SchemaKey {
+    let header = &record.EventHeader;
+    let guid = &header.ProviderId;
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&guid.data1.to_le_bytes());
+    bytes[4..6].copy_from_slice(&guid.data2.to_le_bytes());
+    bytes[6..8].copy_from_slice(&guid.data3.to_le_bytes());
+    bytes[8..16].copy_from_slice(&guid.data4);
+    (
+        bytes,
+        header.EventDescriptor.Id,
+        header.EventDescriptor.Version,
+    )
+}
+
 /// 已解析的事件属性表。
 ///
 /// 属性名与类型在解析阶段即复制出来，因此不需要继续持有 `TRACE_EVENT_INFO` 缓冲区；
@@ -49,11 +84,40 @@ pub struct EventSchema {
 }
 
 impl EventSchema {
-    /// 解析事件属性表。返回 `None` 表示无法解码该事件。
+    /// 解析事件属性表（带 `(provider, event_id, version)` 缓存）。
+    /// 返回 `None` 表示无法解码该事件。
     ///
     /// # Safety
     /// `record` 必须是 ETW 回调给出的有效事件记录指针。
-    pub unsafe fn resolve(record: *const EVENT_RECORD) -> Option<Self> {
+    pub unsafe fn resolve(record: *const EVENT_RECORD) -> Option<Arc<EventSchema>> {
+        if record.is_null() {
+            return None;
+        }
+        let key = schema_key(&*record);
+        // 快路径：命中缓存时直接复用已解析 schema，无 FFI 调用与内存分配。
+        if let Some(hit) = schema_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned())
+        {
+            return Some(hit);
+        }
+        // 慢路径：锁外执行 FFI 解析，避免缓存锁被 TdhGetEventInformation 阻塞。
+        let parsed = Arc::new(Self::parse(record)?);
+        if let Ok(mut cache) = schema_cache().lock() {
+            if cache.len() >= SCHEMA_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(key, parsed.clone());
+        }
+        Some(parsed)
+    }
+
+    /// 实际执行 `TdhGetEventInformation` 构建属性表（仅缓存未命中时调用）。
+    ///
+    /// # Safety
+    /// `record` 必须是 ETW 回调给出的有效事件记录指针。
+    unsafe fn parse(record: *const EVENT_RECORD) -> Option<Self> {
         if record.is_null() {
             return None;
         }

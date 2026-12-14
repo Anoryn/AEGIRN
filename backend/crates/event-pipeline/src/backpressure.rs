@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use usp_app_common::USPError;
-use usp_event_model::{EventType, Severity};
+use aegirn_app_common::AEGIRNError;
+use aegirn_event_model::{EventType, Severity};
 
 /// 队列水位等级。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -93,24 +93,24 @@ impl Default for BackpressureConfig {
 }
 
 impl BackpressureConfig {
-    pub fn validate(&self) -> Result<(), USPError> {
+    pub fn validate(&self) -> Result<(), AEGIRNError> {
         if !(0 < self.warning_pct
             && self.warning_pct < self.high_pct
             && self.high_pct < self.critical_pct
             && self.critical_pct <= 100)
         {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "backpressure thresholds must satisfy 0 < warning < high < critical <= 100"
                     .to_string(),
             ));
         }
         if self.recovery_hysteresis_pct >= self.warning_pct {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "recovery_hysteresis_pct must be < warning_pct".to_string(),
             ));
         }
         if self.audit_capacity == 0 || self.audit_capacity > 100_000 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "audit_capacity must be in 1..=100000".to_string(),
             ));
         }
@@ -118,7 +118,7 @@ impl BackpressureConfig {
         if self.drop_at_warning_below > self.drop_at_high_below
             || self.drop_at_high_below > self.protect_min_severity
         {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "drop thresholds must be monotonic: warning <= high <= protect_min".to_string(),
             ));
         }

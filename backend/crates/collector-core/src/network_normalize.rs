@@ -2,8 +2,8 @@
 
 #[cfg(test)]
 use chrono::{DateTime, TimeZone, Utc};
-use usp_app_common::{CorrelationId, DeviceId, InstanceId, USPError, USPResult};
-use usp_event_model::{
+use aegirn_app_common::{CorrelationId, DeviceId, InstanceId, AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{
     EventType, NetworkCollectorMetadata, NetworkPayload, Severity, UnifiedEvent,
 };
 use uuid::Uuid;
@@ -72,7 +72,7 @@ impl NetworkEventNormalizer {
     /// 五元组不参与键：相同五元组的不同连接由 connid/时间区分。
     pub fn event_id(device_id: DeviceId, raw: &RawNetworkEvent) -> Uuid {
         let name = format!(
-            "usp/network-event/{}/{}/{}/{}/{}/{}/{}",
+            "aegirn/network-event/{}/{}/{}/{}/{}/{}/{}",
             device_id,
             ETW_NETWORK_SOURCE,
             raw.event_id,
@@ -90,7 +90,7 @@ impl NetworkEventNormalizer {
         &self,
         raw: RawNetworkEvent,
         process: Option<InstanceId>,
-    ) -> USPResult<UnifiedEvent> {
+    ) -> AEGIRNResult<UnifiedEvent> {
         let attribution = match process {
             Some(instance_id) => NetworkProcessAttribution::Live {
                 instance_id,
@@ -104,7 +104,7 @@ impl NetworkEventNormalizer {
         })
     }
 
-    pub fn build(&self, resolved: &ResolvedNetworkEvent) -> USPResult<UnifiedEvent> {
+    pub fn build(&self, resolved: &ResolvedNetworkEvent) -> AEGIRNResult<UnifiedEvent> {
         let raw = &resolved.raw;
         let payload = self.payload(resolved);
         let mut event = UnifiedEvent::new(
@@ -114,7 +114,7 @@ impl NetworkEventNormalizer {
             ETW_NETWORK_SOURCE,
             Severity::Info,
             serde_json::to_value(&payload).map_err(|error| {
-                USPError::Internal(format!("network payload serialization failed: {error}"))
+                AEGIRNError::Internal(format!("network payload serialization failed: {error}"))
             })?,
         );
         event.event_id = Self::event_id(self.device_id, raw);

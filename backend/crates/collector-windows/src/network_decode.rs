@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tracing::{error, info};
-use usp_collector_core::{
+use aegirn_collector_core::{
     network_fields, BridgeOffer, NetworkCollectorMetrics, NetworkDirection, NetworkProtocol,
     RawNetworkEvent,
 };
@@ -19,7 +19,7 @@ use crate::{tdh, time};
 
 pub struct NetworkCallbackContext {
     pub metrics: Arc<NetworkCollectorMetrics>,
-    pub bridge: usp_collector_core::bridge::Bridge<RawNetworkEvent>,
+    pub bridge: aegirn_collector_core::bridge::Bridge<RawNetworkEvent>,
     pub include_send_recv: bool,
     schema_seen: AtomicU64,
 }
@@ -27,7 +27,7 @@ pub struct NetworkCallbackContext {
 impl NetworkCallbackContext {
     pub fn new(
         metrics: Arc<NetworkCollectorMetrics>,
-        bridge: usp_collector_core::bridge::Bridge<RawNetworkEvent>,
+        bridge: aegirn_collector_core::bridge::Bridge<RawNetworkEvent>,
         include_send_recv: bool,
     ) -> Self {
         Self {
@@ -227,7 +227,7 @@ unsafe fn decode_record(record: &EVENT_RECORD, context: &NetworkCallbackContext)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use usp_collector_core::{channel, BridgeOffer};
+    use aegirn_collector_core::{channel, BridgeOffer};
 
     #[test]
     fn documented_ids_and_tasks_are_deterministic() {

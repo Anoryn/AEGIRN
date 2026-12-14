@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use usp_app_common::{CorrelationId, DeviceId, InstanceId};
+use aegirn_app_common::{CorrelationId, DeviceId, InstanceId};
 use uuid::Uuid;
 
 use crate::event::{fields, ProcessEventKind, RawProcessEvent};
@@ -74,6 +74,8 @@ pub struct ExitOutcome {
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 pub struct TrackerStatsSnapshot {
     pub starts: u64,
+    /// 按需收养的实例数（网络/DNS 事件先于 start 事件到达、或进程在服务启动前已存在）。
+    pub adopted: u64,
     pub exits: u64,
     pub matched_exits: u64,
     pub unmatched_exits: u64,
@@ -132,6 +134,7 @@ impl PidResolution {
 #[derive(Debug, Clone, Copy, Default)]
 struct TrackerStats {
     starts: u64,
+    adopted: u64,
     exits: u64,
     matched_exits: u64,
     unmatched_exits: u64,
@@ -175,7 +178,7 @@ impl InstanceTracker {
         created_at: DateTime<Utc>,
     ) -> InstanceId {
         let name = format!(
-            "usp/process-instance/{}/{}/{}",
+            "aegirn/process-instance/{}/{}/{}",
             device_id,
             pid,
             created_at.timestamp_micros()
@@ -190,6 +193,7 @@ impl InstanceTracker {
     pub fn stats(&self) -> TrackerStatsSnapshot {
         TrackerStatsSnapshot {
             starts: self.stats.starts,
+            adopted: self.stats.adopted,
             exits: self.stats.exits,
             matched_exits: self.stats.matched_exits,
             unmatched_exits: self.stats.unmatched_exits,
@@ -241,6 +245,75 @@ impl InstanceTracker {
         PidResolution::unmatched()
     }
 
+    /// 按需收养：为尚未被 start 事件覆盖的进程建立实例（前置进程 / start 事件晚到）。
+    ///
+    /// 身份仍由 `derive_instance_id(device, pid, created_at)` 决定，因此后续真实 start
+    /// 事件会命中**同一实例标识**；关联标识按链根规则确定性派生，不发明跨谱系语义。
+    /// 收养受 `max_tracked` 容量约束，超限按最旧淘汰。
+    pub fn adopt(
+        &mut self,
+        pid: u32,
+        created_at: DateTime<Utc>,
+        image_path: Option<String>,
+    ) -> Option<LiveInstance> {
+        if pid == 0 || pid == u32::MAX {
+            return None;
+        }
+        let instance_id = Self::derive_instance_id(self.device_id, pid, created_at);
+        if let Some(live) = self.live.get(&pid) {
+            if live.instance_id == instance_id {
+                return Some(live.clone());
+            }
+        }
+        let correlation = CorrelationId::from_uuid(Uuid::new_v5(
+            &CORRELATION_NAMESPACE,
+            format!("aegirn/process-chain/{}/{instance_id}", self.device_id).as_bytes(),
+        ));
+        let process_name = image_path
+            .as_deref()
+            .and_then(|path| path.rsplit('\\').next())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let instance = LiveInstance {
+            instance_id,
+            pid,
+            created_at,
+            process_name,
+            image_path,
+            parent_pid: None,
+            parent_instance_id: None,
+            user_sid: None,
+            user_name: None,
+            session_id: None,
+            correlation,
+        };
+        self.live.insert(pid, instance.clone());
+        self.order.push_back(pid);
+        self.stats.adopted += 1;
+        let _evicted = self.enforce_capacity(Some(instance_id));
+        Some(instance)
+    }
+
+    /// 归因入口：先查追踪表；未命中时用 OS 探测值按需收养后复核一次。
+    ///
+    /// `probe` 只在**确实未追踪**时调用（每事件最多一次系统调用），
+    /// 已追踪/已判定 PID 复用（mismatched）/近期退出（recent）都不会触发收养。
+    pub fn resolve_or_adopt<F>(&mut self, pid: u32, at: DateTime<Utc>, probe: F) -> PidResolution
+    where
+        F: FnOnce(u32) -> Option<(DateTime<Utc>, Option<String>)>,
+    {
+        let resolution = self.resolve_pid(pid, at);
+        if resolution.mismatched || resolution.live.is_some() || resolution.recent.is_some() {
+            return resolution;
+        }
+        let Some((created_at, image_path)) = probe(pid) else {
+            return resolution;
+        };
+        self.adopt(pid, created_at, image_path);
+        // 收养能力不等于归因正确性：仍用同一时间窗规则复核（事件早于创建时间 → mismatched）。
+        self.resolve_pid(pid, at)
+    }
+
     /// 解析创建事件。
     pub fn on_start(&mut self, raw: &RawProcessEvent) -> StartOutcome {
         debug_assert!(raw.kind == ProcessEventKind::Start);
@@ -264,12 +337,19 @@ impl InstanceTracker {
             .map(|live| (live.instance_id, live.correlation));
         let parent_instance_id = parent.map(|(instance, _)| instance);
 
-        let correlation = parent.map(|(_, correlation)| correlation).unwrap_or_else(|| {
-            CorrelationId::from_uuid(Uuid::new_v5(
-                &CORRELATION_NAMESPACE,
-                format!("usp/process-chain/{}/{instance_id}", self.device_id).as_bytes(),
-            ))
-        });
+        // 该实例若已由“按需收养”建立（网络/DNS 事件先于 start 事件到达），
+        // 必须沿用既有 correlation：同一实例不得中途分裂成两条谱系。
+        let correlation = displaced
+            .as_ref()
+            .filter(|previous| previous.instance_id == instance_id)
+            .map(|previous| previous.correlation)
+            .or_else(|| parent.map(|(_, correlation)| correlation))
+            .unwrap_or_else(|| {
+                CorrelationId::from_uuid(Uuid::new_v5(
+                    &CORRELATION_NAMESPACE,
+                    format!("aegirn/process-chain/{}/{instance_id}", self.device_id).as_bytes(),
+                ))
+            });
 
         let instance = LiveInstance {
             instance_id,
@@ -350,7 +430,7 @@ impl InstanceTracker {
                 );
                 let correlation = CorrelationId::from_uuid(Uuid::new_v5(
                     &CORRELATION_NAMESPACE,
-                    format!("usp/process-chain/{}/{instance_id}", self.device_id).as_bytes(),
+                    format!("aegirn/process-chain/{}/{instance_id}", self.device_id).as_bytes(),
                 ));
                 self.remember_exit(RecentExit {
                     instance_id,
@@ -613,6 +693,73 @@ mod tests {
         assert_eq!(resolution.instance_id(), Some(started.instance.instance_id));
         assert!(resolution.recent.is_none());
         assert!(!resolution.mismatched);
+    }
+
+    /// 按需收养：前置进程/晚到 start 的网络事件也能拿到实例与谱系。
+    #[test]
+    fn adopted_process_is_attributed_and_keeps_correlation() {
+        let device = DeviceId::new();
+        let mut tracker = InstanceTracker::new(device, 16);
+        let created = RawProcessEvent::truncate_to_micros(Utc::now() - chrono::Duration::seconds(5));
+        let adopted = tracker
+            .adopt(6000, created, Some(r"C:\Tools\agent.exe".to_string()))
+            .expect("adopt");
+        assert_eq!(adopted.process_name.as_deref(), Some("agent.exe"));
+
+        let resolution = tracker.resolve_pid(6000, created + chrono::Duration::seconds(1));
+        assert_eq!(resolution.instance_id(), Some(adopted.instance_id));
+        assert_eq!(resolution.correlation(), Some(adopted.correlation));
+
+        // 真实 start 事件随后到达：实例标识不变，**correlation 不得分裂成第二条谱系**。
+        let started = tracker.on_start(&raw_start(6000, None, created));
+        assert_eq!(started.instance.instance_id, adopted.instance_id);
+        assert_eq!(started.instance.correlation, adopted.correlation);
+        assert_eq!(tracker.stats().adopted, 1);
+    }
+
+    /// 收养不能绕过 PID 复用保护：事件早于真实创建时间仍然拒绝归因。
+    #[test]
+    fn adoption_still_rejects_events_predating_the_process() {
+        let mut tracker = InstanceTracker::new(DeviceId::new(), 16);
+        let created = RawProcessEvent::truncate_to_micros(Utc::now());
+        let resolution = tracker.resolve_or_adopt(6001, created - chrono::Duration::seconds(30), |_| {
+            Some((created, None))
+        });
+        assert_eq!(resolution.instance_id(), None);
+        assert!(resolution.mismatched, "早于创建时间必须判为复用");
+    }
+
+    /// 已追踪进程不得触发系统调用探测（probe 只在未命中时执行一次）。
+    #[test]
+    fn probe_runs_only_for_untracked_pids() {
+        let mut tracker = InstanceTracker::new(DeviceId::new(), 16);
+        let created = RawProcessEvent::truncate_to_micros(Utc::now() - chrono::Duration::seconds(2));
+        tracker.on_start(&raw_start(6002, None, created));
+        let resolution = tracker.resolve_or_adopt(6002, created + chrono::Duration::seconds(1), |_| {
+            panic!("已追踪进程不应触发探测")
+        });
+        assert_eq!(resolution.instance_id().is_some(), true);
+
+        // 未命中且探测失败：保持未归因，不写入伪造实例。
+        let mut tracker = InstanceTracker::new(DeviceId::new(), 16);
+        let resolution = tracker.resolve_or_adopt(6003, Utc::now(), |_| None);
+        assert_eq!(resolution.instance_id(), None);
+        assert_eq!(tracker.tracked_len(), 0);
+    }
+
+    /// 收养同样受容量上限约束。
+    #[test]
+    fn adoption_respects_capacity_limit() {
+        let mut tracker = InstanceTracker::new(DeviceId::new(), 2);
+        let base = Utc::now();
+        for index in 0..5u32 {
+            tracker.adopt(
+                7000 + index,
+                RawProcessEvent::truncate_to_micros(base - chrono::Duration::seconds(10 - i64::from(index))),
+                None,
+            );
+        }
+        assert!(tracker.tracked_len() <= 2, "收养不得突破容量上限");
     }
 
     /// 事件时间早于实例创建时间：PID 被复用，禁止关联。

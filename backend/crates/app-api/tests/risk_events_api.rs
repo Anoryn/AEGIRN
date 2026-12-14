@@ -1,7 +1,7 @@
 //! 阶段 4 / M5-E：风险事件查询 API 集成测试。
 //!
 //! - 无需数据库的用例（认证 / RBAC 映射 / 参数校验 / 规则清单 / 分页边界）始终运行；
-//! - 真实 MySQL 用例通过 `USP_M9_DATABASE_URL` 启用，未设置时如实 SKIP；
+//! - 真实 MySQL 用例通过 `AEGIRN_M9_DATABASE_URL` 启用，未设置时如实 SKIP；
 //! - 每个测试函数都在远小于 15 秒内完成（无 sleep、无长连接重试）。
 
 use std::sync::Arc;
@@ -12,13 +12,13 @@ use axum::http::{Method, Request, StatusCode};
 use chrono::{TimeDelta, Timelike, Utc};
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use usp_app_api::routes::{build_router, required_permission};
-use usp_app_api::state::AppState;
-use usp_app_common::{DeviceId, InstanceId};
-use usp_auth::{Permission, Role, TokenVerifier};
-use usp_diagnostics::HealthAggregator;
-use usp_event_model::{EventType, RiskEventPayload, Severity, UnifiedEvent};
-use usp_storage::{run_migrations, BatchWriter, Database};
+use aegirn_app_api::routes::{build_router, required_permission};
+use aegirn_app_api::state::AppState;
+use aegirn_app_common::{DeviceId, InstanceId};
+use aegirn_auth::{Permission, Role, TokenVerifier};
+use aegirn_diagnostics::HealthAggregator;
+use aegirn_event_model::{EventType, RiskEventPayload, Severity, UnifiedEvent};
+use aegirn_storage::{run_migrations, BatchWriter, Database};
 
 const TOKEN: &str = "risk-events-test-token";
 
@@ -67,7 +67,7 @@ fn risk_payload(rule: &str, level: &str, ip: &str, domain: &str) -> RiskEventPay
             "target_ips": [ip],
             "domains": [domain]
         }),
-        source_event_ids: vec![usp_event_model::UnifiedEvent::new(
+        source_event_ids: vec![aegirn_event_model::UnifiedEvent::new(
             DeviceId::new(),
             EventType::Network,
             now,
@@ -186,7 +186,7 @@ async fn valid_list_without_database_fails_closed_and_rules_are_readable() {
 
     let (status, body) = get(&router, "/api/v1/detection/rules", true).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["source"], "usp-detection::default_rules");
+    assert_eq!(body["source"], "aegirn-detection::default_rules");
     let rules = body["rules"].as_array().unwrap();
     assert!(!rules.is_empty(), "detection must expose default rules");
     for rule in rules {
@@ -202,11 +202,11 @@ async fn valid_list_without_database_fails_closed_and_rules_are_readable() {
 }
 
 /// 超时限制说明：真实 MySQL 用例；连接超时 5 秒、单次查询内部上限 2 秒，
-/// 断言均为确定性短查询，单项 < 15 秒。未设置 USP_M9_DATABASE_URL 时立即 SKIP。
+/// 断言均为确定性短查询，单项 < 15 秒。未设置 AEGIRN_M9_DATABASE_URL 时立即 SKIP。
 #[tokio::test]
 async fn mysql_risk_events_support_contract_filters_and_keyset() {
-    let Ok(url) = std::env::var("USP_M9_DATABASE_URL") else {
-        eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
         return;
     };
     let db = Database::connect(&url, 4, Duration::from_secs(5))
@@ -349,7 +349,7 @@ async fn mysql_risk_events_support_contract_filters_and_keyset() {
         &router,
         &format!(
             "/api/v1/risk-events/{}?event_time={time}",
-            usp_event_model::UnifiedEvent::new(
+            aegirn_event_model::UnifiedEvent::new(
                 device,
                 EventType::Alert,
                 now,

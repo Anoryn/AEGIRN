@@ -25,16 +25,14 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Notify;
-use usp_app_common::{USPError, USPResult};
-use usp_event_model::UnifiedEvent;
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_event_model::UnifiedEvent;
 
 use crate::backpressure::{
     BackpressureConfig, DropAudit, DropReason, SendOutcome, WatermarkMetrics,
 };
 use crate::health::{PipelineHealth, PipelineState};
-use crate::queue::{
-    depth_of, enqueue_event, utilization_of, QueueFullPolicy, QueuedEvent,
-};
+use crate::queue::{depth_of, enqueue_event, utilization_of, QueueFullPolicy, QueuedEvent};
 
 /// 采集器通道标识。顺序固定，索引即内部数组下标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -124,30 +122,30 @@ impl Default for SchedulerConfig {
 }
 
 impl SchedulerConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.batch_size == 0 || self.batch_size > 10_000 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "isolation.scheduler.batch_size must be in 1..=10000".to_string(),
             ));
         }
         if !(10..=10_000).contains(&self.max_wait_ms) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "isolation.scheduler.max_wait_ms must be in 10..=10000".to_string(),
             ));
         }
         if !(1..=4_096).contains(&self.quantum) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "isolation.scheduler.quantum must be in 1..=4096".to_string(),
             ));
         }
         if self.retry_backoff_ms < 10 || self.max_retry_backoff_ms < self.retry_backoff_ms {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "isolation.scheduler retry backoff must satisfy 10 <= retry_backoff_ms <= max_retry_backoff_ms"
                     .to_string(),
             ));
         }
         if !(100..=120_000).contains(&self.shutdown_timeout_ms) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "isolation.scheduler.shutdown_timeout_ms must be in 100..=120000".to_string(),
             ));
         }
@@ -164,6 +162,104 @@ pub struct IsolationConfig {
     pub network: LaneConfig,
     pub dns: LaneConfig,
     pub scheduler: SchedulerConfig,
+    /// 检测阶段配置（P4）：在持久化批量路径上运行现有 Detection Engine。
+    pub detection: DetectionConfig,
+    /// 行为关联阶段配置（P2）：在持久化批量路径上运行跨维度行为关联。
+    pub behavior: BehaviorStageConfig,
+}
+
+impl IsolationConfig {
+    /// 告警预算：在 `batch_size` **之外**允许追加的告警数。
+    ///
+    /// 与 `PersistenceScheduler::alert_budget` 必须一致：调度器按同一硬上限组批，
+    /// MySQL 批量写入器也按该上限接受批次（它拒绝超过自身 `batch_size` 的批次）。
+    /// 因此本值同时用于两处，避免「调度器追加告警 → 写入器拒收」的错配。
+    ///
+    /// 上限为 `batch_size / 4`：小批次配置不会被告警预算淹没。
+    pub fn alert_budget(&self) -> usize {
+        let detection = if self.detection.enabled {
+            self.detection.max_alerts_per_batch
+        } else {
+            0
+        };
+        let behavior = if self.behavior.enabled && self.behavior.validate() {
+            self.behavior.max_alerts_per_batch
+        } else {
+            0
+        };
+        let total = detection + behavior;
+        if total == 0 {
+            return 0;
+        }
+        total.min(self.scheduler.batch_size / 4).max(1)
+    }
+
+    /// 单批事件硬上限 = 采集事件批次上限 + 告警预算。
+    pub fn batch_hard_limit(&self) -> usize {
+        self.scheduler.batch_size.saturating_add(self.alert_budget())
+    }
+}
+
+/// 行为关联阶段配置（P2）。缺省启用；字段均带默认值，旧配置无需迁移。
+///
+/// 状态上限在此显式声明，避免运行期靠"默认值"隐式兜底：
+/// 活跃主体数、单主体观测数、单批告警数三项都必须有界。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BehaviorStageConfig {
+    pub enabled: bool,
+    /// 单批最多追加的行为告警数。
+    pub max_alerts_per_batch: usize,
+    /// 活跃关联主体（进程实例）上限。
+    pub max_subjects: usize,
+    /// 单主体保留的观测数上限。
+    pub max_observations_per_subject: usize,
+}
+
+impl Default for BehaviorStageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_alerts_per_batch: 32,
+            max_subjects: 4_096,
+            max_observations_per_subject: 64,
+        }
+    }
+}
+
+impl BehaviorStageConfig {
+    /// 装配为引擎配置：只覆盖运营可调的两项上限，其余沿用引擎的显式默认值。
+    pub fn engine_config(&self) -> aegirn_correlation::BehaviorConfig {
+        aegirn_correlation::BehaviorConfig {
+            max_subjects: self.max_subjects,
+            max_observations_per_subject: self.max_observations_per_subject,
+            ..aegirn_correlation::BehaviorConfig::default()
+        }
+    }
+
+    pub fn validate(&self) -> bool {
+        self.max_alerts_per_batch > 0
+            && self.max_alerts_per_batch <= 1_024
+            && self.engine_config().validate()
+    }
+}
+
+/// 检测阶段配置。缺省启用；字段新增均带默认值，旧配置无需迁移。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectionConfig {
+    pub enabled: bool,
+    /// 单批最多追加的告警数（防止告警风暴撑大批次）。
+    pub max_alerts_per_batch: usize,
+}
+
+impl Default for DetectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_alerts_per_batch: 64,
+        }
+    }
 }
 
 impl Default for IsolationConfig {
@@ -190,6 +286,8 @@ impl Default for IsolationConfig {
                 weight: 2,
             },
             scheduler: SchedulerConfig::default(),
+            detection: DetectionConfig::default(),
+            behavior: BehaviorStageConfig::default(),
         }
     }
 }
@@ -205,7 +303,9 @@ impl IsolationConfig {
     }
 
     pub fn lanes(&self) -> impl Iterator<Item = (CollectorLane, &LaneConfig)> {
-        CollectorLane::ALL.into_iter().map(|lane| (lane, self.lane(lane)))
+        CollectorLane::ALL
+            .into_iter()
+            .map(|lane| (lane, self.lane(lane)))
     }
 
     /// 总容量（事件数）。用于内存边界审计：四条 lane 之和不得超过 1000 万。
@@ -213,21 +313,32 @@ impl IsolationConfig {
         self.lanes().map(|(_, cfg)| cfg.capacity).sum()
     }
 
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
+        if !(1..=512).contains(&self.detection.max_alerts_per_batch) {
+            return Err(AEGIRNError::Config(
+                "isolation.detection.max_alerts_per_batch must be in 1..=512".to_string(),
+            ));
+        }
+        if !self.behavior.validate() {
+            return Err(AEGIRNError::Config(
+                "isolation.behavior limits are out of range (alerts 1..=1024, subjects 1..=1000000, observations 4..=4096)"
+                    .to_string(),
+            ));
+        }
         for (lane, cfg) in self.lanes() {
             if !(64..=8_388_608).contains(&cfg.capacity) {
-                return Err(USPError::Config(format!(
+                return Err(AEGIRNError::Config(format!(
                     "isolation.{lane}.capacity must be in 64..=8388608"
                 )));
             }
             if !(1..=100).contains(&cfg.weight) {
-                return Err(USPError::Config(format!(
+                return Err(AEGIRNError::Config(format!(
                     "isolation.{lane}.weight must be in 1..=100"
                 )));
             }
         }
         if self.total_capacity() > 10_000_000 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "isolation total capacity must be <= 10000000 events".to_string(),
             ));
         }
@@ -361,14 +472,11 @@ pub struct LaneSet {
 
 impl LaneSet {
     /// 创建四条独立有界队列。容量与权重来自配置，创建前完成校验。
-    pub fn new(
-        config: IsolationConfig,
-        backpressure: BackpressureConfig,
-    ) -> USPResult<Self> {
+    pub fn new(config: IsolationConfig, backpressure: BackpressureConfig) -> AEGIRNResult<Self> {
         config.validate()?;
         backpressure
             .validate()
-            .map_err(|error| USPError::Config(error.to_string()))?;
+            .map_err(|error| AEGIRNError::Config(error.to_string()))?;
         let backpressure = Arc::new(backpressure);
         let mut lanes = Vec::with_capacity(CollectorLane::ALL.len());
         for lane in CollectorLane::ALL {
@@ -429,16 +537,16 @@ impl LaneSet {
     #[allow(dead_code)]
     pub(crate) fn take_receivers(
         &mut self,
-    ) -> Vec<(CollectorLane, u32, Arc<PipelineState>, Receiver<QueuedEvent>)> {
+    ) -> Vec<(
+        CollectorLane,
+        u32,
+        Arc<PipelineState>,
+        Receiver<QueuedEvent>,
+    )> {
         let mut taken = Vec::with_capacity(self.lanes.len());
         for runtime in &mut self.lanes {
             if let Some(rx) = runtime.rx.take() {
-                taken.push((
-                    runtime.lane,
-                    runtime.weight,
-                    runtime.state.clone(),
-                    rx,
-                ));
+                taken.push((runtime.lane, runtime.weight, runtime.state.clone(), rx));
             }
         }
         taken
@@ -605,8 +713,8 @@ pub fn drop_reason_label(reason: DropReason) -> &'static str {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity};
 
     fn event(kind: EventType, seq: u64) -> UnifiedEvent {
         let mut event = UnifiedEvent::new(
@@ -632,7 +740,24 @@ mod tests {
             network: lane,
             dns: lane,
             scheduler: SchedulerConfig::default(),
+            detection: DetectionConfig::default(),
+            behavior: BehaviorStageConfig::default(),
         }
+    }
+
+    /// 批次硬上限必须与调度器/写入器共用同一公式，否则满批告警会被写入器拒收。
+    #[test]
+    fn batch_hard_limit_follows_the_enabled_stages() {
+        let mut config = small_config();
+        config.scheduler.batch_size = 64;
+        // detection 64 + behavior 32 = 96，但预算上限为 64/4 = 16。
+        assert_eq!(config.alert_budget(), 16);
+        assert_eq!(config.batch_hard_limit(), 80);
+
+        config.detection.enabled = false;
+        config.behavior.enabled = false;
+        assert_eq!(config.alert_budget(), 0);
+        assert_eq!(config.batch_hard_limit(), 64, "阶段全关时硬上限即批大小");
     }
 
     #[tokio::test]
@@ -772,10 +897,16 @@ mod tests {
         let config = IsolationConfig::default();
         config.validate().unwrap();
         assert_eq!(config.total_capacity(), 16_384 + 32_768 + 16_384 + 8_192);
-        assert!(config.total_capacity() < 100_000, "must stay below the old shared queue");
+        assert!(
+            config.total_capacity() < 100_000,
+            "must stay below the old shared queue"
+        );
         assert!(config.file.capacity > config.dns.capacity);
         assert!(config.process.weight >= config.file.weight);
-        assert!(config.scheduler.batch_size > 1, "batching is the point of M4-C");
+        assert!(
+            config.scheduler.batch_size > 1,
+            "batching is the point of M4-C"
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //! 崩溃重放时产生重复写，WAL 体积与序号语义被污染。拆成两步后，重试只重复 commit。
 
 use async_trait::async_trait;
-use usp_app_common::USPResult;
+use aegirn_app_common::AEGIRNResult;
 
 use crate::model::UnifiedEvent;
 
@@ -47,13 +47,13 @@ pub struct BatchPersistOutcome {
 /// - `commit` 返回可重试错误时事件仍在 WAL 中，不会丢失。
 #[async_trait]
 pub trait BatchEventSink: Send + Sync {
-    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch>;
+    async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch>;
 
     async fn commit(
         &self,
         staged: &StagedBatch,
         events: &[UnifiedEvent],
-    ) -> USPResult<BatchPersistOutcome>;
+    ) -> AEGIRNResult<BatchPersistOutcome>;
 
     fn name(&self) -> &'static str {
         "batch-sink"
@@ -68,7 +68,7 @@ mod tests {
 
     #[async_trait]
     impl BatchEventSink for NoopBatch {
-        async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+        async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
             Ok(StagedBatch {
                 first_sequence: 1,
                 last_sequence: events.len() as u64,
@@ -80,7 +80,7 @@ mod tests {
             &self,
             _staged: &StagedBatch,
             events: &[UnifiedEvent],
-        ) -> USPResult<BatchPersistOutcome> {
+        ) -> AEGIRNResult<BatchPersistOutcome> {
             Ok(BatchPersistOutcome {
                 persisted: events.len() as u64,
                 ..Default::default()

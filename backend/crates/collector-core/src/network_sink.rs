@@ -1,8 +1,8 @@
 //! 网络事件流水线接入层：标准化后投递到既有 Pipeline。
 
 use async_trait::async_trait;
-use usp_app_common::USPResult;
-use usp_event_pipeline::{EventProducer, Intake};
+use aegirn_app_common::AEGIRNResult;
+use aegirn_event_pipeline::{EventProducer, Intake};
 
 use crate::network_normalize::{NetworkEventNormalizer, ResolvedNetworkEvent};
 use crate::pipeline_sink::map_outcome;
@@ -38,18 +38,18 @@ impl NetworkPipelineEventSink {
 
 #[async_trait]
 impl NetworkEventSink for NetworkPipelineEventSink {
-    async fn submit(&self, event: ResolvedNetworkEvent) -> USPResult<SubmitOutcome> {
+    async fn submit(&self, event: ResolvedNetworkEvent) -> AEGIRNResult<SubmitOutcome> {
         let unified = self.normalizer.build(&event)?;
         Ok(map_outcome(self.intake.send(unified).await))
     }
 
     fn name(&self) -> &'static str {
-        "usp-event-pipeline"
+        "aegirn-event-pipeline"
     }
 }
 
 #[async_trait]
 pub trait NetworkEventSink: Send + Sync {
-    async fn submit(&self, event: ResolvedNetworkEvent) -> USPResult<SubmitOutcome>;
+    async fn submit(&self, event: ResolvedNetworkEvent) -> AEGIRNResult<SubmitOutcome>;
     fn name(&self) -> &'static str;
 }

@@ -1,0 +1,135 @@
+{
+  "server": {
+    "bind": "127.0.0.1",
+    "port": 8787,
+    "request_timeout_ms": 10000,
+    "token_env": "AEGIRN_API_TOKEN"
+  },
+  "database": {
+    "url_env": "AEGIRN_DATABASE_URL",
+    "max_connections": 10,
+    "acquire_timeout_sec": 5,
+    "migrate_on_start": true
+  },
+  "collection": {
+    "queue_capacity": 100000,
+    "batch_size": 500,
+    "batch_interval_ms": 200,
+    "wal_dir": "var/wal"
+  },
+  "logging": {
+    "level": "info",
+    "dir": "var/log",
+    "json_format": true
+  },
+  "metrics": {
+    "sample_interval_ms": 1000,
+    "history_samples": 300,
+    "probe_timeout_ms": 500
+  },
+  "paths": {
+    "data_root": null
+  },
+  "collector": {
+    "enabled": true,
+    "required": false,
+    "session_name": "AEGIRN-ProcessCollector",
+    "bridge_capacity": 8192,
+    "max_tracked_instances": 100000,
+    "resolve_image_path": true,
+    "resolve_identity": true,
+    "shutdown_timeout_ms": 5000
+  },
+  "file_collector": {
+    "enabled": true,
+    "required": false,
+    "session_name": "AEGIRN-FileCollector",
+    "include_read_write": false,
+    "bridge_capacity": 16384,
+    "path_cache_capacity": 16384,
+    "path_cache_ttl_sec": 120,
+    "resolve_process_instance": true,
+    "shutdown_timeout_ms": 5000,
+    "excluded_paths": [
+      "C:\\Windows\\System32\\",
+      "C:\\Windows\\SysWOW64\\",
+      "\\target\\debug\\",
+      "\\target\\release\\",
+      "\\node_modules\\",
+      "C:\\ProgramData\\Microsoft\\Windows Defender\\"
+    ]
+  },
+  "network_collector": {
+    "enabled": false,
+    "required": false,
+    "session_name": "AEGIRN-NetworkCollector",
+    "include_send_recv": false,
+    "bridge_capacity": 8192,
+    "resolve_process_instance": true,
+    "shutdown_timeout_ms": 3000
+  },
+  "dns_collector": {
+    "enabled": false,
+    "required": false,
+    "session_name": "AEGIRN-DnsCollector",
+    "bridge_capacity": 4096,
+    "pair_timeout_ms": 5000,
+    "resolve_process_instance": true,
+    "shutdown_timeout_ms": 3000
+  },
+  "isolation": {
+    "process": {
+      "capacity": 16384,
+      "weight": 3
+    },
+    "file": {
+      "capacity": 32768,
+      "weight": 2
+    },
+    "network": {
+      "capacity": 16384,
+      "weight": 3
+    },
+    "dns": {
+      "capacity": 8192,
+      "weight": 2
+    },
+    "scheduler": {
+      "batch_size": 500,
+      "max_wait_ms": 100,
+      "quantum": 64,
+      "retry_backoff_ms": 200,
+      "max_retry_backoff_ms": 5000,
+      "shutdown_timeout_ms": 10000
+    },
+    "detection": {
+      "enabled": true,
+      "max_alerts_per_batch": 64
+    },
+    "behavior": {
+      "enabled": true,
+      "max_alerts_per_batch": 32,
+      "max_subjects": 4096,
+      "max_observations_per_subject": 64
+    }
+  },
+  "maintenance": {
+    "enabled": true,
+    "interval_sec": 3600,
+    "delete_batch_size": 500,
+    "max_batches_per_cycle": 1000,
+    "event_retention_days": 3,
+    "protected_retention_days": 90,
+    "process_retention_days": 90,
+    "stat_retention_days": 3,
+    "log_retention_days": 7,
+    "log_max_total_bytes": 209715200,
+    "db_capacity_bytes": 1610612736,
+    "db_warning_pct": 80,
+    "max_consecutive_failures": 3,
+    "disk_free_floor_bytes": 5368709120,
+    "binlog_budget_bytes": 12884901888,
+    "binlog_protect_bytes": 0,
+    "cleanup_time_budget_ms": 120000
+  }
+}

@@ -4,7 +4,7 @@
 //! 该边界让 M1-B（采集）与 M1-C（标准化接入）可以分别验证，也避免采集层直接依赖存储。
 
 use async_trait::async_trait;
-use usp_app_common::{InstanceId, USPResult};
+use aegirn_app_common::{InstanceId, AEGIRNResult};
 
 use crate::event::{ProcessEventKind, RawProcessEvent};
 use crate::instance::LiveInstance;
@@ -44,7 +44,7 @@ pub struct ResolvedEvent {
 /// 下游接收器。由 M1-C 提供的流水线实现负责构造 `UnifiedEvent`。
 #[async_trait]
 pub trait ResolvedEventSink: Send + Sync {
-    async fn submit(&self, event: ResolvedEvent) -> USPResult<SubmitOutcome>;
+    async fn submit(&self, event: ResolvedEvent) -> AEGIRNResult<SubmitOutcome>;
 
     fn name(&self) -> &'static str;
 }

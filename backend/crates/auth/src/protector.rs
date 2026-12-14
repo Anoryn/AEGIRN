@@ -3,7 +3,7 @@
 //! 令牌在写入磁盘或跨进程传递前使用 `CryptProtectData` 加密，
 //! 解密使用 `CryptUnprotectData`。加密结果绑定到当前用户/机器上下文。
 
-use usp_app_common::{USPError, USPResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB,
@@ -11,8 +11,8 @@ use windows_sys::Win32::Security::Cryptography::{
 
 /// 令牌保护抽象，便于测试与非 Windows 平台替换实现。
 pub trait TokenProtector: Send + Sync {
-    fn protect(&self, plaintext: &[u8]) -> USPResult<Vec<u8>>;
-    fn unprotect(&self, protected: &[u8]) -> USPResult<Vec<u8>>;
+    fn protect(&self, plaintext: &[u8]) -> AEGIRNResult<Vec<u8>>;
+    fn unprotect(&self, protected: &[u8]) -> AEGIRNResult<Vec<u8>>;
 }
 
 /// 基于 Windows DPAPI 的实现。
@@ -50,9 +50,9 @@ unsafe fn take_blob(blob: CRYPT_INTEGER_BLOB) -> Vec<u8> {
 }
 
 impl TokenProtector for WindowsDpapiProtector {
-    fn protect(&self, plaintext: &[u8]) -> USPResult<Vec<u8>> {
+    fn protect(&self, plaintext: &[u8]) -> AEGIRNResult<Vec<u8>> {
         if plaintext.is_empty() {
-            return Err(USPError::InvalidInput("plaintext must not be empty".to_string()));
+            return Err(AEGIRNError::InvalidInput("plaintext must not be empty".to_string()));
         }
 
         let input = input_blob(plaintext);
@@ -74,7 +74,7 @@ impl TokenProtector for WindowsDpapiProtector {
         };
 
         if ok == 0 {
-            return Err(USPError::Windows(format!(
+            return Err(AEGIRNError::Windows(format!(
                 "CryptProtectData failed with code {}",
                 std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
             )));
@@ -83,9 +83,9 @@ impl TokenProtector for WindowsDpapiProtector {
         Ok(unsafe { take_blob(output) })
     }
 
-    fn unprotect(&self, protected: &[u8]) -> USPResult<Vec<u8>> {
+    fn unprotect(&self, protected: &[u8]) -> AEGIRNResult<Vec<u8>> {
         if protected.is_empty() {
-            return Err(USPError::InvalidInput("protected data must not be empty".to_string()));
+            return Err(AEGIRNError::InvalidInput("protected data must not be empty".to_string()));
         }
 
         let input = input_blob(protected);
@@ -107,7 +107,7 @@ impl TokenProtector for WindowsDpapiProtector {
         };
 
         if ok == 0 {
-            return Err(USPError::Windows(
+            return Err(AEGIRNError::Windows(
                 "CryptUnprotectData failed or data was modified".to_string(),
             ));
         }
@@ -123,7 +123,7 @@ mod tests {
     #[test]
     fn dpapi_roundtrip() {
         let protector = WindowsDpapiProtector::new();
-        let secret = b"usp-api-token-test-value";
+        let secret = b"aegirn-api-token-test-value";
         let protected = protector.protect(secret).unwrap();
         assert_ne!(protected.as_slice(), secret.as_slice());
         let restored = protector.unprotect(&protected).unwrap();

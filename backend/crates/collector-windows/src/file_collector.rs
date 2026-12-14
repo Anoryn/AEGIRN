@@ -448,6 +448,14 @@ impl WindowsFileCollector {
     }
 }
 
+impl WindowsFileCollector {
+    /// 同步健康快照。与 `Module::health` 等价但不含任何 await，
+    /// 供 bootstrap 健康刷新任务在不持 tokio 锁跨 await 的前提下取样。
+    pub fn health_snapshot(&self) -> ModuleHealth {
+        ModuleHealth::new(self.name(), self.health_status()).with_message(self.health_message())
+    }
+}
+
 #[async_trait]
 impl Module for WindowsFileCollector {
     fn name(&self) -> &'static str {
@@ -463,7 +471,7 @@ impl Module for WindowsFileCollector {
     }
 
     async fn health(&self) -> ModuleHealth {
-        ModuleHealth::new(self.name(), self.health_status()).with_message(self.health_message())
+        self.health_snapshot()
     }
 }
 

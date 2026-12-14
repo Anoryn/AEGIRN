@@ -3,7 +3,7 @@
 //! 设计要点：
 //! - 全部用例默认 `database: None`：这样一旦中间件放行，处理器必然返回 503 `E_DATABASE`，
 //!   因此断言 401 / 403 就同时证明了"认证与权限判定发生在任何数据库访问之前"；
-//! - 只读查询成功用例（真实 MySQL）通过 `USP_M9_DATABASE_URL` 启用，未设置时如实 SKIP；
+//! - 只读查询成功用例（真实 MySQL）通过 `AEGIRN_M9_DATABASE_URL` 启用，未设置时如实 SKIP；
 //! - 每个用例都是纯内存 oneshot（真实 MySQL 用例仅做 1 次写入 + 3 次短查询），远小于 15 秒。
 
 use std::sync::{Arc, Mutex};
@@ -14,10 +14,10 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
-use usp_app_api::routes::{build_router, required_permission};
-use usp_app_api::state::AppState;
-use usp_auth::{Permission, Role, TokenVerifier};
-use usp_diagnostics::HealthAggregator;
+use aegirn_app_api::routes::{build_router, required_permission};
+use aegirn_app_api::state::AppState;
+use aegirn_auth::{Permission, Role, TokenVerifier};
+use aegirn_diagnostics::HealthAggregator;
 
 const TOKEN: &str = "rbac-security-test-token-0123456789abcdef";
 
@@ -85,8 +85,8 @@ fn assert_clean_error_body(bytes: &[u8], expected_code: &str) {
         "panicked",
         "backtrace",
         "stack backtrace",
-        "usp_auth",
-        "usp_app_api",
+        "aegirn_auth",
+        "aegirn_app_api",
         "fingerprint",
         "authorization",
     ] {
@@ -96,7 +96,7 @@ fn assert_clean_error_body(bytes: &[u8], expected_code: &str) {
         );
     }
     // 不泄漏令牌指纹（sha-256 hex 前 8 位用于审计展示）。
-    let fingerprint = usp_auth::token_fingerprint(TOKEN);
+    let fingerprint = aegirn_auth::token_fingerprint(TOKEN);
     let prefix: String = fingerprint[..4].iter().map(|b| format!("{b:02x}")).collect();
     assert!(!text.contains(&prefix), "error body leaked fingerprint prefix");
 }
@@ -220,7 +220,7 @@ async fn administrator_holds_management_capabilities() {
 
     let (status, body, _, _) = call(&router, Method::GET, "/api/v1/detection/rules", Some(&auth)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["source"], "usp-detection::default_rules");
+    assert_eq!(body["source"], "aegirn-detection::default_rules");
     let (status, body, _, _) = call(&router, Method::GET, "/api/v1/risk-events", Some(&auth)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["code"], "E_DATABASE", "auth passed, only db missing");
@@ -312,7 +312,7 @@ async fn error_responses_never_echo_secrets_or_internals() {
     }
 }
 
-/// 9. 访问审计：认证中间件对失败请求同样写入 `usp::audit` 结构化事件。
+/// 9. 访问审计：认证中间件对失败请求同样写入 `aegirn::audit` 结构化事件。
 /// 超时限制说明：纯内存 oneshot + 内存日志缓冲，单项远小于 15 秒。
 #[test]
 fn audit_events_are_emitted_for_rejected_requests() {
@@ -379,7 +379,7 @@ fn audit_events_are_emitted_for_rejected_requests() {
     let audit: Vec<Value> = logged
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event["target"] == "usp::audit")
+        .filter(|event| event["target"] == "aegirn::audit")
         .collect();
 
     for (status, _, headers, _) in [&unauthorized, &forbidden] {
@@ -423,16 +423,16 @@ fn permission_mapping_is_deny_by_default() {
 
 /// 真实 MySQL：Observer（含 ReadAlerts）能完成只读查询。
 /// 超时限制说明：连接 5 秒超时 + 1 次批量写入 + 3 次短查询，单项 < 15 秒；
-/// 未设置 USP_M9_DATABASE_URL 时立即 SKIP。
+/// 未设置 AEGIRN_M9_DATABASE_URL 时立即 SKIP。
 #[tokio::test]
 async fn mysql_observer_can_complete_readonly_queries() {
     use chrono::{Timelike, Utc};
-    use usp_app_common::{DeviceId, InstanceId};
-    use usp_event_model::{EventType, RiskEventPayload, Severity, UnifiedEvent};
-    use usp_storage::{run_migrations, BatchWriter, Database};
+    use aegirn_app_common::{DeviceId, InstanceId};
+    use aegirn_event_model::{EventType, RiskEventPayload, Severity, UnifiedEvent};
+    use aegirn_storage::{run_migrations, BatchWriter, Database};
 
-    let Ok(url) = std::env::var("USP_M9_DATABASE_URL") else {
-        eprintln!("SKIP: USP_M9_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
         return;
     };
     let db = Database::connect(&url, 2, Duration::from_secs(5))

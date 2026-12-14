@@ -8,8 +8,33 @@ import { describeError } from '../lib/format';
 
 export type ThemePreference = 'system' | 'dark' | 'light';
 
+/**
+ * One-time migration from the legacy `usp.*` preference keys to `aegirn.*`.
+ * Runs lazily on first read of each key so existing users keep their theme,
+ * review state, reminders and security profile after the rebrand.
+ */
+function migrateLegacyKey(key: string) {
+  if (!key.startsWith('aegirn.')) return;
+  const legacy = `usp.${key.slice('aegirn.'.length)}`;
+  try {
+    const current = window.localStorage.getItem(key);
+    if (current !== null) {
+      window.localStorage.removeItem(legacy);
+      return;
+    }
+    const old = window.localStorage.getItem(legacy);
+    if (old !== null) {
+      window.localStorage.setItem(key, old);
+      window.localStorage.removeItem(legacy);
+    }
+  } catch {
+    // Storage may be disabled; fall back to defaults silently.
+  }
+}
+
 export function useLocalPreference<T>(key: string, fallback: T, decode: (value: unknown) => T) {
   const [value, setValue] = useState(() => {
+    migrateLegacyKey(key);
     try {
       return decode(JSON.parse(window.localStorage.getItem(key) ?? 'null'));
     } catch {
@@ -93,7 +118,8 @@ export function requestFailure(cause: unknown): RequestFailure {
   if (cause instanceof ApiError) {
     return { offline: false, detail: describeError(cause.status, cause.code, cause.message, cause.requestId) };
   }
-  if (cause instanceof TypeError) return { offline: true, detail: '无法访问本机安全服务。请确认服务正在运行。' };
+  // fetch 阶段失败（连接被拒绝/DNS 不适用）= 本机后台服务未运行，属于进程模型问题。
+  if (cause instanceof TypeError) return { offline: true, detail: '后台服务未启动，请检查服务状态。' };
   if (cause instanceof Error && cause.name === 'TimeoutError') {
     return { offline: false, detail: '本机安全服务响应超时，请重试。' };
   }
@@ -110,7 +136,7 @@ export function PanelState({ loading, failure, retry, empty }: {
     <Alert
       type={failure.offline ? 'warning' : 'error'} showIcon
       icon={failure.offline ? <DisconnectOutlined /> : undefined}
-      message={failure.offline ? '本机服务离线' : '暂时无法读取'}
+      message={failure.offline ? '后台服务未启动' : '暂时无法读取'}
       description={failure.detail}
       action={retry && <Button size="small" icon={<ReloadOutlined />} onClick={retry}>重试</Button>}
     />

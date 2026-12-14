@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::sync::mpsc::{Permit, Sender};
-use usp_event_model::UnifiedEvent;
+use aegirn_event_model::UnifiedEvent;
 
 use crate::backpressure::{
     should_drop, AuditKind, BackpressureConfig, DropAudit, DropAuditEntry, DropReason, SendOutcome,
@@ -12,7 +12,7 @@ use crate::health::PipelineState;
 
 /// 消费者处理结果与消费者 trait 已下沉至 event-model（供 storage 等层实现同一接口）。
 /// 此处 re-export 保持既有路径 `crate::queue::ConsumeOutcome` / `EventSink` 兼容。
-pub use usp_event_model::{ConsumeOutcome, EventSink};
+pub use aegirn_event_model::{ConsumeOutcome, EventSink};
 
 pub(crate) struct QueuedEvent {
     pub event: UnifiedEvent,
@@ -229,8 +229,8 @@ mod tests {
     use crate::health::PipelineState;
     use chrono::Utc;
     use std::sync::atomic::Ordering::SeqCst;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity, UnifiedEvent};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity, UnifiedEvent};
 
     fn sample_event() -> UnifiedEvent {
         UnifiedEvent::new(
@@ -419,7 +419,7 @@ mod tests {
 
         #[async_trait::async_trait]
         impl EventSink for SlowSink {
-            async fn consume(&self, _e: UnifiedEvent) -> usp_app_common::USPResult<ConsumeOutcome> {
+            async fn consume(&self, _e: UnifiedEvent) -> aegirn_app_common::AEGIRNResult<ConsumeOutcome> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 Ok(ConsumeOutcome::Success)
             }

@@ -2,7 +2,7 @@
 //! 进程归因、下游投递与健康状态。
 //!
 //! 与文件采集器的关键差别：
-//! - 使用独立 ETW 会话（`USP-DnsCollector`），DNS 事件不挤占进程/文件/网络队列；
+//! - 使用独立 ETW 会话（`AEGIRN-DnsCollector`），DNS 事件不挤占进程/文件/网络队列；
 //! - 一次查询分散在**两条事件**里（开始 3006/3016、结束 3008/3018），因此分发任务内维护
 //!   唯一的 [`DnsQueryPairer`]，按到达顺序配对，并对配对超时设定时器兜底；
 //! - 配对超时**不丢事件**：产出一条 `timeout` 事件（查询发生了本身是事实），
@@ -18,9 +18,9 @@ use serde::Serialize;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
-use usp_app_common::{DeviceId, USPError, USPResult};
-use usp_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
-use usp_collector_core::{
+use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
+use aegirn_collector_core::{
     channel, redact_query_name, DnsCollectorConfig, DnsCollectorMetrics, DnsEventNormalizer,
     DnsEventSink, DnsMetricsSnapshot, DnsQueryPairer, InstanceTracker, PairedQuery,
     ProcessAttribution, QueryState, RawDnsEvent, ResolvedDnsEvent, SubmitOutcome,
@@ -75,7 +75,7 @@ pub struct WindowsDnsCollector {
     /// M1 的进程实例追踪表（共享句柄）。`None` 表示进程采集器未运行。
     tracker: Option<Arc<Mutex<InstanceTracker>>>,
     session: Option<EtwSession>,
-    bridge: Option<usp_collector_core::bridge::Bridge<RawDnsEvent>>,
+    bridge: Option<aegirn_collector_core::bridge::Bridge<RawDnsEvent>>,
     dispatcher: Option<JoinHandle<()>>,
     state: CollectorState,
     last_error: Option<String>,
@@ -136,7 +136,7 @@ impl WindowsDnsCollector {
     }
 
     /// 启动采集。幂等：已在运行时直接返回成功。
-    pub async fn start_with_device(&mut self, device_id: DeviceId) -> USPResult<()> {
+    pub async fn start_with_device(&mut self, device_id: DeviceId) -> AEGIRNResult<()> {
         if matches!(self.state, CollectorState::Running | CollectorState::Degraded) {
             return Ok(());
         }
@@ -210,7 +210,7 @@ impl WindowsDnsCollector {
     }
 
     /// 停止采集：关闭会话 → 关闭桥接 → 等待分发任务排空（挂起查询按超时结案）。
-    pub async fn stop_collector(&mut self) -> USPResult<()> {
+    pub async fn stop_collector(&mut self) -> AEGIRNResult<()> {
         if self.state == CollectorState::Stopped {
             return Ok(());
         }
@@ -231,7 +231,7 @@ impl WindowsDnsCollector {
                     result = Err(error);
                 }
                 Err(join_error) => {
-                    result = Err(USPError::Internal(format!(
+                    result = Err(AEGIRNError::Internal(format!(
                         "dns ETW session stop task failed: {join_error}"
                     )));
                 }
@@ -239,7 +239,7 @@ impl WindowsDnsCollector {
         }
         // 停止后不得残留同名会话（残留会让下次启动拿到孤儿会话）。
         if session_exists_named(&self.config.session_name) {
-            result = Err(USPError::Windows(
+            result = Err(AEGIRNError::Windows(
                 "dns ETW session still exists after stop".to_string(),
             ));
         }
@@ -255,13 +255,13 @@ impl WindowsDnsCollector {
                 Ok(Ok(())) => {}
                 Ok(Err(join_error)) => {
                     error!(%join_error, "dns collector dispatcher terminated abnormally");
-                    result = Err(USPError::Internal(
+                    result = Err(AEGIRNError::Internal(
                         "dns collector dispatcher terminated abnormally".to_string(),
                     ));
                 }
                 Err(_) => {
                     error!("dns collector dispatcher drain timed out");
-                    result = Err(USPError::Timeout);
+                    result = Err(AEGIRNError::Timeout);
                 }
             }
         }
@@ -307,22 +307,30 @@ impl WindowsDnsCollector {
     }
 }
 
+impl WindowsDnsCollector {
+    /// 同步健康快照。与 `Module::health` 等价但不含任何 await，
+    /// 供 bootstrap 健康刷新任务在不持 tokio 锁跨 await 的前提下取样。
+    pub fn health_snapshot(&self) -> ModuleHealth {
+        ModuleHealth::new(self.name(), self.health_status()).with_message(self.health_message())
+    }
+}
+
 #[async_trait]
 impl Module for WindowsDnsCollector {
     fn name(&self) -> &'static str {
         "collector-dns"
     }
 
-    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()> {
+    async fn start(&mut self, ctx: &ModuleContext) -> AEGIRNResult<()> {
         self.start_with_device(ctx.device_id).await
     }
 
-    async fn stop(&mut self) -> USPResult<()> {
+    async fn stop(&mut self) -> AEGIRNResult<()> {
         self.stop_collector().await
     }
 
     async fn health(&self) -> ModuleHealth {
-        ModuleHealth::new(self.name(), self.health_status()).with_message(self.health_message())
+        self.health_snapshot()
     }
 }
 
@@ -438,7 +446,7 @@ fn attribute(
     let Some(tracker) = tracker.as_ref() else {
         return ProcessAttribution::Unmatched;
     };
-    let resolution = lock(tracker).resolve_pid(pid, at);
+    let resolution = lock(tracker).resolve_or_adopt(pid, at, crate::paths::process_identity);
     if resolution.mismatched {
         return ProcessAttribution::Mismatch;
     }
@@ -462,7 +470,7 @@ fn lock<T>(mutex: &Arc<Mutex<T>>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn describe(error: &USPError) -> String {
+fn describe(error: &AEGIRNError) -> String {
     format!("{}: {}", error.code(), error)
         .chars()
         .take(300)
@@ -474,7 +482,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use usp_collector_core::{QueryPhase, EVENT_DNS_QUERY_COMPLETE, EVENT_DNS_QUERY_START};
+    use aegirn_collector_core::{QueryPhase, EVENT_DNS_QUERY_COMPLETE, EVENT_DNS_QUERY_START};
 
     struct CountingSink {
         accepted: Arc<AtomicUsize>,
@@ -483,7 +491,7 @@ mod tests {
 
     #[async_trait]
     impl DnsEventSink for CountingSink {
-        async fn submit(&self, event: ResolvedDnsEvent) -> USPResult<SubmitOutcome> {
+        async fn submit(&self, event: ResolvedDnsEvent) -> AEGIRNResult<SubmitOutcome> {
             self.accepted.fetch_add(1, Ordering::SeqCst);
             self.statuses.lock().unwrap().push((
                 event.query.query_name().unwrap_or_default().to_string(),
@@ -551,11 +559,11 @@ mod tests {
         ));
         assert!(matches!(
             bridge.try_offer(event(QueryPhase::Start, 0)),
-            usp_collector_core::BridgeOffer::Accepted
+            aegirn_collector_core::BridgeOffer::Accepted
         ));
         assert!(matches!(
             bridge.try_offer(event(QueryPhase::Complete, 1)),
-            usp_collector_core::BridgeOffer::Accepted
+            aegirn_collector_core::BridgeOffer::Accepted
         ));
         drop(bridge);
         handle.await.unwrap();
@@ -583,7 +591,7 @@ mod tests {
         ));
         assert!(matches!(
             bridge.try_offer(event(QueryPhase::Start, 0)),
-            usp_collector_core::BridgeOffer::Accepted
+            aegirn_collector_core::BridgeOffer::Accepted
         ));
         drop(bridge);
         handle.await.unwrap();

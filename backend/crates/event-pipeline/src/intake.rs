@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use usp_event_model::UnifiedEvent;
+use aegirn_event_model::UnifiedEvent;
 
 use crate::backpressure::{DropAudit, DropTotals, SendOutcome};
 use crate::isolation::{CollectorLane, LaneProducer};
@@ -101,8 +101,8 @@ mod tests {
     use crate::backpressure::BackpressureConfig;
     use crate::isolation::{IsolationConfig, LaneSet};
     use chrono::Utc;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity};
 
     fn event() -> UnifiedEvent {
         UnifiedEvent::new(
@@ -117,7 +117,8 @@ mod tests {
 
     #[tokio::test]
     async fn lane_intake_exposes_its_own_lane_and_counters() {
-        let lanes = LaneSet::new(IsolationConfig::default(), BackpressureConfig::default()).unwrap();
+        let lanes =
+            LaneSet::new(IsolationConfig::default(), BackpressureConfig::default()).unwrap();
         let intake: Intake = lanes.producer(CollectorLane::Network).into();
         assert_eq!(intake.lane(), Some(CollectorLane::Network));
         assert_eq!(intake.label(), "network");
@@ -140,8 +141,8 @@ mod tests {
         async fn consume(
             &self,
             _event: UnifiedEvent,
-        ) -> usp_app_common::USPResult<usp_event_model::ConsumeOutcome> {
-            Ok(usp_event_model::ConsumeOutcome::Success)
+        ) -> aegirn_app_common::AEGIRNResult<aegirn_event_model::ConsumeOutcome> {
+            Ok(aegirn_event_model::ConsumeOutcome::Success)
         }
     }
 

@@ -6,7 +6,7 @@
 //!
 //! 受控触发：仅查询 localhost（系统自带 Resolve-DnsName / nslookup / ping），不抓包、不解密、不阻断。
 //!
-//! 运行：`cargo run -p usp-collector-windows --example m3_dns_probe`
+//! 运行：`cargo run -p aegirn-collector-windows --example m3_dns_probe`
 //! 前置：管理员或 LocalSystem（实时 ETW 会话）。
 
 use std::ffi::c_void;
@@ -342,7 +342,7 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn main() {
-    let session_name = format!("USP-M3DnsProbe-{}", std::process::id());
+    let session_name = format!("AEGIRN-M3DnsProbe-{}", std::process::id());
     let name = wide(&session_name);
     let context = Ctx::new();
 
@@ -368,10 +368,10 @@ fn main() {
 
         let provider = GUID::from_u128(DNS_CLIENT_PROVIDER);
         // 默认全掩码订阅，记录中实际 keyword 会被打印；
-        // 可用 USP_M3_KEYWORDS=<hex> 覆盖以实测关键字过滤行为。
-        let keywords = match std::env::var("USP_M3_KEYWORDS") {
+        // 可用 AEGIRN_M3_KEYWORDS=<hex> 覆盖以实测关键字过滤行为。
+        let keywords = match std::env::var("AEGIRN_M3_KEYWORDS") {
             Ok(text) => u64::from_str_radix(text.trim_start_matches("0x"), 16)
-                .unwrap_or_else(|_| panic!("invalid USP_M3_KEYWORDS: {text}")),
+                .unwrap_or_else(|_| panic!("invalid AEGIRN_M3_KEYWORDS: {text}")),
             Err(_) => u64::MAX,
         };
         let enable_code = EnableTraceEx2(

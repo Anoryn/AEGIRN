@@ -3,25 +3,27 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
-use usp_app_api::{serve, AppState, ServerHandle};
-use usp_app_common::{DeviceId, USPError, USPResult};
-use usp_app_core::{Module, ModuleHealth};
-use usp_auth::{generate_token, TokenVerifier};
-use usp_collector_core::{
+use tracing::{debug, error, info, warn};
+use aegirn_app_api::{serve, AppState, ServerHandle};
+use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_app_core::{Module, ModuleHealth};
+use aegirn_auth::{generate_token, TokenVerifier};
+use aegirn_collector_core::{
     DnsEventNormalizer, DnsPipelineEventSink, FileEventNormalizer, FilePipelineEventSink,
     NetworkEventNormalizer, NetworkPipelineEventSink, PipelineEventSink, ProcessEventNormalizer,
 };
-use usp_event_pipeline::CollectorLane;
-use usp_collector_windows::{
+use aegirn_event_pipeline::CollectorLane;
+use aegirn_collector_windows::{
     WindowsDnsCollector, WindowsFileCollector, WindowsNetworkCollector, WindowsProcessCollector,
 };
-use usp_config::{
+use aegirn_config::{
     config_path_from_env, ensure_storage_dir, load_from_path, load_or_create_device_id,
     write_default_template, AppConfig, ResolvedPaths,
 };
-use usp_diagnostics::{init_tracing, HealthAggregator, HealthStatus, TracingGuard};
-use usp_storage::Database;
+use aegirn_diagnostics::{
+    init_service_tracing, init_tracing, HealthAggregator, HealthStatus, TracingGuard,
+};
+use aegirn_storage::Database;
 
 use crate::monitoring::RuntimeMonitor;
 
@@ -54,7 +56,7 @@ pub struct Runtime {
 }
 
 /// 启动顺序：配置 → 日志 → 令牌 → 数据库 → 健康注册 → API。
-pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
+pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     let config_path = config_path_from_env();
 
     if !config_path.exists() {
@@ -62,7 +64,7 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
             write_default_template(&config_path)?;
             info!(path = %config_path.display(), "default config template created");
         } else {
-            return Err(USPError::Config(format!(
+            return Err(AEGIRNError::Config(format!(
                 "config file not found: {}",
                 config_path.display()
             )));
@@ -76,20 +78,52 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
     ensure_storage_dir(&paths.log_dir, "logging")?;
     ensure_storage_dir(&paths.wal_dir, "wal")?;
 
-    let tracing_guard = init_tracing(&paths.log_dir, &config.logging.level, config.logging.json_format)?;
+    // 控制台模式：按天滚动 + 非阻塞（交互式排障优先）。
+    // 服务模式：固定文件名 + 同步写入（无控制台，必须保证日志完整落盘）。
+    let tracing_guard = if console_mode {
+        init_tracing(
+            &paths.log_dir,
+            &config.logging.level,
+            config.logging.json_format,
+        )?
+    } else {
+        init_service_tracing(
+            &paths.log_dir,
+            &config.logging.level,
+            config.logging.json_format,
+        )?
+    };
 
-    info!(
+    info!("AEGIRN core service bootstrap started");
+    // 绝对路径仅 debug 级记录：普通控制台用户不需要刷这些路径，排查时调低级别即可。
+    debug!(
         config = %config_path.display(),
         data_root = %paths.data_root.display(),
         wal_dir = %paths.wal_dir.display(),
         log_dir = %paths.log_dir.display(),
-        "USP core service bootstrap started"
+        "resolved service paths"
     );
+    // 统一路径策略：项目运行数据落在系统盘时明确报警（不静默）。
+    // 这里选择「报警 + 继续运行」：运行数据目录由配置/环境变量决定，
+    // 直接拒绝启动会把已有的 C 盘部署变成不可用；但对**可安全阻止**的写入
+    // （构建与测试临时目录）已在 `.cargo/config.toml` 与脚本层于写入前阻止。
+    let violations = aegirn_config::paths::system_drive_violations(&paths);
+    if !violations.is_empty() {
+        let detail = violations.join("; ");
+        warn!(
+            violations = %detail,
+            "AEGIRN project data root resolves to the system drive; set paths.data_root or AEGIRN_DATA_DIR to a data drive"
+        );
+        eprintln!(
+            "AEGIRN path policy warning: project data is written to the system drive -> {detail}"
+        );
+    }
 
     let token = std::env::var(&config.server.token_env).unwrap_or_else(|_| {
         if console_mode {
             let generated = generate_token();
-            info!(token = %generated, "generated development token (console mode only)");
+            // 令牌绝不写入日志，只记录已生成。
+            info!("generated development token (console mode only)");
             generated
         } else {
             String::new()
@@ -97,7 +131,12 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
     });
 
     if token.is_empty() {
-        return Err(USPError::Config(format!(
+        // 服务模式没有控制台：先把原因写进服务日志，再由服务层记录致命错误并退出。
+        error!(
+            token_env = %config.server.token_env,
+            "API token is not configured for the Windows service"
+        );
+        return Err(AEGIRNError::Config(format!(
             "environment variable {} must be set in service mode",
             config.server.token_env
         )));
@@ -117,7 +156,7 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
             )
             .await?;
             if config.database.migrate_on_start {
-                usp_storage::run_migrations(&db).await?;
+                aegirn_storage::run_migrations(&db).await?;
             }
             db.health_check().await?;
             health.update(ModuleHealth::healthy("storage"))?;
@@ -142,7 +181,7 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         verifier,
         health.clone(),
         database.clone(),
-        usp_auth::Role::Administrator,
+        aegirn_auth::Role::Administrator,
         Duration::from_millis(config.server.request_timeout_ms),
     );
 
@@ -196,7 +235,7 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
                 )?;
                 if config.collector.required {
                     monitor.shutdown().await;
-                    return Err(USPError::Pipeline(
+                    return Err(AEGIRNError::Pipeline(
                         "event pipeline unavailable while collector.required=true".to_string(),
                     ));
                 }
@@ -270,7 +309,7 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
                 )?;
                 if config.file_collector.required {
                     monitor.shutdown().await;
-                    return Err(USPError::Pipeline(
+                    return Err(AEGIRNError::Pipeline(
                         "event pipeline unavailable while file_collector.required=true".to_string(),
                     ));
                 }
@@ -283,7 +322,7 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
         )?;
     }
 
-    // 网络连接采集器（阶段 3 / M3-A）。独立 ETW 会话（`USP-NetworkCollector`）与独立有界
+    // 网络连接采集器（阶段 3 / M3-A）。独立 ETW 会话（`AEGIRN-NetworkCollector`）与独立有界
     // 队列，与进程/文件采集器互不挤占；共享同一份实例追踪表以保证归因一致。
     // 启动失败默认降级：网络采集不可用不应让整个服务不可用。
     let mut network_collector: Option<Arc<Mutex<WindowsNetworkCollector>>> = None;
@@ -334,7 +373,7 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
                 )?;
                 if config.network_collector.required {
                     monitor.shutdown().await;
-                    return Err(USPError::Pipeline(
+                    return Err(AEGIRNError::Pipeline(
                         "event pipeline unavailable while network_collector.required=true"
                             .to_string(),
                     ));
@@ -397,7 +436,7 @@ pub async fn bootstrap(console_mode: bool) -> USPResult<Runtime> {
                 )?;
                 if config.dns_collector.required {
                     monitor.shutdown().await;
-                    return Err(USPError::Pipeline(
+                    return Err(AEGIRNError::Pipeline(
                         "event pipeline unavailable while dns_collector.required=true".to_string(),
                     ));
                 }
@@ -471,7 +510,7 @@ impl Runtime {
             if let Err(error) = guard.stop_collector().await {
                 error!(code = error.code(), "network collector failed to stop cleanly");
             }
-            let health = guard.health().await;
+            let health = guard.health_snapshot();
             if let Err(error) = self.health.update(health) {
                 warn!(code = error.code(), "network collector health update failed during shutdown");
             }
@@ -481,7 +520,7 @@ impl Runtime {
             if let Err(error) = guard.stop_collector().await {
                 error!(code = error.code(), "dns collector failed to stop cleanly");
             }
-            let health = guard.health().await;
+            let health = guard.health_snapshot();
             if let Err(error) = self.health.update(health) {
                 warn!(code = error.code(), "dns collector health update failed during shutdown");
             }
@@ -492,7 +531,7 @@ impl Runtime {
             if let Err(error) = guard.stop_collector().await {
                 error!(code = error.code(), "file collector failed to stop cleanly");
             }
-            let health = guard.health().await;
+            let health = guard.health_snapshot();
             if let Err(error) = self.health.update(health) {
                 warn!(code = error.code(), "file collector health update failed during shutdown");
             }
@@ -502,7 +541,7 @@ impl Runtime {
             if let Err(error) = guard.stop_collector().await {
                 error!(code = error.code(), "process collector failed to stop cleanly");
             }
-            let health = guard.health().await;
+            let health = guard.health_snapshot();
             if let Err(error) = self.health.update(health) {
                 warn!(code = error.code(), "collector health update failed during shutdown");
             }
@@ -514,7 +553,7 @@ impl Runtime {
         }
         info!(
             device_id = %self.device_id,
-            "USP core service stopped gracefully"
+            "AEGIRN core service stopped gracefully"
         );
     }
 }
@@ -530,9 +569,10 @@ fn spawn_file_collector_health(
         timer.tick().await;
         loop {
             timer.tick().await;
+            // 锁内只调用同步快照（不跨 await），出锁后再更新健康聚合，避免持锁跨 await 死锁。
             let snapshot = {
                 let guard = collector.lock().await;
-                guard.health().await
+                guard.health_snapshot()
             };
             if let Err(error) = health.update(snapshot) {
                 warn!(code = error.code(), "file collector health refresh failed");
@@ -553,9 +593,10 @@ fn spawn_network_collector_health(
         timer.tick().await;
         loop {
             timer.tick().await;
+            // 锁内只调用同步快照（不跨 await），出锁后再更新健康聚合，避免持锁跨 await 死锁。
             let snapshot = {
                 let guard = collector.lock().await;
-                guard.health().await
+                guard.health_snapshot()
             };
             if let Err(error) = health.update(snapshot) {
                 warn!(code = error.code(), "network collector health refresh failed");
@@ -576,9 +617,10 @@ fn spawn_dns_collector_health(
         timer.tick().await;
         loop {
             timer.tick().await;
+            // 锁内只调用同步快照（不跨 await），出锁后再更新健康聚合，避免持锁跨 await 死锁。
             let snapshot = {
                 let guard = collector.lock().await;
-                guard.health().await
+                guard.health_snapshot()
             };
             if let Err(error) = health.update(snapshot) {
                 warn!(code = error.code(), "dns collector health refresh failed");
@@ -593,7 +635,7 @@ fn spawn_dns_collector_health(
 async fn shared_tracker(
     collector: &Option<Arc<Mutex<WindowsProcessCollector>>>,
     label: &str,
-) -> Option<Arc<std::sync::Mutex<usp_collector_core::InstanceTracker>>> {
+) -> Option<Arc<std::sync::Mutex<aegirn_collector_core::InstanceTracker>>> {
     match collector.as_ref() {
         Some(shared) => {
             let guard = shared.lock().await;
@@ -619,9 +661,10 @@ fn spawn_collector_health(
         timer.tick().await;
         loop {
             timer.tick().await;
+            // 锁内只调用同步快照（不跨 await），出锁后再更新健康聚合，避免持锁跨 await 死锁。
             let snapshot = {
                 let guard = collector.lock().await;
-                guard.health().await
+                guard.health_snapshot()
             };
             if let Err(error) = health.update(snapshot) {
                 warn!(code = error.code(), "collector health refresh failed");

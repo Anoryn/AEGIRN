@@ -1,4 +1,45 @@
-const API_BASE = import.meta.env.VITE_USP_API_BASE ?? 'http://127.0.0.1:8787';
+const API_BASE = import.meta.env.VITE_AEGIRN_API_BASE ?? 'http://127.0.0.1:8787';
+
+// ---- 全局请求并发闸门 ----
+// Dashboard 等页面挂载多张卡片时会同时发出大量 fetch，造成瞬时惊群。
+// 这里把同时在途的请求数限制为 MAX_CONCURRENT_FETCHES，超出的按 FIFO 排队，
+// 使前端加载平缓；请求失败/中断不占坑（finally 释放）。
+const MAX_CONCURRENT_FETCHES = 3;
+let inFlight = 0;
+const waiters: Array<() => void> = [];
+
+/** 申请并发槽位；队列满时排队等待前序请求释放。 */
+function acquireSlot(): Promise<void> {
+  return new Promise((resolve) => {
+    if (inFlight < MAX_CONCURRENT_FETCHES) {
+      inFlight += 1;
+      resolve();
+    } else {
+      // resolve 本身即"已获得槽位"：releaseSlot 移交时直接调用它。
+      waiters.push(resolve);
+    }
+  });
+}
+
+/** 释放并发槽位并移交给下一个排队请求（若有）。 */
+function releaseSlot(): void {
+  inFlight -= 1;
+  const next = waiters.shift();
+  if (next) {
+    inFlight += 1;
+    next();
+  }
+}
+
+/** 受并发闸门约束的 fetch。中断信号原样透传给 fetch。 */
+async function throttledFetch(input: string, init: RequestInit): Promise<Response> {
+  await acquireSlot();
+  try {
+    return await fetch(input, init);
+  } finally {
+    releaseSlot();
+  }
+}
 
 function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -14,7 +55,7 @@ async function resolveToken(): Promise<string | undefined> {
       return undefined;
     }
   }
-  return import.meta.env.VITE_USP_API_TOKEN;
+  return import.meta.env.VITE_AEGIRN_API_TOKEN;
 }
 
 export class ApiError extends Error {
@@ -41,7 +82,7 @@ export async function apiGet<T>(path: string): Promise<T> {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const response = await fetch(`${API_BASE}${path}`, { headers });
+  const response = await throttledFetch(`${API_BASE}${path}`, { headers });
   const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
 
   if (!response.ok) {
@@ -60,10 +101,10 @@ export async function apiGetSignal<T>(path: string, signal: AbortSignal): Promis
   const token = await resolveToken();
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
-  // The service allows one event query at a time. Independently loaded panels share that slot.
-  for (const delay of [150, 350, 700, 0]) {
+  // 最多 2 次重试，指数退避（300ms / 900ms），避免多面板同时 503 时的惊群重试。
+  for (const delay of [300, 900, 0]) {
     signal.throwIfAborted();
-    const response = await fetch(`${API_BASE}${path}`, { headers, signal });
+    const response = await throttledFetch(`${API_BASE}${path}`, { headers, signal });
     const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
     if (response.ok) return body as T;
     if (response.status === 503 && body.code === 'E_QUERY_BUSY' && delay) {
@@ -80,10 +121,11 @@ function waitForQuerySlot(delay: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     function abort() {
-      window.clearTimeout(timer);
+      globalThis.clearTimeout(timer);
       reject(signal.reason);
     }
-    const timer = window.setTimeout(() => {
+    // globalThis 兼容浏览器与 node 测试环境。
+    const timer = globalThis.setTimeout(() => {
       signal.removeEventListener('abort', abort);
       resolve();
     }, delay);

@@ -5,9 +5,9 @@
 //! 记为成功）。
 
 use async_trait::async_trait;
-use usp_app_common::USPResult;
-use usp_event_pipeline::backpressure::SendOutcome;
-use usp_event_pipeline::{EventProducer, Intake};
+use aegirn_app_common::AEGIRNResult;
+use aegirn_event_pipeline::backpressure::SendOutcome;
+use aegirn_event_pipeline::{EventProducer, Intake};
 
 use crate::normalize::ProcessEventNormalizer;
 use crate::sink::{ResolvedEvent, ResolvedEventSink, SubmitOutcome};
@@ -53,13 +53,13 @@ pub fn map_outcome(outcome: SendOutcome) -> SubmitOutcome {
 
 #[async_trait]
 impl ResolvedEventSink for PipelineEventSink {
-    async fn submit(&self, event: ResolvedEvent) -> USPResult<SubmitOutcome> {
+    async fn submit(&self, event: ResolvedEvent) -> AEGIRNResult<SubmitOutcome> {
         let unified = self.normalizer.build(&event)?;
         Ok(map_outcome(self.intake.send(unified).await))
     }
 
     fn name(&self) -> &'static str {
-        "usp-event-pipeline"
+        "aegirn-event-pipeline"
     }
 }
 
@@ -70,9 +70,9 @@ mod tests {
     use std::time::Duration;
 
     use chrono::{TimeZone, Utc};
-    use usp_app_common::{DeviceId, InstanceId};
-    use usp_event_model::{ConsumeOutcome, EventSink, ProcessPayload, UnifiedEvent};
-    use usp_event_pipeline::{PipelineConfig, PipelineManager};
+    use aegirn_app_common::{DeviceId, InstanceId};
+    use aegirn_event_model::{ConsumeOutcome, EventSink, ProcessPayload, UnifiedEvent};
+    use aegirn_event_pipeline::{PipelineConfig, PipelineManager};
 
     use crate::event::{fields, ProcessEventKind, RawProcessEvent};
     use crate::instance::LiveInstance;
@@ -84,7 +84,7 @@ mod tests {
 
     #[async_trait]
     impl EventSink for Collector {
-        async fn consume(&self, _event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+        async fn consume(&self, _event: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
             Ok(ConsumeOutcome::Success)
         }
     }
@@ -95,7 +95,7 @@ mod tests {
 
     #[async_trait]
     impl EventSink for Counting {
-        async fn consume(&self, _event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+        async fn consume(&self, _event: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
             self.count.fetch_add(1, Ordering::SeqCst);
             Ok(ConsumeOutcome::Success)
         }
@@ -113,7 +113,7 @@ mod tests {
             user_sid: None,
             user_name: None,
             session_id: None,
-            correlation: usp_app_common::CorrelationId::new(),
+            correlation: aegirn_app_common::CorrelationId::new(),
         };
         ResolvedEvent {
             kind: ProcessEventKind::Start,
@@ -172,7 +172,7 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(count.load(Ordering::SeqCst), 10);
-        assert_eq!(sink.name(), "usp-event-pipeline");
+        assert_eq!(sink.name(), "aegirn-event-pipeline");
         manager.shutdown().await.unwrap();
     }
 
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn outcomes_are_mapped_one_to_one() {
-        use usp_event_pipeline::backpressure::DropReason;
+        use aegirn_event_pipeline::backpressure::DropReason;
         assert_eq!(map_outcome(SendOutcome::Accepted), SubmitOutcome::Accepted);
         assert_eq!(
             map_outcome(SendOutcome::Dropped {

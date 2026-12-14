@@ -5,16 +5,16 @@
 //!   1. 逐条 append（`FlushPolicy::EveryRecord`，与生产配置一致）；
 //!   2. 500 条一批 append。
 //!
-//! 运行：`cargo run -p usp-storage --example m4_wal_batch_probe`
+//! 运行：`cargo run -p aegirn-storage --example m4_wal_batch_probe`
 //!
 //! 测试产物：临时目录由 `tempfile` 创建，退出时自动删除；不触碰 `var/wal` 与业务数据。
 
 use std::time::Instant;
 
 use chrono::Utc;
-use usp_app_common::{DeviceId, USPResult};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_storage::wal::{FlushPolicy, WalConfig, WalManager};
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_storage::wal::{FlushPolicy, WalConfig, WalManager};
 
 fn event(seq: u64) -> UnifiedEvent {
     let mut event = UnifiedEvent::new(
@@ -39,7 +39,7 @@ fn config(dir: std::path::PathBuf) -> WalConfig {
 }
 
 #[tokio::main]
-async fn main() -> USPResult<()> {
+async fn main() -> AEGIRNResult<()> {
     const TOTAL: u64 = 4_000;
     const BATCH: usize = 500;
 

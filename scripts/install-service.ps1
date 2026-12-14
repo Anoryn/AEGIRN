@@ -4,9 +4,9 @@
 
 $ErrorActionPreference = 'Stop'
 
-$ServiceName = 'USPCoreService'
+$ServiceName = 'AegirnService'
 $DisplayName = 'AEGIRN Core Service'
-$BinaryPath = Join-Path $PSScriptRoot '..\backend\target\debug\usp-service.exe'
+$BinaryPath = Join-Path $PSScriptRoot '..\backend\target\release\aegirn-service.exe'
 
 Write-Host "=== AEGIRN core service installer ===" -ForegroundColor Cyan
 
@@ -22,7 +22,7 @@ Write-Host "[OK] Administrator privileges confirmed" -ForegroundColor Green
 
 # 2. Check binary exists
 if (-not (Test-Path $BinaryPath)) {
-    Write-Error "Service binary not found: $BinaryPath. Run 'cargo build -p usp-app' first."
+    Write-Error "Service binary not found: $BinaryPath. Run 'cargo build -p aegirn-app --release' first."
     exit 1
 }
 $BinaryPath = (Resolve-Path $BinaryPath).Path
@@ -78,7 +78,8 @@ try {
         Write-Host "[OK] API is up (401 = token required, expected without header)" -ForegroundColor Green
     } else {
         Write-Warning "API check failed: $($_.Exception.Message)"
-        Write-Host "NOTE: In service mode, USP_API_TOKEN environment variable must be set." -ForegroundColor Yellow
+        Write-Host "NOTE: In service mode the bootstrap file %ProgramData%\AEGIRN Security\service.env must exist." -ForegroundColor Yellow
+        Write-Host "      Run configure-service-env.ps1 (or scripts\dev-desktop.cmd) to create it." -ForegroundColor Yellow
     }
 }
 

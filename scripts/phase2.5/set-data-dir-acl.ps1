@@ -1,9 +1,9 @@
-# Creates the USP data directory and applies the minimum required ACL.
+# Creates the AEGIRN data directory and applies the minimum required ACL.
 # Usage (elevated PowerShell):
-#   .\set-data-dir-acl.ps1 [-Root 'C:\ProgramData\Unified Security Platform']
+#   .\set-data-dir-acl.ps1 [-Root 'C:\ProgramData\AEGIRN Security']
 # Grants: SYSTEM full, Administrators full, Users read/execute (no write).
 param(
-    [string]$Root = 'C:\ProgramData\Unified Security Platform'
+    [string]$Root = 'C:\ProgramData\AEGIRN Security'
 )
 
 $ErrorActionPreference = 'Stop'

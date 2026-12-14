@@ -1,7 +1,7 @@
 //! 进程事件标准化：`ResolvedEvent` → `UnifiedEvent`（阶段 3 / M1-C）。
 //!
 //! 设计要点：
-//! - **复用** 既有 `usp_event_model::ProcessPayload`，只填充扩展的可选字段；
+//! - **复用** 既有 `aegirn_event_model::ProcessPayload`，只填充扩展的可选字段；
 //! - 事件 ID 由「设备 + 来源 + 实例 + 动作 + 事件时间」确定性派生，
 //!   因此重复投递、WAL 重放得到同一个 `event_id`，由 `INSERT IGNORE` 幂等吸收；
 //! - 时间统一截断到微秒，与 `DATETIME(6)` 及查询接口的时间校验一致；
@@ -10,8 +10,8 @@
 //!   `correlation_id` 使用进程谱系标识（父链共享），不发明跨谱系语义。
 
 use chrono::{DateTime, Utc};
-use usp_app_common::{DeviceId, InstanceId, USPError, USPResult};
-use usp_event_model::{
+use aegirn_app_common::{DeviceId, InstanceId, AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{
     EventType, ProcessAction, ProcessCollectorMetadata, ProcessPayload, Severity, UnifiedEvent,
 };
 use uuid::Uuid;
@@ -47,7 +47,7 @@ impl ProcessEventNormalizer {
         event_time: DateTime<Utc>,
     ) -> Uuid {
         let name = format!(
-            "usp/process-event/{}/{}/{}/{}/{}",
+            "aegirn/process-event/{}/{}/{}/{}/{}",
             device_id,
             source,
             instance_id,
@@ -58,7 +58,7 @@ impl ProcessEventNormalizer {
     }
 
     /// 构造统一事件。
-    pub fn build(&self, resolved: &ResolvedEvent) -> USPResult<UnifiedEvent> {
+    pub fn build(&self, resolved: &ResolvedEvent) -> AEGIRNResult<UnifiedEvent> {
         let raw = &resolved.raw;
         let live = resolved.live.as_ref();
         let event_time = RawProcessEvent::truncate_to_micros(raw.event_time());
@@ -83,7 +83,7 @@ impl ProcessEventNormalizer {
             self.source,
             Severity::Info,
             serde_json::to_value(&payload).map_err(|error| {
-                USPError::Internal(format!("process payload serialization failed: {error}"))
+                AEGIRNError::Internal(format!("process payload serialization failed: {error}"))
             })?,
         );
         event.event_id = event_id;
@@ -93,9 +93,9 @@ impl ProcessEventNormalizer {
         Ok(event)
     }
 
-    fn payload(&self, resolved: &ResolvedEvent, live: Option<&LiveInstance>) -> USPResult<ProcessPayload> {
+    fn payload(&self, resolved: &ResolvedEvent, live: Option<&LiveInstance>) -> AEGIRNResult<ProcessPayload> {
         if resolved.raw.kind != resolved.kind {
-            return Err(USPError::InvalidInput(
+            return Err(AEGIRNError::InvalidInput(
                 "resolved event kind does not match its raw event".to_string(),
             ));
         }
@@ -203,8 +203,8 @@ fn is_absolute_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use usp_app_common::CorrelationId;
-    use usp_event_model::ProcessPayload;
+    use aegirn_app_common::CorrelationId;
+    use aegirn_event_model::ProcessPayload;
 
     fn instance(pid: u32, created: DateTime<Utc>) -> LiveInstance {
         LiveInstance {

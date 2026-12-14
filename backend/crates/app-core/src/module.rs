@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use usp_app_common::{DeviceId, USPResult};
+use aegirn_app_common::{DeviceId, AEGIRNResult};
 
 /// 模块健康状态。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -59,9 +59,9 @@ pub struct ModuleContext {
 pub trait Module: Send + Sync {
     fn name(&self) -> &'static str;
 
-    async fn start(&mut self, ctx: &ModuleContext) -> USPResult<()>;
+    async fn start(&mut self, ctx: &ModuleContext) -> AEGIRNResult<()>;
 
-    async fn stop(&mut self) -> USPResult<()>;
+    async fn stop(&mut self) -> AEGIRNResult<()>;
 
     async fn health(&self) -> ModuleHealth;
 }
@@ -88,10 +88,10 @@ mod tests {
             fn name(&self) -> &'static str {
                 "dummy"
             }
-            async fn start(&mut self, _ctx: &ModuleContext) -> USPResult<()> {
+            async fn start(&mut self, _ctx: &ModuleContext) -> AEGIRNResult<()> {
                 Ok(())
             }
-            async fn stop(&mut self) -> USPResult<()> {
+            async fn stop(&mut self) -> AEGIRNResult<()> {
                 Ok(())
             }
             async fn health(&self) -> ModuleHealth {

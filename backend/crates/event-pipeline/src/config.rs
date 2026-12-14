@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use usp_app_common::{USPError, USPResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
 use crate::backpressure::BackpressureConfig;
 
@@ -35,32 +35,32 @@ impl Default for PipelineConfig {
 }
 
 impl PipelineConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.queue_capacity == 0 || self.queue_capacity > 10_000_000 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "pipeline.queue_capacity must be in 1..=10000000".to_string(),
             ));
         }
         if self.consumer_count == 0 || self.consumer_count > 64 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "pipeline.consumer_count must be in 1..=64".to_string(),
             ));
         }
         self.backpressure
             .validate()
-            .map_err(|e| USPError::Config(e.to_string()))?;
+            .map_err(|e| AEGIRNError::Config(e.to_string()))?;
         if self.shutdown_timeout_ms < 100 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "pipeline.shutdown_timeout_ms must be >= 100".to_string(),
             ));
         }
         if self.consumer_restart_backoff_ms < 10 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "pipeline.consumer_restart_backoff_ms must be >= 10".to_string(),
             ));
         }
         if self.max_consecutive_failures == 0 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "pipeline.max_consecutive_failures must be > 0".to_string(),
             ));
         }

@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tracing::{error, info};
-use usp_app_common::USPResult;
-use usp_collector_core::{
+use aegirn_app_common::AEGIRNResult;
+use aegirn_collector_core::{
     fields, file_name_of, BridgeOffer, CollectorMetrics, EventBridge, ProcessEventKind,
     RawProcessEvent,
 };
@@ -109,7 +109,7 @@ pub fn probe(session_name: &str) -> ProbeReport {
 pub fn start_process_session(
     params: &SessionParams,
     context: Arc<CallbackContext>,
-) -> USPResult<EtwSession> {
+) -> AEGIRNResult<EtwSession> {
     let providers = [ProviderSpec::new(
         KERNEL_PROCESS_PROVIDER,
         "Microsoft-Windows-Kernel-Process",
@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn probe_runs_without_creating_a_session() {
         // 会话名带随机后缀，确保探测本身不产生任何会话。
-        let name = format!("USP-Probe-{}", std::process::id());
+        let name = format!("AEGIRN-Probe-{}", std::process::id());
         let report = probe(&name);
         assert_eq!(report.session_name, name);
         assert!(!session_exists_named(&name));
@@ -314,8 +314,8 @@ mod tests {
 
     #[test]
     fn probe_reports_the_same_session_name_as_requested() {
-        let report = probe("USP-Probe-Name-Check");
-        assert_eq!(report.session_name, "USP-Probe-Name-Check");
-        assert!(report.message.contains("session=USP-Probe-Name-Check"));
+        let report = probe("AEGIRN-Probe-Name-Check");
+        assert_eq!(report.session_name, "AEGIRN-Probe-Name-Check");
+        assert!(report.message.contains("session=AEGIRN-Probe-Name-Check"));
     }
 }

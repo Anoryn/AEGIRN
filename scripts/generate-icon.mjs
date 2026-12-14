@@ -1,4 +1,4 @@
-// Generate a professional shield-themed icon for the USP desktop app.
+// Generate a professional shield-themed icon for the AEGIRN desktop app.
 // Outputs a multi-size ICO (for Tauri/Windows) and a PNG preview.
 // Pure Node.js, no external dependencies.
 import { writeFileSync, mkdirSync } from 'node:fs';

@@ -35,6 +35,8 @@ pub struct FileCollectorMetrics {
     pub sink_errors: AtomicU64,
     /// 按配置主动跳过的高频 `Read`/`Write` 事件数（有意过滤，不计为丢失）。
     pub read_write_skipped: AtomicU64,
+    /// 路径命中黑名单被丢弃的事件数（有意过滤，不计为丢失）。
+    pub path_filtered: AtomicU64,
 }
 
 impl FileCollectorMetrics {
@@ -62,6 +64,7 @@ impl FileCollectorMetrics {
             pipeline_closed: self.pipeline_closed.load(Relaxed),
             sink_errors: self.sink_errors.load(Relaxed),
             read_write_skipped: self.read_write_skipped.load(Relaxed),
+            path_filtered: self.path_filtered.load(Relaxed),
             path_cache: cache,
         }
     }
@@ -84,6 +87,8 @@ pub struct FileMetricsSnapshot {
     pub sink_errors: u64,
     /// 按配置主动跳过的高频 `Read`/`Write` 事件数（有意过滤，不计为丢失）。
     pub read_write_skipped: u64,
+    /// 路径命中黑名单被丢弃的事件数（有意过滤，不计为丢失）。
+    pub path_filtered: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_cache: Option<PathCacheStats>,
 }
@@ -103,7 +108,7 @@ impl FileMetricsSnapshot {
     /// 供健康消息使用的紧凑描述（不含路径等敏感内容）。
     pub fn summary(&self) -> String {
         format!(
-            "decoded={} submitted={} etw_lost={} bridge_dropped={} pipeline_dropped={} invalid={} decode_failed={} path_unresolved={} process_unmatched={} read_write_skipped={}",
+            "decoded={} submitted={} etw_lost={} bridge_dropped={} pipeline_dropped={} invalid={} decode_failed={} path_unresolved={} process_unmatched={} read_write_skipped={} path_filtered={}",
             self.decoded,
             self.submitted,
             self.etw_events_lost,
@@ -113,7 +118,8 @@ impl FileMetricsSnapshot {
             self.decode_failures,
             self.path_unresolved,
             self.process_unmatched,
-            self.read_write_skipped
+            self.read_write_skipped,
+            self.path_filtered
         )
     }
 }

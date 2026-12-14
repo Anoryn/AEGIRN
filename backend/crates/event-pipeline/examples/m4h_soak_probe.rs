@@ -10,8 +10,8 @@
 //!
 //! ## 运行
 //! ```text
-//! cargo build -p usp-event-pipeline --example m4h_soak_probe
-//! cargo run   -p usp-event-pipeline --example m4h_soak_probe -- \
+//! cargo build -p aegirn-event-pipeline --example m4h_soak_probe
+//! cargo run   -p aegirn-event-pipeline --example m4h_soak_probe -- \
 //!     --duration-secs 15 --rate 200 --burst-count 12000 --burst-interval-secs 5
 //! ```
 //! 参数：`--duration-secs N`（产出窗口秒数，默认 15）、`--rate N`（每 lane 每秒事件数，默认 200）、
@@ -27,10 +27,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use usp_app_common::{DeviceId, USPResult};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::backpressure::DropReason;
-use usp_event_pipeline::{
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::backpressure::DropReason;
+use aegirn_event_pipeline::{
     BatchEventSink, BatchPersistOutcome, CollectorLane, EventPreprocessor, IsolatedPipeline,
     IsolationConfig, LaneConfig, LaneProducer, PipelineView, QueueFullPolicy, SchedulerConfig,
     SchedulerMetrics, StagedBatch,
@@ -190,7 +190,7 @@ struct MemorySink {
 
 #[async_trait]
 impl BatchEventSink for MemorySink {
-    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+    async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
         Ok(StagedBatch {
             first_sequence: 1,
             last_sequence: events.len() as u64,
@@ -202,7 +202,7 @@ impl BatchEventSink for MemorySink {
         &self,
         staged: &StagedBatch,
         _events: &[UnifiedEvent],
-    ) -> USPResult<BatchPersistOutcome> {
+    ) -> AEGIRNResult<BatchPersistOutcome> {
         // 合成下游成本：只用于形成可测背压，不是真实 WAL/MySQL 写入耗时。
         if !self.per_event_cost.is_zero() {
             tokio::time::sleep(self.per_event_cost * staged.events as u32).await;
@@ -226,7 +226,7 @@ struct PassThrough;
 
 #[async_trait]
 impl EventPreprocessor for PassThrough {
-    async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+    async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>> {
         Ok(Some(event))
     }
     fn name(&self) -> &'static str {
@@ -250,8 +250,8 @@ struct LaneStats {
 }
 
 impl LaneStats {
-    fn record(&self, outcome: usp_event_pipeline::backpressure::SendOutcome) {
-        use usp_event_pipeline::backpressure::SendOutcome;
+    fn record(&self, outcome: aegirn_event_pipeline::backpressure::SendOutcome) {
+        use aegirn_event_pipeline::backpressure::SendOutcome;
         match outcome {
             SendOutcome::Accepted => {
                 self.accepted.fetch_add(1, Ordering::Relaxed);
@@ -439,10 +439,21 @@ fn probe_config() -> IsolationConfig {
             max_retry_backoff_ms: 20,
             shutdown_timeout_ms: 30_000,
         },
+        // M4 调度语义测试：关闭检测，保持批次/序号断言与既有口径一致。
+        detection: aegirn_event_pipeline::isolation::DetectionConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        // 浸泡探针只压调度/吞吐：行为关联会引入额外状态与告警，会改变批次构成，
+        // 因此显式关闭（字段缺失曾导致本 example 编译失败）。
+        behavior: aegirn_event_pipeline::isolation::BehaviorStageConfig {
+            enabled: false,
+            ..Default::default()
+        },
     }
 }
 
-fn fmt_latency(snapshot: Option<&usp_app_common::metrics::LatencySnapshot>) -> String {
+fn fmt_latency(snapshot: Option<&aegirn_app_common::metrics::LatencySnapshot>) -> String {
     match snapshot {
         Some(l) => format!(
             "n={} p50={}us p95={}us p99={}us max={}us",
@@ -613,7 +624,10 @@ async fn main() {
         stats.iter().map(|s| s.dropped_high.load(Ordering::Relaxed)).sum::<u64>(),
         stats.iter().map(|s| s.dropped_queue_full_unprotected.load(Ordering::Relaxed)).sum::<u64>()
     );
-    println!("  调度阶段等待: batch_wait={} ; 各 lane 从入队到提交延迟见下", fmt_latency(final_metrics.batch_wait.as_ref()));
+    println!(
+        "  调度阶段等待: batch_wait={} ; 各 lane 从入队到提交延迟见下",
+        fmt_latency(final_metrics.batch_wait.as_ref())
+    );
     println!("  WAL 写入: 未参与（内存 sink，无 WAL 目录，无 WAL 写入量/Ack 数据）");
     println!("  MySQL 持久化: 未参与（内存 sink，无 MySQL 批次耗时/失败/重试）");
     println!("  WAL 恢复重放: 未执行（本轮未做崩溃/恢复用例）");
@@ -668,12 +682,11 @@ async fn main() {
     // 分位时刻快照：用于观察长窗口内深度/吞吐是否稳定（非聚合为一个数字）。
     let window = produce_elapsed.as_secs_f64();
     for frac in [0.25_f64, 0.5, 0.75, 1.0] {
-        if let Some(s) = samples
-            .iter()
-            .min_by(|a, b| ((a.t_sec - window * frac).abs())
+        if let Some(s) = samples.iter().min_by(|a, b| {
+            ((a.t_sec - window * frac).abs())
                 .partial_cmp(&(b.t_sec - window * frac).abs())
-                .unwrap_or(std::cmp::Ordering::Equal))
-        {
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) {
             println!(
                 "  t={:.1}s ({:.0}%): depths(P/F/N/D)={}/{}/{}/{} persisted={} batches={} wait_p50/p99={}/{}us",
                 s.t_sec,
@@ -701,12 +714,14 @@ async fn main() {
     };
     println!("  probe cpu_time={cpu_delta}");
     println!("  probe peak_working_set={peak_ws}");
-    println!("  system CPU/memory/disk trend: 未采集（Windows 标准库无便捷接口；未引入额外采集依赖）");
+    println!(
+        "  system CPU/memory/disk trend: 未采集（Windows 标准库无便捷接口；未引入额外采集依赖）"
+    );
 
     if args.lifecycle {
         println!("\n--- 7. 探针级生命周期（不是服务级停止/启动）---");
         run_lifecycle_probe().await;
-        println!("  说明：以上仅为探针内新建 pipeline 实例的启停；未触碰 usp-service.exe，不属于服务级重启验证。");
+        println!("  说明：以上仅为探针内新建 pipeline 实例的启停；未触碰 aegirn-service.exe，不属于服务级重启验证。");
     }
 
     println!("\n--- 8. 边界声明 ---");

@@ -9,12 +9,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use usp_app_common::{DeviceId, USPResult};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::backpressure::{BackpressureConfig, DropReason, SendOutcome};
-use usp_event_pipeline::{
-    BatchEventSink, BatchPersistOutcome, CollectorLane, EventPreprocessor, IsolationConfig,
-    IsolationHealth, IsolatedPipeline, LaneConfig, LaneSet, SchedulerConfig, StagedBatch,
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::backpressure::{BackpressureConfig, DropReason, SendOutcome};
+use aegirn_event_pipeline::{
+    BatchEventSink, BatchPersistOutcome, CollectorLane, EventPreprocessor, IsolatedPipeline,
+    IsolationConfig, IsolationHealth, LaneConfig, LaneSet, SchedulerConfig, StagedBatch,
 };
 
 const SMALL_CAPACITY: usize = 64;
@@ -26,7 +26,7 @@ struct CountingSink {
 
 #[async_trait]
 impl BatchEventSink for CountingSink {
-    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+    async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
         let count = events.len() as u64;
         Ok(StagedBatch {
             first_sequence: 1,
@@ -39,7 +39,7 @@ impl BatchEventSink for CountingSink {
         &self,
         staged: &StagedBatch,
         events: &[UnifiedEvent],
-    ) -> USPResult<BatchPersistOutcome> {
+    ) -> AEGIRNResult<BatchPersistOutcome> {
         assert_eq!(staged.events, events.len());
         self.persisted
             .fetch_add(events.len() as u64, Ordering::Relaxed);
@@ -59,7 +59,7 @@ struct PassThrough;
 
 #[async_trait]
 impl EventPreprocessor for PassThrough {
-    async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+    async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>> {
         Ok(Some(event))
     }
 
@@ -86,6 +86,12 @@ fn small_config() -> IsolationConfig {
             max_retry_backoff_ms: 20,
             shutdown_timeout_ms: 10_000,
         },
+        // M4 调度语义测试：关闭检测，保持批次/序号断言与既有口径一致。
+        detection: aegirn_event_pipeline::isolation::DetectionConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        behavior: Default::default(),
     }
 }
 
@@ -231,8 +237,12 @@ async fn lane_depths_follow_enqueue_and_scheduler_dequeue() {
     wait_until(|| {
         let metrics = pipeline.metrics();
         pipeline.health().total_depth == 0
-            && metrics.as_ref().is_some_and(|m| m.events_picked == expected_total)
-            && metrics.as_ref().is_some_and(|m| m.events_persisted == expected_total)
+            && metrics
+                .as_ref()
+                .is_some_and(|m| m.events_picked == expected_total)
+            && metrics
+                .as_ref()
+                .is_some_and(|m| m.events_persisted == expected_total)
     })
     .await;
 
@@ -242,8 +252,14 @@ async fn lane_depths_follow_enqueue_and_scheduler_dequeue() {
     assert_health_consistent(&after);
 
     let metrics = pipeline.metrics().unwrap();
-    assert_eq!(metrics.events_picked, expected_depths.iter().sum::<usize>() as u64);
-    assert_eq!(metrics.events_persisted, expected_depths.iter().sum::<usize>() as u64);
+    assert_eq!(
+        metrics.events_picked,
+        expected_depths.iter().sum::<usize>() as u64
+    );
+    assert_eq!(
+        metrics.events_persisted,
+        expected_depths.iter().sum::<usize>() as u64
+    );
     assert_eq!(persisted.load(Ordering::Relaxed), metrics.events_persisted);
 
     pipeline.shutdown().await.unwrap();
@@ -299,7 +315,10 @@ async fn full_lane_drops_and_protection_failures_stay_bounded() {
 
     let after = lanes.health();
     let lane = after.lane(CollectorLane::File).unwrap();
-    assert_eq!(lane.depth, SMALL_CAPACITY, "failed sends must not raise depth");
+    assert_eq!(
+        lane.depth, SMALL_CAPACITY,
+        "failed sends must not raise depth"
+    );
     assert_eq!(lane.capacity, SMALL_CAPACITY);
     assert!(lane.depth <= lane.capacity);
     assert_eq!(lane.enqueued, SMALL_CAPACITY as u64);

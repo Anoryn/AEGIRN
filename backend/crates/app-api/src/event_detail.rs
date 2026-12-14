@@ -6,8 +6,8 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use usp_storage::repositories::EventSummary;
-use usp_storage::EventRepository;
+use aegirn_storage::repositories::EventSummary;
+use aegirn_storage::EventRepository;
 use uuid::Uuid;
 
 use crate::error::{ApiFailure, ErrorCode};
@@ -283,9 +283,9 @@ mod tests {
     use axum::http::StatusCode;
     use chrono::TimeDelta;
     use serde_json::json;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity, UnifiedEvent};
-    use usp_storage::BatchWriter;
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+    use aegirn_storage::BatchWriter;
 
     use crate::events::tests::{database, request, state, test_time, url_encode};
     use crate::routes::build_router;

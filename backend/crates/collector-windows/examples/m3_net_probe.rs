@@ -6,7 +6,7 @@
 //!
 //! 受控触发：仅在本机 127.0.0.1 上监听/连接/回环 UDP，不抓包、不解密、不阻断。
 //!
-//! 运行：`cargo run -p usp-collector-windows --example m3_net_probe`
+//! 运行：`cargo run -p aegirn-collector-windows --example m3_net_probe`
 //! 前置：管理员或 LocalSystem（内核提供程序）。
 
 use std::ffi::c_void;
@@ -352,7 +352,7 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn main() {
-    let session_name = format!("USP-M3NetProbe-{}", std::process::id());
+    let session_name = format!("AEGIRN-M3NetProbe-{}", std::process::id());
     let name = wide(&session_name);
     let context = Ctx::new(std::process::id());
 
@@ -378,10 +378,10 @@ fn main() {
 
         let provider = GUID::from_u128(KERNEL_NETWORK_PROVIDER);
         // 默认全掩码订阅，确保捕获 manifest 未列出的高位 keyword 事件；
-        // 可用 USP_M3_KEYWORDS=<hex> 覆盖以实测最小关键字掩码。
-        let keywords = match std::env::var("USP_M3_KEYWORDS") {
+        // 可用 AEGIRN_M3_KEYWORDS=<hex> 覆盖以实测最小关键字掩码。
+        let keywords = match std::env::var("AEGIRN_M3_KEYWORDS") {
             Ok(text) => u64::from_str_radix(text.trim_start_matches("0x"), 16)
-                .unwrap_or_else(|_| panic!("invalid USP_M3_KEYWORDS: {text}")),
+                .unwrap_or_else(|_| panic!("invalid AEGIRN_M3_KEYWORDS: {text}")),
             Err(_) => u64::MAX,
         };
         let enable_code = EnableTraceEx2(
@@ -483,7 +483,7 @@ fn trigger_loopback() {
                     return;
                 }
             };
-            let _ = stream.write_all(format!("usp-m3-{round}").as_bytes());
+            let _ = stream.write_all(format!("aegirn-m3-{round}").as_bytes());
             let mut buf = [0u8; 64];
             let _ = stream.read(&mut buf);
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -505,7 +505,7 @@ fn trigger_loopback() {
     if let Ok(sender) = UdpSocket::bind("127.0.0.1:0") {
         if let Ok(receiver) = UdpSocket::bind("127.0.0.1:0") {
             let target = receiver.local_addr().unwrap();
-            let _ = sender.send_to(b"usp-m3-udp", target);
+            let _ = sender.send_to(b"aegirn-m3-udp", target);
             let mut buf = [0u8; 64];
             let _ = receiver.recv_from(&mut buf);
         }

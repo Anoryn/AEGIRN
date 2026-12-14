@@ -1,10 +1,20 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$RepoRoot = (Join-Path $PSScriptRoot '..')
+    [string]$RepoRoot
 )
 
 $ErrorActionPreference = 'Stop'
+
+# NOTE: do not use $PSScriptRoot inside a param() default value.
+# Windows PowerShell 5.1 evaluates $PSScriptRoot to an empty string there when
+# the script file uses LF line endings, which this repository enforces through
+# `.gitattributes` (* text=auto eol=lf). Join-Path then throws and the launcher
+# aborts before Tauri ever starts. Resolve the default in the script body instead.
+if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+    $RepoRoot = Join-Path $PSScriptRoot '..'
+}
+
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 $RepoName = Split-Path -Leaf $RepoRoot
 $hasher = [Security.Cryptography.SHA256]::Create()
@@ -17,7 +27,7 @@ finally {
 $RepoHash = [BitConverter]::ToString($repoHashBytes).Replace('-', '').Substring(0, 12).ToLowerInvariant()
 $CacheRoot = Join-Path (Split-Path -Parent $RepoRoot) "$RepoName-cargo-cache-$RepoHash"
 $CachedTarget = Join-Path $CacheRoot 'src-tauri-target'
-$OwnerFile = Join-Path $CacheRoot '.usp-cargo-cache-owner'
+$OwnerFile = Join-Path $CacheRoot '.aegirn-cargo-cache-owner'
 $TargetPath = Join-Path $RepoRoot 'src-tauri\target'
 $OwnerText = "$RepoRoot`n$CachedTarget"
 
@@ -48,7 +58,7 @@ if (Test-Path -LiteralPath $TargetPath) {
         throw 'The external cache path already exists without an ownership record. No files were changed.'
     }
 
-    $busyProcesses = Get-Process cargo, rustc, usp-desktop -ErrorAction SilentlyContinue
+    $busyProcesses = Get-Process cargo, rustc, aegirn-desktop -ErrorAction SilentlyContinue
     if ($busyProcesses) {
         throw 'A Cargo, Rust compiler, or desktop process is running. Close it and retry cache preparation.'
     }

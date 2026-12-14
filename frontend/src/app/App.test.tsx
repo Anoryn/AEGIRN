@@ -66,7 +66,11 @@ function route(url: string): Response {
 
 beforeEach(() => {
   const values = new Map<string, string>();
-  vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value) });
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+  });
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => route(String(input))));
 });
 afterEach(() => {
@@ -75,6 +79,24 @@ afterEach(() => {
 });
 
 describe('App 集成冒烟', () => {
+  it('旧 usp.* 偏好在首次读取时迁移到 aegirn.* 并清理旧键', () => {
+    localStorage.setItem('usp.priority-reminders', 'false');
+    localStorage.setItem('usp.appearance', '"dark"');
+    render(<App />);
+    expect(localStorage.getItem('aegirn.priority-reminders')).toBe('false');
+    expect(localStorage.getItem('aegirn.appearance')).toBe('"dark"');
+    expect(localStorage.getItem('usp.priority-reminders')).toBeNull();
+    expect(localStorage.getItem('usp.appearance')).toBeNull();
+  });
+
+  it('已存在的新键优先，不被旧键覆盖', () => {
+    localStorage.setItem('usp.priority-reminders', 'false');
+    localStorage.setItem('aegirn.priority-reminders', 'true');
+    render(<App />);
+    expect(localStorage.getItem('aegirn.priority-reminders')).toBe('true');
+    expect(localStorage.getItem('usp.priority-reminders')).toBeNull();
+  });
+
   it('五个入口可进入，文件活动请求使用已有文件类型筛选', async () => {
     render(<App />);
     const nav = within(screen.getByRole('navigation', { name: '主导航' }));
@@ -91,7 +113,7 @@ describe('App 集成冒烟', () => {
     fireEvent.click(nav.getByRole('button', { name: /设置/ }));
     expect(screen.getByRole('switch', { name: '首页高风险提示' })).toBeChecked();
     fireEvent.click(screen.getByRole('switch', { name: '首页高风险提示' }));
-    expect(localStorage.getItem('usp.priority-reminders')).toBe('false');
+    expect(localStorage.getItem('aegirn.priority-reminders')).toBe('false');
     fireEvent.click(nav.getByRole('button', { name: /首页/ }));
     expect(screen.getByRole('heading', { name: '安全总览' })).toBeInTheDocument();
   });

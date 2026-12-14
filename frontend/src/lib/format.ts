@@ -1,7 +1,7 @@
 import dayjs from 'dayjs';
 import type { RuntimeStatus } from '../types/api';
 
-/** 严重程度显示口径。数值来自 usp_event_model::Severity，前端不做重排。 */
+/** 严重程度显示口径。数值来自 aegirn_event_model::Severity，前端不做重排。 */
 const SEVERITY_LABELS: Record<number, { label: string; color: string }> = {
   0: { label: '信息', color: 'default' },
   1: { label: '低', color: 'blue' },
@@ -71,7 +71,7 @@ export function shortId(value: string | null | undefined): string {
 }
 
 /**
- * DNS 查询状态四态语义（与 usp_event_model::DnsPayload.query_status 一致）。
+ * DNS 查询状态四态语义（与 aegirn_event_model::DnsPayload.query_status 一致）。
  * 严格区分：timeout 不是 NXDOMAIN；no_records 不是解析成功；未知值原样展示。
  */
 const DNS_STATUS_META: Record<string, { label: string; color: string; hint: string }> = {

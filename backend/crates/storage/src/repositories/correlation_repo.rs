@@ -1,7 +1,7 @@
 //! 阶段 4 / M6 关联查询只读仓储。
 //!
 //! 职责边界：
-//! - 本模块**只做数据取回与结构化投影**，不做证据判定（判定在 `usp-correlation`）。
+//! - 本模块**只做数据取回与结构化投影**，不做证据判定（判定在 `aegirn-correlation`）。
 //! - 所有 SQL 均为只读 `SELECT`，强制带 `event_type` 限定与 `event_time` 窗口，
 //!   以命中 `idx_type_time` / `idx_process` 并触发分区裁剪。
 //! - 所有用户输入经 `.bind()` / `push_bind()` 绑定；唯一拼接进 SQL 的是
@@ -11,7 +11,7 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::{FromRow, MySql, QueryBuilder};
-use usp_app_common::{USPError, USPResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 use uuid::Uuid;
 
 use super::monitor_repo::{check_window, escape_like, printable, valid_cursor};
@@ -34,6 +34,7 @@ pub const MAX_REFERENCED_IDS: usize = 32;
 const TIMELINE_COLUMNS: &str =
     "event_id, event_time, event_type, severity, source, \
      CAST(process_instance_id AS CHAR CHARACTER SET utf8mb4) AS process_instance_id, \
+     CAST(correlation_id AS CHAR CHARACTER SET utf8mb4) AS correlation_id, \
      CAST(CASE \
         WHEN event_type = 'network' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_addr')) \
         WHEN event_type = 'dns' THEN JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name')) \
@@ -78,9 +79,9 @@ pub struct CorrPage {
 }
 
 impl CorrPage {
-    fn validate(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> USPResult<()> {
+    fn validate(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> AEGIRNResult<()> {
         if !(1..=100).contains(&self.limit) {
-            return Err(USPError::InvalidInput(
+            return Err(AEGIRNError::InvalidInput(
                 "page limit must be between 1 and 100".into(),
             ));
         }
@@ -113,6 +114,8 @@ pub struct TimelineRow {
     pub severity: i8,
     pub source: String,
     pub process_instance_id: Option<String>,
+    /// 进程谱系关联标识（与 process/file/network/dns 事件共享），用于跨维度跳转。
+    pub correlation_id: Option<String>,
     pub related_entity: Option<String>,
     /// 事件自身的进程 PID（network/dns/process 载荷均可能携带）。
     pub pid: Option<i64>,
@@ -178,7 +181,7 @@ pub async fn event_facts(
     db: &Database,
     event_id: Uuid,
     event_time: DateTime<Utc>,
-) -> USPResult<Option<EventFactsRow>> {
+) -> AEGIRNResult<Option<EventFactsRow>> {
     sqlx::query_as::<_, EventFactsRow>(&format!(
         "SELECT /*+ MAX_EXECUTION_TIME(4000) */ {EVENT_FACTS_COLUMNS} \
          FROM security_event WHERE event_id = ? AND event_time = ?"
@@ -187,7 +190,7 @@ pub async fn event_facts(
     .bind(event_time)
     .fetch_optional(db.pool())
     .await
-    .map_err(|error| USPError::Database(format!("event facts failed: {error}").into()))
+    .map_err(|error| AEGIRNError::Database(format!("event facts failed: {error}").into()))
 }
 
 /// 单个进程实例的聚合事实。
@@ -199,7 +202,7 @@ pub async fn process_facts(
     instance_id: Uuid,
     window_start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> USPResult<Option<ProcessFactsRow>> {
+) -> AEGIRNResult<Option<ProcessFactsRow>> {
     check_window(window_start, end)?;
     let since = window_start - FACTS_LOOKBACK;
     sqlx::query_as::<_, ProcessFactsRow>(&format!(
@@ -212,7 +215,7 @@ pub async fn process_facts(
     .bind(since)
     .fetch_optional(db.pool())
     .await
-    .map_err(|error| USPError::Database(format!("process facts failed: {error}").into()))
+    .map_err(|error| AEGIRNError::Database(format!("process facts failed: {error}").into()))
 }
 
 /// 默认设备标识。
@@ -220,14 +223,14 @@ pub async fn process_facts(
 /// 优先取 `device_registry` 中最近心跳的设备；该表在只启用部分采集器的部署上可能为空
 /// （实测为空），此时退化为"最近一条事件的 `device_id`"，走 `idx_event_time_id`
 /// 反向单行扫描（毫秒级）。两者都取不到才返回 `None`，由 API 要求显式传参。
-pub async fn latest_device_id(db: &Database) -> USPResult<Option<Uuid>> {
+pub async fn latest_device_id(db: &Database) -> AEGIRNResult<Option<Uuid>> {
     let registered: Option<(String,)> = sqlx::query_as(
         "SELECT CAST(device_id AS CHAR CHARACTER SET utf8mb4) \
          FROM device_registry ORDER BY last_seen DESC LIMIT 1",
     )
     .fetch_optional(db.pool())
     .await
-    .map_err(|error| USPError::Database(format!("latest device failed: {error}").into()))?;
+    .map_err(|error| AEGIRNError::Database(format!("latest device failed: {error}").into()))?;
     if let Some((raw,)) = registered {
         if let Ok(id) = Uuid::parse_str(&raw) {
             return Ok(Some(id));
@@ -240,14 +243,14 @@ pub async fn latest_device_id(db: &Database) -> USPResult<Option<Uuid>> {
     )
     .fetch_optional(db.pool())
     .await
-    .map_err(|error| USPError::Database(format!("latest event device failed: {error}").into()))?;
+    .map_err(|error| AEGIRNError::Database(format!("latest event device failed: {error}").into()))?;
     Ok(fallback.and_then(|(raw,)| Uuid::parse_str(&raw).ok()))
 }
 
 /// 校验批量实例 ID 的规模。空列表合法（表示无需查询），超限则拒绝。
-fn validate_facts_batch(instance_ids: &[Uuid]) -> USPResult<()> {
+fn validate_facts_batch(instance_ids: &[Uuid]) -> AEGIRNResult<()> {
     if instance_ids.len() > MAX_FACTS_BATCH {
-        return Err(USPError::InvalidInput(
+        return Err(AEGIRNError::InvalidInput(
             "too many instance ids in one request".into(),
         ));
     }
@@ -260,7 +263,7 @@ pub async fn process_facts_many(
     instance_ids: &[Uuid],
     window_start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> USPResult<Vec<ProcessFactsRow>> {
+) -> AEGIRNResult<Vec<ProcessFactsRow>> {
     check_window(window_start, end)?;
     validate_facts_batch(instance_ids)?;
     if instance_ids.is_empty() {
@@ -281,7 +284,7 @@ pub async fn process_facts_many(
         .build_query_as::<ProcessFactsRow>()
         .fetch_all(db.pool())
         .await
-        .map_err(|error| USPError::Database(format!("process facts batch failed: {error}").into()))
+        .map_err(|error| AEGIRNError::Database(format!("process facts batch failed: {error}").into()))
 }
 
 /// 同设备、指定 PID 集合的进程实例 ID（轻量投影）。
@@ -298,10 +301,10 @@ pub async fn instance_ids_by_pid(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     limit: u32,
-) -> USPResult<Vec<Uuid>> {
+) -> AEGIRNResult<Vec<Uuid>> {
     check_window(start, end)?;
     if !(1..=5000).contains(&limit) {
-        return Err(USPError::InvalidInput(
+        return Err(AEGIRNError::InvalidInput(
             "instance limit must be 1..=5000".into(),
         ));
     }
@@ -329,13 +332,14 @@ pub async fn instance_ids_by_pid(
     }
     query.push(" LIMIT ").push_bind(i64::from(limit));
 
-    let rows: Vec<(Option<String>,)> = query
-        .build_query_as()
-        .fetch_all(db.pool())
-        .await
-        .map_err(|error| {
-            USPError::Database(format!("instance ids by pid failed: {error}").into())
-        })?;
+    let rows: Vec<(Option<String>,)> =
+        query
+            .build_query_as()
+            .fetch_all(db.pool())
+            .await
+            .map_err(|error| {
+                AEGIRNError::Database(format!("instance ids by pid failed: {error}").into())
+            })?;
     Ok(rows
         .into_iter()
         .filter_map(|(raw,)| raw.and_then(|value| Uuid::parse_str(&value).ok()))
@@ -350,10 +354,10 @@ pub async fn instance_ids_by_parent_pid(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     limit: u32,
-) -> USPResult<Vec<Uuid>> {
+) -> AEGIRNResult<Vec<Uuid>> {
     check_window(start, end)?;
     if !(1..=5000).contains(&limit) {
-        return Err(USPError::InvalidInput(
+        return Err(AEGIRNError::InvalidInput(
             "instance limit must be 1..=5000".into(),
         ));
     }
@@ -373,7 +377,7 @@ pub async fn instance_ids_by_parent_pid(
     .fetch_all(db.pool())
     .await
     .map_err(|error| {
-        USPError::Database(format!("instance ids by parent pid failed: {error}").into())
+        AEGIRNError::Database(format!("instance ids by parent pid failed: {error}").into())
     })?;
     Ok(rows
         .into_iter()
@@ -388,7 +392,7 @@ pub async fn instances_with_pid(
     pid: u32,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> USPResult<Vec<ProcessFactsRow>> {
+) -> AEGIRNResult<Vec<ProcessFactsRow>> {
     let ids = instance_ids_by_pid(db, device_id, &[pid], start, end, 256).await?;
     process_facts_many(db, &ids, start, end).await
 }
@@ -400,7 +404,7 @@ pub async fn instances_with_parent_pid(
     parent_pid: u32,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> USPResult<Vec<ProcessFactsRow>> {
+) -> AEGIRNResult<Vec<ProcessFactsRow>> {
     let ids = instance_ids_by_parent_pid(db, device_id, parent_pid, start, end, 256).await?;
     process_facts_many(db, &ids, start, end).await
 }
@@ -412,7 +416,7 @@ pub async fn instances_for_device(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     limit: u32,
-) -> USPResult<Vec<ProcessFactsRow>> {
+) -> AEGIRNResult<Vec<ProcessFactsRow>> {
     let ids = instance_ids_by_pid(db, device_id, &[], start, end, limit).await?;
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -427,6 +431,56 @@ pub async fn instances_for_device(
 
 const CORRELATABLE_TYPES: &str = "'process', 'network', 'dns', 'alert'";
 
+/// 谱系（`correlation_id`）时间线允许的事件类型 —— **独立白名单**。
+///
+/// 与 [`CORRELATABLE_TYPES`] 刻意分离：实例/告警维度的既有白名单不含 `file`，
+/// 而谱系时间线需要覆盖进程链路上的文件事件。两者语义不同，互不影响。
+pub const CORRELATION_TIMELINE_TYPES: [&str; 5] = ["process", "file", "network", "dns", "alert"];
+
+/// 校验并规范化谱系时间线的事件类型过滤。
+///
+/// `None` 表示不额外收窄（等价于覆盖全部五种类型）。`Some` 时拒绝：空列表、
+/// 空字符串项、重复项、不在白名单内的类型。
+///
+/// 校验严格区分大小写并允许首尾空白（`" dns "` 归一为 `"dns"`），
+/// 避免同义输入产生不同的 SQL 绑定值。
+pub fn normalize_timeline_types(raw: Option<&[String]>) -> AEGIRNResult<Vec<&'static str>> {
+    let Some(items) = raw else {
+        return Ok(CORRELATION_TIMELINE_TYPES.to_vec());
+    };
+    if items.is_empty() {
+        return Err(AEGIRNError::InvalidInput("types must not be empty".into()));
+    }
+    if items.len() > CORRELATION_TIMELINE_TYPES.len() {
+        return Err(AEGIRNError::InvalidInput(
+            "types must contain at most five event types".into(),
+        ));
+    }
+    let mut normalized: Vec<&'static str> = Vec::with_capacity(items.len());
+    for item in items {
+        let candidate = item.trim();
+        if candidate.is_empty() {
+            return Err(AEGIRNError::InvalidInput(
+                "types must not contain empty values".into(),
+            ));
+        }
+        let Some(known) = CORRELATION_TIMELINE_TYPES
+            .iter()
+            .copied()
+            .find(|known| *known == candidate)
+        else {
+            return Err(AEGIRNError::InvalidInput(
+                "types must be one of process, file, network, dns, alert".into(),
+            ));
+        };
+        if normalized.contains(&known) {
+            return Err(AEGIRNError::InvalidInput("types must not repeat".into()));
+        }
+        normalized.push(known);
+    }
+    Ok(normalized)
+}
+
 /// 实例时间线（精确关联 + 可选的 PID 推断关联）。
 ///
 /// `pid_scope` 为 `Some((device_id, pid, lower, upper))` 时，额外并入
@@ -439,7 +493,7 @@ pub async fn instance_timeline(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     page: CorrPage,
-) -> USPResult<Vec<TimelineRow>> {
+) -> AEGIRNResult<Vec<TimelineRow>> {
     check_window(start, end)?;
     page.validate(start, end)?;
     let limit = i64::from(page.limit) + 1;
@@ -466,11 +520,15 @@ pub async fn instance_timeline(
         query
             .push(" UNION ALL SELECT /*+ MAX_EXECUTION_TIME(8000) */ ")
             .push(TIMELINE_COLUMNS)
-            .push(" FROM security_event FORCE INDEX (idx_type_time) \
+            .push(
+                " FROM security_event FORCE INDEX (idx_type_time) \
                    WHERE process_instance_id IS NULL AND event_type IN ('network','dns') \
-                   AND device_id = ")
+                   AND device_id = ",
+            )
             .push_bind(device_id.to_string())
-            .push(" AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) = ")
+            .push(
+                " AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) = ",
+            )
             .push_bind(i64::from(pid))
             .push(" AND event_time >= ")
             .push_bind(lower.max(start))
@@ -486,7 +544,7 @@ pub async fn instance_timeline(
         .build_query_as::<TimelineRow>()
         .fetch_all(db.pool())
         .await
-        .map_err(|error| USPError::Database(format!("instance timeline failed: {error}").into()))
+        .map_err(|error| AEGIRNError::Database(format!("instance timeline failed: {error}").into()))
 }
 
 /// 以 IP 为中心的时间线：命中该 IP 的网络事件 + 响应中含该 IP 的 DNS 查询。
@@ -497,7 +555,7 @@ pub async fn ip_timeline(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     page: CorrPage,
-) -> USPResult<Vec<TimelineRow>> {
+) -> AEGIRNResult<Vec<TimelineRow>> {
     check_window(start, end)?;
     page.validate(start, end)?;
     printable(Some(ip), "ip", 64)?;
@@ -542,7 +600,7 @@ pub async fn ip_timeline(
         .build_query_as::<TimelineRow>()
         .fetch_all(db.pool())
         .await
-        .map_err(|error| USPError::Database(format!("ip timeline failed: {error}").into()))
+        .map_err(|error| AEGIRNError::Database(format!("ip timeline failed: {error}").into()))
 }
 
 /// 以域名（已规范化）为中心的时间线：该域名及其子域的 DNS 查询。
@@ -553,7 +611,7 @@ pub async fn domain_timeline(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     page: CorrPage,
-) -> USPResult<Vec<TimelineRow>> {
+) -> AEGIRNResult<Vec<TimelineRow>> {
     check_window(start, end)?;
     page.validate(start, end)?;
     let name = domain.strip_suffix('.').unwrap_or(domain);
@@ -565,7 +623,7 @@ pub async fn domain_timeline(
             .bytes()
             .any(|byte| !(0x21..=0x7e).contains(&byte) || byte == b'%' || byte == b'\\')
     {
-        return Err(USPError::InvalidInput("invalid domain".into()));
+        return Err(AEGIRNError::InvalidInput("invalid domain".into()));
     }
     let limit = i64::from(page.limit) + 1;
 
@@ -599,7 +657,7 @@ pub async fn domain_timeline(
         .build_query_as::<TimelineRow>()
         .fetch_all(db.pool())
         .await
-        .map_err(|error| USPError::Database(format!("domain timeline failed: {error}").into()))
+        .map_err(|error| AEGIRNError::Database(format!("domain timeline failed: {error}").into()))
 }
 
 /// 以风险事件为中心的时间线：告警自身 + 其 `payload.source_event_ids` 引用的事件。
@@ -612,7 +670,7 @@ pub async fn alert_timeline(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     page: CorrPage,
-) -> USPResult<Vec<TimelineRow>> {
+) -> AEGIRNResult<Vec<TimelineRow>> {
     check_window(start, end)?;
     page.validate(start, end)?;
     let referenced = referenced_event_ids(db, alert_event_id, device_id, start, end).await?;
@@ -662,7 +720,63 @@ pub async fn alert_timeline(
         .build_query_as::<TimelineRow>()
         .fetch_all(db.pool())
         .await
-        .map_err(|error| USPError::Database(format!("alert timeline failed: {error}").into()))
+        .map_err(|error| AEGIRNError::Database(format!("alert timeline failed: {error}").into()))
+}
+
+/// 以 **谱系（`correlation_id`）** 为中心的时间线。
+///
+/// 关联依据是 `security_event.correlation_id` 的**等值匹配**：同一进程谱系内的
+/// 进程、文件、网络、DNS 与告警事件共享该标识，因此一次查询即可回溯整条链路。
+/// 不使用时间近似、不做 PID 推断 —— 未携带 `correlation_id` 的事件一律排除
+/// （`= ?` 对 `NULL` 不成立），这正是谱系隔离的语义要求。
+///
+/// 事件类型取 [`CORRELATION_TIMELINE_TYPES`] 的独立白名单；`types` 为 `None`
+/// 时覆盖全部五类，`Some` 时只保留给定子集（顺序不参与语义，仅决定 `IN` 绑定数）。
+///
+/// 索引：`idx_correlation (correlation_id, event_time)` 可同时服务于等值筛选、
+/// 时间窗口与 `ORDER BY event_time DESC`，因此不追加 `FORCE INDEX`。
+pub async fn correlation_timeline(
+    db: &Database,
+    correlation_id: Uuid,
+    device_id: Option<Uuid>,
+    types: Option<&[String]>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    page: CorrPage,
+) -> AEGIRNResult<Vec<TimelineRow>> {
+    check_window(start, end)?;
+    page.validate(start, end)?;
+    let allowed = normalize_timeline_types(types)?;
+    let limit = i64::from(page.limit) + 1;
+
+    let mut query = QueryBuilder::<MySql>::new(format!(
+        "SELECT /*+ MAX_EXECUTION_TIME(8000) */ {TIMELINE_COLUMNS} \
+         FROM security_event WHERE correlation_id = "
+    ));
+    query.push_bind(correlation_id.to_string());
+    query.push(" AND event_type IN (");
+    let mut separated = query.separated(", ");
+    for event_type in &allowed {
+        separated.push_bind((*event_type).to_string());
+    }
+    separated.push_unseparated(")");
+    push_device(&mut query, device_id);
+    query
+        .push(" AND event_time >= ")
+        .push_bind(start)
+        .push(" AND event_time < ")
+        .push_bind(end);
+    push_cursor(&mut query, page.after, "event_time", "event_id", "DESC");
+    query
+        .push(" ORDER BY event_time DESC, event_id DESC LIMIT ")
+        .push_bind(limit);
+    query
+        .build_query_as::<TimelineRow>()
+        .fetch_all(db.pool())
+        .await
+        .map_err(|error| {
+            AEGIRNError::Database(format!("correlation timeline failed: {error}").into())
+        })
 }
 
 /// 告警事件概要（供告警调查包展示与存在性校验）。
@@ -684,7 +798,7 @@ pub async fn alert_brief(
     device_id: Option<Uuid>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> USPResult<Option<AlertBriefRow>> {
+) -> AEGIRNResult<Option<AlertBriefRow>> {
     check_window(start, end)?;
     sqlx::query_as::<_, AlertBriefRow>(
         "SELECT event_time, severity, \
@@ -704,7 +818,7 @@ pub async fn alert_brief(
     .bind(end)
     .fetch_optional(db.pool())
     .await
-    .map_err(|error| USPError::Database(format!("alert brief failed: {error}").into()))
+    .map_err(|error| AEGIRNError::Database(format!("alert brief failed: {error}").into()))
 }
 
 /// 读取告警 payload 中显式引用的原始事件 ID（有界）。
@@ -714,7 +828,7 @@ pub async fn referenced_event_ids(
     device_id: Option<Uuid>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> USPResult<Vec<String>> {
+) -> AEGIRNResult<Vec<String>> {
     check_window(start, end)?;
     let row: Option<(Option<String>,)> = sqlx::query_as(
         "SELECT CAST(JSON_EXTRACT(payload, '$.source_event_ids') AS CHAR CHARACTER SET utf8mb4) \
@@ -729,13 +843,12 @@ pub async fn referenced_event_ids(
     .bind(end)
     .fetch_optional(db.pool())
     .await
-    .map_err(|error| USPError::Database(format!("alert references failed: {error}").into()))?;
+    .map_err(|error| AEGIRNError::Database(format!("alert references failed: {error}").into()))?;
 
     let Some((Some(raw),)) = row else {
         return Ok(Vec::new());
     };
-    let mut ids: Vec<String> =
-        serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();
+    let mut ids: Vec<String> = serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();
     // 只接受合法 UUID 且去重，避免把畸形载荷当作关联依据。
     ids.retain(|id| Uuid::parse_str(id).is_ok());
     ids.sort();
@@ -754,13 +867,13 @@ pub async fn alerts_referencing(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     limit: u16,
-) -> USPResult<Vec<TimelineRow>> {
+) -> AEGIRNResult<Vec<TimelineRow>> {
     check_window(start, end)?;
     if event_ids.is_empty() {
         return Ok(Vec::new());
     }
     if event_ids.len() > MAX_REFERENCED_IDS {
-        return Err(USPError::InvalidInput(
+        return Err(AEGIRNError::InvalidInput(
             "too many referenced event ids".into(),
         ));
     }
@@ -792,7 +905,7 @@ pub async fn alerts_referencing(
         .build_query_as::<TimelineRow>()
         .fetch_all(db.pool())
         .await
-        .map_err(|error| USPError::Database(format!("alerts referencing failed: {error}").into()))
+        .map_err(|error| AEGIRNError::Database(format!("alerts referencing failed: {error}").into()))
 }
 
 /// 追加可选的设备条件。未指定设备时不加谓词：
@@ -800,7 +913,9 @@ pub async fn alerts_referencing(
 /// 若强制单设备会把真实实体隔离在外。显式指定时才收窄。
 fn push_device(query: &mut QueryBuilder<'_, MySql>, device_id: Option<Uuid>) {
     if let Some(device) = device_id {
-        query.push(" AND device_id = ").push_bind(device.to_string());
+        query
+            .push(" AND device_id = ")
+            .push_bind(device.to_string());
     }
 }
 
@@ -875,16 +990,18 @@ pub struct CorrNetworkFilter {
 }
 
 impl CorrNetworkFilter {
-    fn validate(&self) -> USPResult<()> {
+    fn validate(&self) -> AEGIRNResult<()> {
         check_window(self.start, self.end)?;
         self.page.validate(self.start, self.end)?;
         printable(self.remote_addr.as_deref(), "remote_addr", 64)?;
         printable(self.protocol.as_deref(), "protocol", 16)?;
         if matches!(self.pid, Some(0 | u32::MAX)) {
-            return Err(USPError::InvalidInput("pid must be a real process id".into()));
+            return Err(AEGIRNError::InvalidInput(
+                "pid must be a real process id".into(),
+            ));
         }
         if self.process_instance.is_some() && self.without_instance {
-            return Err(USPError::InvalidInput(
+            return Err(AEGIRNError::InvalidInput(
                 "process_instance and without_instance are mutually exclusive".into(),
             ));
         }
@@ -896,7 +1013,7 @@ impl CorrNetworkFilter {
 pub async fn network_events_for_correlation(
     db: &Database,
     filter: &CorrNetworkFilter,
-) -> USPResult<Vec<super::monitor_repo::NetworkEventRow>> {
+) -> AEGIRNResult<Vec<super::monitor_repo::NetworkEventRow>> {
     filter.validate()?;
     let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
     query
@@ -911,14 +1028,12 @@ pub async fn network_events_for_correlation(
             .push(" AND device_id = ")
             .push_bind(device.to_string());
     }
-    push_instance_scope(
-        &mut query,
-        filter.process_instance,
-        filter.without_instance,
-    );
+    push_instance_scope(&mut query, filter.process_instance, filter.without_instance);
     if let Some(pid) = filter.pid {
         query
-            .push(" AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) = ")
+            .push(
+                " AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) = ",
+            )
             .push_bind(i64::from(pid));
     }
     if let Some(address) = filter.remote_addr.as_deref() {
@@ -933,7 +1048,13 @@ pub async fn network_events_for_correlation(
             .push_bind(protocol.to_string())
             .push(")");
     }
-    push_cursor(&mut query, filter.page.after, "event_time", "event_id", "DESC");
+    push_cursor(
+        &mut query,
+        filter.page.after,
+        "event_time",
+        "event_id",
+        "DESC",
+    );
     query
         .push(" ORDER BY event_time DESC, event_id DESC LIMIT ")
         .push_bind(i64::from(filter.page.limit) + 1);
@@ -941,7 +1062,9 @@ pub async fn network_events_for_correlation(
         .build_query_as()
         .fetch_all(db.pool())
         .await
-        .map_err(|error| USPError::Database(format!("correlation network query failed: {error}").into()))
+        .map_err(|error| {
+            AEGIRNError::Database(format!("correlation network query failed: {error}").into())
+        })
 }
 
 /// DNS 事件查询过滤器（关联场景专用）。
@@ -963,7 +1086,7 @@ pub struct CorrDnsFilter {
 }
 
 impl CorrDnsFilter {
-    fn validate(&self) -> USPResult<()> {
+    fn validate(&self) -> AEGIRNResult<()> {
         check_window(self.start, self.end)?;
         self.page.validate(self.start, self.end)?;
         printable(self.query_status.as_deref(), "query_status", 32)?;
@@ -977,14 +1100,16 @@ impl CorrDnsFilter {
                     .bytes()
                     .any(|byte| !(0x21..=0x7e).contains(&byte) || byte == b'%' || byte == b'\\')
             {
-                return Err(USPError::InvalidInput("invalid domain".into()));
+                return Err(AEGIRNError::InvalidInput("invalid domain".into()));
             }
         }
         if matches!(self.pid, Some(0 | u32::MAX)) {
-            return Err(USPError::InvalidInput("pid must be a real process id".into()));
+            return Err(AEGIRNError::InvalidInput(
+                "pid must be a real process id".into(),
+            ));
         }
         if self.process_instance.is_some() && self.without_instance {
-            return Err(USPError::InvalidInput(
+            return Err(AEGIRNError::InvalidInput(
                 "process_instance and without_instance are mutually exclusive".into(),
             ));
         }
@@ -996,7 +1121,7 @@ impl CorrDnsFilter {
 pub async fn dns_events_for_correlation(
     db: &Database,
     filter: &CorrDnsFilter,
-) -> USPResult<Vec<super::monitor_repo::DnsEventRow>> {
+) -> AEGIRNResult<Vec<super::monitor_repo::DnsEventRow>> {
     filter.validate()?;
     let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
     query
@@ -1011,11 +1136,7 @@ pub async fn dns_events_for_correlation(
             .push(" AND device_id = ")
             .push_bind(device.to_string());
     }
-    push_instance_scope(
-        &mut query,
-        filter.process_instance,
-        filter.without_instance,
-    );
+    push_instance_scope(&mut query, filter.process_instance, filter.without_instance);
     if filter.with_answer_only {
         query.push(
             " AND JSON_TYPE(JSON_EXTRACT(payload, '$.answer_ips')) = 'ARRAY' \
@@ -1024,7 +1145,9 @@ pub async fn dns_events_for_correlation(
     }
     if let Some(pid) = filter.pid {
         query
-            .push(" AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) = ")
+            .push(
+                " AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) = ",
+            )
             .push_bind(i64::from(pid));
     }
     if let Some(name) = filter.domain.as_deref() {
@@ -1046,7 +1169,13 @@ pub async fn dns_events_for_correlation(
             .push_bind(status.to_string())
             .push(")");
     }
-    push_cursor(&mut query, filter.page.after, "event_time", "event_id", "DESC");
+    push_cursor(
+        &mut query,
+        filter.page.after,
+        "event_time",
+        "event_id",
+        "DESC",
+    );
     query
         .push(" ORDER BY event_time DESC, event_id DESC LIMIT ")
         .push_bind(i64::from(filter.page.limit) + 1);
@@ -1054,7 +1183,9 @@ pub async fn dns_events_for_correlation(
         .build_query_as()
         .fetch_all(db.pool())
         .await
-        .map_err(|error| USPError::Database(format!("correlation dns query failed: {error}").into()))
+        .map_err(|error| {
+            AEGIRNError::Database(format!("correlation dns query failed: {error}").into())
+        })
 }
 
 /// 某实例事件 ID 集合（用于反查告警），有界并只取最近的。
@@ -1064,7 +1195,7 @@ pub async fn instance_event_ids(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     limit: u16,
-) -> USPResult<Vec<String>> {
+) -> AEGIRNResult<Vec<String>> {
     check_window(start, end)?;
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT event_id FROM security_event \
@@ -1077,7 +1208,7 @@ pub async fn instance_event_ids(
     .bind(i64::from(limit.min(MAX_REFERENCED_IDS as u16)))
     .fetch_all(db.pool())
     .await
-    .map_err(|error| USPError::Database(format!("instance event ids failed: {error}").into()))?;
+    .map_err(|error| AEGIRNError::Database(format!("instance event ids failed: {error}").into()))?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
@@ -1121,6 +1252,70 @@ mod tests {
     }
 
     #[test]
+    fn correlation_timeline_types_whitelist_is_independent() {
+        // P1.1 的谱系白名单必须覆盖 file，且不得反过来改动实例/告警维度的既有白名单。
+        assert_eq!(
+            CORRELATION_TIMELINE_TYPES,
+            ["process", "file", "network", "dns", "alert"]
+        );
+        assert!(CORRELATION_TIMELINE_TYPES.contains(&"file"));
+        assert_eq!(CORRELATABLE_TYPES, "'process', 'network', 'dns', 'alert'");
+        assert!(!CORRELATABLE_TYPES.contains("'file'"));
+    }
+
+    #[test]
+    fn timeline_types_default_to_all_five() {
+        let all = normalize_timeline_types(None).unwrap();
+        assert_eq!(all, CORRELATION_TIMELINE_TYPES.to_vec());
+
+        let subset = vec!["dns".to_string(), " dns ".to_string()];
+        // 首尾空白归一化后与已有项重复 → 拒绝，而不是两份 'dns' 绑定。
+        assert!(normalize_timeline_types(Some(&subset)).is_err());
+
+        let subset = vec!["dns".to_string(), "file".to_string()];
+        assert_eq!(
+            normalize_timeline_types(Some(&subset)).unwrap(),
+            vec!["dns", "file"]
+        );
+    }
+
+    #[test]
+    fn timeline_types_reject_empty_unknown_and_duplicate_values() {
+        let empty: Vec<String> = Vec::new();
+        assert!(normalize_timeline_types(Some(&empty)).is_err());
+
+        for bad in [
+            vec![String::new()],
+            vec!["   ".to_string()],
+            vec!["system".to_string()],
+            vec!["dns,".to_string()],
+            vec!["DNS".to_string()],
+            vec!["process".to_string(), "process".to_string()],
+        ] {
+            assert!(
+                normalize_timeline_types(Some(&bad)).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        // 超过五种的输入不可能同时全部合法，必须在长度或白名单处拒绝。
+        let too_many: Vec<String> = vec!["process".to_string(); 6];
+        assert!(normalize_timeline_types(Some(&too_many)).is_err());
+    }
+
+    #[test]
+    fn correlation_timeline_rejects_bad_window_and_limit() {
+        // 仅校验纯参数路径（不触库）：窗口与分页上限必须与既有查询一致。
+        let start = t(0);
+        let end = t(3600);
+        assert!(check_window(start, end).is_ok());
+        assert!(check_window(end, start).is_err());
+        assert!(check_window(t(0), t(7 * 86_401)).is_err());
+        assert!(page(100).validate(start, end).is_ok());
+        assert!(page(101).validate(start, end).is_err());
+    }
+
+    #[test]
     fn sql_templates_are_parameterized_and_typed() {
         // 每个对外输出的字符串列都必须显式带字符集，否则 MySQL 8.4 会返回 LONGBLOB。
         for (template, aliases) in [
@@ -1156,7 +1351,10 @@ mod tests {
         ] {
             for alias in aliases {
                 let needle = format!("AS CHAR CHARACTER SET utf8mb4) {alias}");
-                assert!(template.contains(&needle), "missing charset cast for {alias}");
+                assert!(
+                    template.contains(&needle),
+                    "missing charset cast for {alias}"
+                );
             }
         }
 

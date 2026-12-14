@@ -1,7 +1,7 @@
 //! 真实进程事件端到端（ETW → 采集器 → 流水线 → WAL → MySQL）集成测试。
 //!
 //! 从 `src/monitoring.rs` 的 `#[cfg(test)] mod tests` 拆出：原实现让 9 个真实 ETW/MySQL
-//! 用例共享同一个测试二进制，`cargo test -p usp-app` 需要 50 秒以上；拆成独立目标后
+//! 用例共享同一个测试二进制，`cargo test -p aegirn-app` 需要 50 秒以上；拆成独立目标后
 //! 每条命令各自成篇，互不累积。
 
 #![allow(unused_imports, dead_code)]
@@ -14,24 +14,24 @@ use chrono::Utc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use usp_app::monitoring::RuntimeMonitor;
-use usp_app_api::monitoring::{
+use aegirn_app::monitoring::RuntimeMonitor;
+use aegirn_app_api::monitoring::{
     MetricHistoryPoint, MonitoringReceiver, MonitoringSnapshot, PipelineHealthSnapshot,
     PipelineMetrics, RuntimeStatus,
 };
-use usp_app_common::metrics::SampleWindow;
-use usp_app_common::{DeviceId, USPResult};
-use usp_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::processing::ProcessingSink;
-use usp_event_pipeline::{
+use aegirn_app_common::metrics::SampleWindow;
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_config::{model::MetricsConfig, AppConfig, ResolvedPaths};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::processing::ProcessingSink;
+use aegirn_event_pipeline::{
     BatchEventSink, CollectorLane, DedupConfig, DedupPolicy, Intake, IsolatedPipeline,
     PipelineConfig, PipelineView,
 };
-use usp_storage::wal::{
+use aegirn_storage::wal::{
     BatchSink, BatchSinkMetrics, WalBatchSink, WalManager, WalMetrics, WalOnlyBatchSink,
 };
-use usp_storage::{
+use aegirn_storage::{
     BatchWriter, BatchWriterConfig, Database, DatabaseMetrics, FlushPolicy, WalConfig,
 };
 
@@ -42,7 +42,7 @@ static HOT_PATH_TEST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// 真实进程事件端到端验收：ETW → 采集器 → 标准化 → 流水线 → WAL → MySQL，
 /// 并验证会话停止后无残留、重启后恢复采集。
 ///
-/// 需要：管理员/`LocalSystem`（ETW）+ `USP_DATABASE_URL`。缺任一条件时打印 SKIP 并返回，
+/// 需要：管理员/`LocalSystem`（ETW）+ `AEGIRN_DATABASE_URL`。缺任一条件时打印 SKIP 并返回，
 /// 由 test-report 记录为"未执行"，不视为通过。
 #[tokio::test]
 async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
@@ -50,13 +50,13 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
     let _gate = HOT_PATH_TEST_GATE.lock().await;
     use std::process::{Command, Stdio};
 
-    use usp_collector_core::{PipelineEventSink, ProcessEventNormalizer};
-    use usp_collector_windows::WindowsProcessCollector;
-    use usp_event_model::ProcessPayload;
-    use usp_storage::repositories::{EventOrder, EventWindow};
+    use aegirn_collector_core::{PipelineEventSink, ProcessEventNormalizer};
+    use aegirn_collector_windows::WindowsProcessCollector;
+    use aegirn_event_model::ProcessPayload;
+    use aegirn_storage::repositories::{EventOrder, EventWindow};
 
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-        eprintln!("SKIP: USP_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
         return;
     };
 
@@ -88,12 +88,12 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
             limit: 100,
             after: None,
         };
-        let Ok(summaries) = usp_storage::EventRepository::page(db, &window).await else {
+        let Ok(summaries) = aegirn_storage::EventRepository::page(db, &window).await else {
             return Vec::new();
         };
         let mut rows = Vec::new();
         for summary in summaries.into_iter().take(100) {
-            let Ok(Some(detail)) = usp_storage::EventRepository::detail(
+            let Ok(Some(detail)) = aegirn_storage::EventRepository::detail(
                 db,
                 uuid::Uuid::parse_str(&summary.event_id).unwrap_or_default(),
                 summary.event_time,
@@ -110,8 +110,8 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
             rows.push(Captured {
                 event_id: summary.event_id.clone(),
                 action: match payload.action {
-                    usp_event_model::ProcessAction::Start => "start".to_string(),
-                    usp_event_model::ProcessAction::Exit => "exit".to_string(),
+                    aegirn_event_model::ProcessAction::Start => "start".to_string(),
+                    aegirn_event_model::ProcessAction::Exit => "exit".to_string(),
                 },
                 pid: payload.pid,
                 image_path: payload.image_path.clone(),
@@ -143,13 +143,13 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
     config.paths.data_root = Some(temp.path().to_string_lossy().into_owned());
     config.metrics.sample_interval_ms = 250;
     config.metrics.probe_timeout_ms = 200;
-    // 唯一会话名：避免与正在运行的 Windows 服务（USP-ProcessCollector）抢同名会话。
-    config.collector.session_name = format!("USP-Integration-{}", std::process::id());
+    // 唯一会话名：避免与正在运行的 Windows 服务（AEGIRN-ProcessCollector）抢同名会话。
+    config.collector.session_name = format!("AEGIRN-Integration-{}", std::process::id());
 
     let db = Database::connect(&url, 4, Duration::from_secs(5))
         .await
         .unwrap();
-    usp_storage::run_migrations(&db).await.expect("schema");
+    aegirn_storage::run_migrations(&db).await.expect("schema");
     let paths = config.resolve_storage_paths(false).unwrap();
     std::fs::create_dir_all(&paths.wal_dir).unwrap();
 
@@ -177,7 +177,7 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
         return;
     }
     assert!(
-        usp_collector_windows::session_exists_named(&config.collector.session_name),
+        aegirn_collector_windows::session_exists_named(&config.collector.session_name),
         "ETW 会话应处于活动状态"
     );
 
@@ -223,7 +223,7 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
     assert_eq!(exit.pid, pid);
     assert_eq!(
         start.payload.action,
-        usp_event_model::ProcessAction::Start
+        aegirn_event_model::ProcessAction::Start
     );
     assert!(
         start
@@ -285,7 +285,7 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
     // 4) 停止后不得遗留 ETW 会话。
     collector.stop_collector().await.unwrap();
     assert!(
-        !usp_collector_windows::session_exists_named(&config.collector.session_name),
+        !aegirn_collector_windows::session_exists_named(&config.collector.session_name),
         "停止后存在遗留 ETW 会话"
     );
 
@@ -296,7 +296,7 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
     ));
     let mut restarted = WindowsProcessCollector::new(config.collector.clone(), sink);
     restarted.start_with_device(device).await.unwrap();
-    assert!(usp_collector_windows::session_exists_named(
+    assert!(aegirn_collector_windows::session_exists_named(
         &config.collector.session_name
     ));
     let mut child = Command::new("ping")
@@ -321,7 +321,7 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
     );
 
     restarted.stop_collector().await.unwrap();
-    assert!(!usp_collector_windows::session_exists_named(
+    assert!(!aegirn_collector_windows::session_exists_named(
         &config.collector.session_name
     ));
     monitor.shutdown().await;

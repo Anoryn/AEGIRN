@@ -5,8 +5,8 @@
 //! 持久化链路（WAL → BatchWriter → MySQL），不绕过 Pipeline。
 
 use async_trait::async_trait;
-use usp_app_common::USPResult;
-use usp_event_pipeline::{EventProducer, Intake};
+use aegirn_app_common::AEGIRNResult;
+use aegirn_event_pipeline::{EventProducer, Intake};
 
 use crate::dns_normalize::{DnsEventNormalizer, DnsEventSink, ResolvedDnsEvent};
 use crate::pipeline_sink::map_outcome;
@@ -43,12 +43,12 @@ impl DnsPipelineEventSink {
 
 #[async_trait]
 impl DnsEventSink for DnsPipelineEventSink {
-    async fn submit(&self, event: ResolvedDnsEvent) -> USPResult<SubmitOutcome> {
+    async fn submit(&self, event: ResolvedDnsEvent) -> AEGIRNResult<SubmitOutcome> {
         let unified = self.normalizer.normalize(&event)?;
         Ok(map_outcome(self.intake.send(unified).await))
     }
 
     fn name(&self) -> &'static str {
-        "usp-event-pipeline"
+        "aegirn-event-pipeline"
     }
 }

@@ -21,7 +21,7 @@ pub mod fields {
     pub const INSTANCE_MATCH: &str = "instance_match";
 }
 
-/// 进程事件动作。序列化口径与 `usp_event_model::ProcessAction` 完全一致。
+/// 进程事件动作。序列化口径与 `aegirn_event_model::ProcessAction` 完全一致。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProcessEventKind {
     Start,

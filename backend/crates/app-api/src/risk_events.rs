@@ -18,9 +18,9 @@ use axum::Json;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use usp_event_model::{EventType, RiskEventPayload, Severity};
-use usp_storage::repositories::{EventOrder, RiskEventFilter, RiskEventRepository, RiskEventRow};
-use usp_storage::EventRepository;
+use aegirn_event_model::{EventType, RiskEventPayload, Severity};
+use aegirn_storage::repositories::{EventOrder, RiskEventFilter, RiskEventRepository, RiskEventRow};
+use aegirn_storage::EventRepository;
 use uuid::Uuid;
 
 use crate::error::{ApiFailure, ErrorCode};
@@ -86,6 +86,21 @@ pub(crate) struct RiskEventDetail {
     severity: i8,
     evidence: Value,
     source_event_ids: Vec<String>,
+    /// 证据完整性（P3）：引用事件是否仍可查询。
+    /// `null` 表示本次核对不可用（数据库错误时如实缺省，不伪造结论）。
+    evidence_integrity: Option<EvidenceIntegrityResponse>,
+}
+
+/// 证据完整性响应体。
+#[derive(Debug, Serialize)]
+pub(crate) struct EvidenceIntegrityResponse {
+    /// `complete` / `partial` / `missing` / `unknown`。
+    status: &'static str,
+    referenced: usize,
+    found: usize,
+    missing: usize,
+    declared: usize,
+    references_truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,7 +117,7 @@ pub(crate) struct TimeParam {
 }
 
 /// 规则元数据（与契约 §3 `RuleMeta` 的对外字段一致）。
-/// 数据来自 `usp_detection::default_rules()` 中每条规则的 `meta()`，只读映射。
+/// 数据来自 `aegirn_detection::default_rules()` 中每条规则的 `meta()`，只读映射。
 #[derive(Debug, Serialize)]
 pub(crate) struct RuleMetaResponse {
     id: String,
@@ -338,7 +353,7 @@ async fn load_risk_event(
     state: &AppState,
     event_id: Uuid,
     event_time: DateTime<Utc>,
-) -> Result<(usp_storage::repositories::EventDetailRow, RiskEventPayload), ApiFailure> {
+) -> Result<(aegirn_storage::repositories::EventDetailRow, RiskEventPayload), ApiFailure> {
     let row = event_query(state, |db| {
         EventRepository::detail(db, event_id, event_time)
     })
@@ -428,6 +443,28 @@ pub(crate) async fn detail(
         ));
     }
     let (row, payload) = load_risk_event(&state, event_id, params.event_time).await?;
+    // P3：证据完整性在读取时实时核对 —— 写入时的结论会随后续清理/丢弃而过期。
+    // 核对失败不影响详情返回，但必须如实置空而不是默认「完整」。
+    let evidence_integrity = match state.database.as_ref() {
+        Some(db) => {
+            let payload_value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+            match aegirn_storage::check_alerts(db, &[(event_id.to_string(), payload_value)]).await {
+                Ok(mut verdicts) => verdicts.pop().map(|verdict| EvidenceIntegrityResponse {
+                    status: evidence_status_text(verdict.status),
+                    referenced: verdict.referenced,
+                    found: verdict.found,
+                    missing: verdict.missing,
+                    declared: verdict.declared,
+                    references_truncated: verdict.references_truncated,
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, "evidence integrity check failed");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     Ok(Json(RiskEventDetail {
         summary: to_summary(
             &row.event.event_id,
@@ -440,7 +477,18 @@ pub(crate) async fn detail(
         severity: row.event.severity,
         evidence: payload.evidence,
         source_event_ids: payload.source_event_ids,
+        evidence_integrity,
     }))
+}
+
+/// 证据状态文本（与 `aegirn_storage::EvidenceStatus` 的序列化口径一致）。
+fn evidence_status_text(status: aegirn_storage::EvidenceStatus) -> &'static str {
+    match status {
+        aegirn_storage::EvidenceStatus::Complete => "complete",
+        aegirn_storage::EvidenceStatus::Partial => "partial",
+        aegirn_storage::EvidenceStatus::Missing => "missing",
+        aegirn_storage::EvidenceStatus::Unknown => "unknown",
+    }
 }
 
 pub(crate) async fn evidence(
@@ -464,7 +512,7 @@ pub(crate) async fn evidence(
 }
 
 pub(crate) async fn rules() -> Json<RulesResponse> {
-    let rules = usp_detection::default_rules()
+    let rules = aegirn_detection::default_rules()
         .into_iter()
         .map(|rule| {
             let meta = rule.meta();
@@ -479,7 +527,7 @@ pub(crate) async fn rules() -> Json<RulesResponse> {
         })
         .collect();
     Json(RulesResponse {
-        source: "usp-detection::default_rules",
+        source: "aegirn-detection::default_rules",
         rules,
     })
 }
@@ -673,10 +721,10 @@ mod tests {
         ));
     }
 
-    /// 超时限制说明：纯内存映射 usp-detection 规则元数据，无 I/O，单项远小于 15 秒。
+    /// 超时限制说明：纯内存映射 aegirn-detection 规则元数据，无 I/O，单项远小于 15 秒。
     #[test]
     fn rules_reflect_detection_metadata() {
-        let source = usp_detection::default_rules();
+        let source = aegirn_detection::default_rules();
         assert!(!source.is_empty(), "detection must expose default rules");
         let mut ids = std::collections::BTreeSet::new();
         for rule in source {

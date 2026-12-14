@@ -4,7 +4,7 @@
 //! 1. 角色能力矩阵与序列化向后兼容（新增 `Auditor` 不得改变既有角色的能力集）；
 //! 2. 令牌机制的边界：只保存指纹、常数时间比较、**没有过期时间语义**（如实断言当前结构）。
 
-use usp_auth::{Permission, Role, TokenVerifier};
+use aegirn_auth::{Permission, Role, TokenVerifier};
 
 /// 超时限制说明：纯内存断言，远小于 15 秒。
 #[test]
@@ -113,7 +113,7 @@ fn verifier_rejects_any_non_exact_token() {
     }
 
     // 同一令牌的指纹可重建校验器（模拟从配置读回指纹的场景）。
-    let rebuilt = TokenVerifier::from_fingerprint(usp_auth::token_fingerprint(token));
+    let rebuilt = TokenVerifier::from_fingerprint(aegirn_auth::token_fingerprint(token));
     assert!(rebuilt.verify(token));
     assert!(!rebuilt.verify("other-token"));
     // 指纹前缀只用于审计展示，不能当作校验依据。

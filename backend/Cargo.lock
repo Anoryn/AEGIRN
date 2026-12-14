@@ -3,6 +3,249 @@
 version = 3
 
 [[package]]
+name = "aegirn-app"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-api",
+ "aegirn-app-common",
+ "aegirn-app-core",
+ "aegirn-auth",
+ "aegirn-collector-core",
+ "aegirn-collector-windows",
+ "aegirn-config",
+ "aegirn-diagnostics",
+ "aegirn-event-model",
+ "aegirn-event-pipeline",
+ "aegirn-storage",
+ "async-trait",
+ "chrono",
+ "criterion",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-service",
+]
+
+[[package]]
+name = "aegirn-app-api"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "aegirn-app-core",
+ "aegirn-auth",
+ "aegirn-config",
+ "aegirn-correlation",
+ "aegirn-detection",
+ "aegirn-diagnostics",
+ "aegirn-event-model",
+ "aegirn-event-pipeline",
+ "aegirn-storage",
+ "axum",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "aegirn-app-common"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "aegirn-app-core"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "aegirn-audit"
+version = "0.1.0"
+
+[[package]]
+name = "aegirn-auth"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "base64",
+ "constant_time_eq",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tracing",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "aegirn-collector-core"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "aegirn-event-model",
+ "aegirn-event-pipeline",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aegirn-collector-windows"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "aegirn-app-core",
+ "aegirn-collector-core",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "aegirn-config"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "aegirn-collector-core",
+ "aegirn-event-pipeline",
+ "fs2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aegirn-correlation"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "aegirn-detection"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "aegirn-event-model",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "aegirn-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "aegirn-app-core",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "aegirn-event-model"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
+]
+
+[[package]]
+name = "aegirn-event-pipeline"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "aegirn-correlation",
+ "aegirn-detection",
+ "aegirn-event-model",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "aegirn-plugin-runtime"
+version = "0.1.0"
+
+[[package]]
+name = "aegirn-response"
+version = "0.1.0"
+
+[[package]]
+name = "aegirn-storage"
+version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "aegirn-event-model",
+ "async-trait",
+ "chrono",
+ "crc32fast",
+ "fs2",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2239,246 +2482,6 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
-]
-
-[[package]]
-name = "usp-app"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "criterion",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "usp-app-api",
- "usp-app-common",
- "usp-app-core",
- "usp-auth",
- "usp-collector-core",
- "usp-collector-windows",
- "usp-config",
- "usp-diagnostics",
- "usp-event-model",
- "usp-event-pipeline",
- "usp-storage",
- "uuid",
- "windows-service",
-]
-
-[[package]]
-name = "usp-app-api"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "serde",
- "serde_json",
- "sqlx",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "usp-app-common",
- "usp-app-core",
- "usp-auth",
- "usp-config",
- "usp-correlation",
- "usp-detection",
- "usp-diagnostics",
- "usp-event-model",
- "usp-event-pipeline",
- "usp-storage",
- "uuid",
-]
-
-[[package]]
-name = "usp-app-common"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "usp-app-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "usp-app-common",
-]
-
-[[package]]
-name = "usp-audit"
-version = "0.1.0"
-
-[[package]]
-name = "usp-auth"
-version = "0.1.0"
-dependencies = [
- "base64",
- "constant_time_eq",
- "rand",
- "serde",
- "serde_json",
- "sha2",
- "tracing",
- "usp-app-common",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "usp-collector-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "usp-app-common",
- "usp-event-model",
- "usp-event-pipeline",
- "uuid",
-]
-
-[[package]]
-name = "usp-collector-windows"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "usp-app-common",
- "usp-app-core",
- "usp-collector-core",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "usp-config"
-version = "0.1.0"
-dependencies = [
- "fs2",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "usp-app-common",
- "usp-collector-core",
- "usp-event-pipeline",
- "uuid",
-]
-
-[[package]]
-name = "usp-correlation"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "usp-app-common",
- "uuid",
-]
-
-[[package]]
-name = "usp-detection"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "sha2",
- "tracing",
- "usp-app-common",
- "usp-event-model",
- "uuid",
-]
-
-[[package]]
-name = "usp-diagnostics"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "usp-app-common",
- "usp-app-core",
-]
-
-[[package]]
-name = "usp-event-model"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "serde",
- "serde_json",
- "sha2",
- "usp-app-common",
- "uuid",
-]
-
-[[package]]
-name = "usp-event-pipeline"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
- "usp-app-common",
- "usp-event-model",
- "uuid",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "usp-plugin-runtime"
-version = "0.1.0"
-
-[[package]]
-name = "usp-response"
-version = "0.1.0"
-
-[[package]]
-name = "usp-storage"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "crc32fast",
- "fs2",
- "serde",
- "serde_json",
- "sqlx",
- "tempfile",
- "tokio",
- "tracing",
- "usp-app-common",
- "usp-event-model",
- "uuid",
 ]
 
 [[package]]

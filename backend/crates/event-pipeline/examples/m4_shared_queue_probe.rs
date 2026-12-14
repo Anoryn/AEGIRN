@@ -9,7 +9,7 @@
 //! 2. 文件采集器持续投递低价值事件，直到队列进入 critical 水位；
 //! 3. 此时进程采集器投递 200 条事件，观察它们是否被别的采集器挤掉。
 //!
-//! 运行：`cargo run -p usp-event-pipeline --example m4_shared_queue_probe`
+//! 运行：`cargo run -p aegirn-event-pipeline --example m4_shared_queue_probe`
 //!
 //! 输出为本机实测值，不接受外部输入，也不写任何文件（审计证据可重复得到）。
 
@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use usp_app_common::{DeviceId, USPResult};
-use usp_event_model::{ConsumeOutcome, EventSink, EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::{PipelineConfig, PipelineManager};
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_event_model::{ConsumeOutcome, EventSink, EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::{PipelineConfig, PipelineManager};
 
 /// 模拟下游持久化的持续占用：每事件固定开销。
 struct SlowSink {
@@ -31,7 +31,7 @@ struct SlowSink {
 
 #[async_trait]
 impl EventSink for SlowSink {
-    async fn consume(&self, _event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+    async fn consume(&self, _event: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
         tokio::time::sleep(self.per_event).await;
         self.consumed.fetch_add(1, Ordering::Relaxed);
         Ok(ConsumeOutcome::Success)
@@ -76,9 +76,7 @@ async fn main() {
     let producer = manager.start().await.unwrap().producer;
 
     println!("shared pipeline probe");
-    println!(
-        "  queue_capacity={CAPACITY} consumer_count={CONSUMERS} sink_cost=200us"
-    );
+    println!("  queue_capacity={CAPACITY} consumer_count={CONSUMERS} sink_cost=200us");
 
     // 阶段 1：文件事件洪峰（模拟 M2/M3 实测的整机文件吞吐）。
     let started = Instant::now();
@@ -110,7 +108,7 @@ async fn main() {
             .await
         {
             outcome if outcome.is_accepted() => process_accepted += 1,
-            usp_event_pipeline::backpressure::SendOutcome::ProtectionFailed => {
+            aegirn_event_pipeline::backpressure::SendOutcome::ProtectionFailed => {
                 protection_failed += 1
             }
             _ => process_dropped += 1,
@@ -145,17 +143,17 @@ async fn main() {
         "  drops_by_reason: queue_full_unprotected={} warning={} high={}",
         totals
             .by_reason
-            .get(&usp_event_pipeline::backpressure::DropReason::QueueFullUnprotected)
+            .get(&aegirn_event_pipeline::backpressure::DropReason::QueueFullUnprotected)
             .copied()
             .unwrap_or(0),
         totals
             .by_reason
-            .get(&usp_event_pipeline::backpressure::DropReason::BackpressureWarning)
+            .get(&aegirn_event_pipeline::backpressure::DropReason::BackpressureWarning)
             .copied()
             .unwrap_or(0),
         totals
             .by_reason
-            .get(&usp_event_pipeline::backpressure::DropReason::BackpressureHigh)
+            .get(&aegirn_event_pipeline::backpressure::DropReason::BackpressureHigh)
             .copied()
             .unwrap_or(0),
     );

@@ -74,6 +74,25 @@ impl Thresholds {
     /// 组合规则置信度 0.72：多信号共振高于单点，但仍非恶意结论。
     pub const CONF_SUSPICIOUS_COMBO: f64 = 0.72;
 
+    // ---- 进程行为规则（P3）----
+    /// 父子路径组合的关联窗口：父进程启动观测需在子进程启动前 5 分钟内。
+    pub const PROC_PARENT_CHILD_WINDOW_SECS: u64 = 300;
+    /// 同一父实例短时创建子进程的统计窗口与阈值。
+    /// 依据：正常交互式/构建类程序单父进程 10 秒内通常 < 20 个子进程；30 约为 1.5 倍。
+    pub const PROC_BURST_WINDOW_SECS: u64 = 10;
+    pub const PROC_BURST_CHILD_COUNT: usize = 30;
+    /// 同一父实例下"带非零退出码"的退出聚集窗口与阈值。
+    /// 依据：正常退出（0）不参与计数；缺失退出码不参与计数。
+    pub const PROC_ABNORMAL_EXIT_WINDOW_SECS: u64 = 30;
+    pub const PROC_ABNORMAL_EXIT_COUNT: usize = 10;
+    /// 每个父实例保留的子活动条目上限（有界内存）。
+    pub const PROC_MAX_CHILDREN_PER_PARENT: usize = 256;
+    /// 最多索引的父实例数量（与主体上限同量级）。
+    pub const PROC_MAX_INDEXED_PARENTS: usize = 4096;
+    pub const CONF_PROC_PARENT_CHILD: f64 = 0.45;
+    pub const CONF_PROC_BURST: f64 = 0.55;
+    pub const CONF_PROC_EXIT_CLUSTER: f64 = 0.50;
+
     // --- DNS 四态编码（与 DnsPayload.query_status 对齐） ---
     pub const DNS_STATUS_SUCCESS: u8 = 0;
     pub const DNS_STATUS_NO_RECORDS: u8 = 1;

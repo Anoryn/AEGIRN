@@ -4,7 +4,7 @@
 //! 两个场景使用**相同的下游成本模型**（每事件 200 µs），因此差异只来自队列拓扑，
 //! 不是"新链路不做功"。所有数字均为本机实测，不接受外部输入、不写文件。
 //!
-//! 运行：`cargo run -p usp-event-pipeline --example m4_isolation_probe`
+//! 运行：`cargo run -p aegirn-event-pipeline --example m4_isolation_probe`
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use usp_app_common::{DeviceId, USPResult};
-use usp_event_model::{ConsumeOutcome, EventSink, EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::{
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_event_model::{ConsumeOutcome, EventSink, EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::{
     BatchEventSink, BatchPersistOutcome, CollectorLane, EventPreprocessor, IsolatedPipeline,
     IsolationConfig, PipelineConfig, PipelineManager, SchedulerMetrics, StagedBatch,
 };
@@ -124,7 +124,7 @@ struct SlowSink {
 
 #[async_trait]
 impl EventSink for SlowSink {
-    async fn consume(&self, _event: UnifiedEvent) -> USPResult<ConsumeOutcome> {
+    async fn consume(&self, _event: UnifiedEvent) -> AEGIRNResult<ConsumeOutcome> {
         tokio::time::sleep(PER_EVENT_COST).await;
         self.consumed.fetch_add(1, Ordering::Relaxed);
         Ok(ConsumeOutcome::Success)
@@ -136,7 +136,13 @@ impl EventSink for SlowSink {
 }
 
 /// 共享队列场景（M3 拓扑）。`capacity` 可调，用于把"缓冲变大了"与"隔离生效了"分开。
-async fn scenario_shared(capacity: usize, file_burst: usize, side_events: usize, label: &str, tag: &str) {
+async fn scenario_shared(
+    capacity: usize,
+    file_burst: usize,
+    side_events: usize,
+    label: &str,
+    tag: &str,
+) {
     let cpu_before = usage::cpu_time();
     let consumed = Arc::new(AtomicU64::new(0));
     let sink = Arc::new(SlowSink {
@@ -154,7 +160,11 @@ async fn scenario_shared(capacity: usize, file_burst: usize, side_events: usize,
     let mut file_accepted = 0u64;
     let mut file_dropped = 0u64;
     for seq in 0..file_burst as u64 {
-        if producer.send(event(EventType::File, "m3.file", seq)).await.is_accepted() {
+        if producer
+            .send(event(EventType::File, "m3.file", seq))
+            .await
+            .is_accepted()
+        {
             file_accepted += 1;
         } else {
             file_dropped += 1;
@@ -166,7 +176,11 @@ async fn scenario_shared(capacity: usize, file_burst: usize, side_events: usize,
     let kinds = [EventType::Process, EventType::Network, EventType::Dns];
     for (index, kind) in kinds.iter().enumerate() {
         for seq in 0..side_events as u64 {
-            if producer.send(event(*kind, "m3.side", seq)).await.is_accepted() {
+            if producer
+                .send(event(*kind, "m3.side", seq))
+                .await
+                .is_accepted()
+            {
                 side[index] += 1;
             } else {
                 side_dropped[index] += 1;
@@ -176,9 +190,7 @@ async fn scenario_shared(capacity: usize, file_burst: usize, side_events: usize,
     let elapsed = started.elapsed();
     let health = manager.health();
     println!("{label}");
-    println!(
-        "  file sent={file_burst} accepted={file_accepted} dropped={file_dropped}"
-    );
+    println!("  file sent={file_burst} accepted={file_accepted} dropped={file_dropped}");
     println!(
         "  process accepted={}/{}  network accepted={}/{}  dns accepted={}/{}",
         side[0], side_events, side[1], side_events, side[2], side_events
@@ -209,7 +221,7 @@ struct SlowBatchSink {
 
 #[async_trait]
 impl BatchEventSink for SlowBatchSink {
-    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+    async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
         let n = events.len() as u64;
         Ok(StagedBatch {
             first_sequence: 1,
@@ -222,10 +234,11 @@ impl BatchEventSink for SlowBatchSink {
         &self,
         staged: &StagedBatch,
         _events: &[UnifiedEvent],
-    ) -> USPResult<BatchPersistOutcome> {
+    ) -> AEGIRNResult<BatchPersistOutcome> {
         // 与场景 A 同口径：每个事件 200 µs 的落盘成本。
         tokio::time::sleep(PER_EVENT_COST * staged.events as u32).await;
-        self.persisted.fetch_add(staged.events as u64, Ordering::Relaxed);
+        self.persisted
+            .fetch_add(staged.events as u64, Ordering::Relaxed);
         self.batches.fetch_add(1, Ordering::Relaxed);
         Ok(BatchPersistOutcome {
             persisted: staged.events as u64,
@@ -243,7 +256,7 @@ struct PassThrough;
 
 #[async_trait]
 impl EventPreprocessor for PassThrough {
-    async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+    async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>> {
         Ok(Some(event))
     }
     fn name(&self) -> &'static str {
@@ -263,9 +276,13 @@ async fn scenario_isolated(file_burst: usize, side_events: usize, label: &str, t
     let mut config = IsolationConfig::default();
     // 压力场景下缩短批次间隔，避免探针本身耗时过长；容量保持默认。
     config.scheduler.max_wait_ms = 20;
-    let mut pipeline =
-        IsolatedPipeline::with_backpressure(config, Default::default(), Arc::new(PassThrough), sink)
-            .unwrap();
+    let mut pipeline = IsolatedPipeline::with_backpressure(
+        config,
+        Default::default(),
+        Arc::new(PassThrough),
+        sink,
+    )
+    .unwrap();
     pipeline.start().unwrap();
 
     let started = Instant::now();
@@ -273,7 +290,11 @@ async fn scenario_isolated(file_burst: usize, side_events: usize, label: &str, t
     let mut file_accepted = 0u64;
     let mut file_dropped = 0u64;
     for seq in 0..file_burst as u64 {
-        if file.send(event(EventType::File, "m4.file", seq)).await.is_accepted() {
+        if file
+            .send(event(EventType::File, "m4.file", seq))
+            .await
+            .is_accepted()
+        {
             file_accepted += 1;
         } else {
             file_dropped += 1;
@@ -290,7 +311,11 @@ async fn scenario_isolated(file_burst: usize, side_events: usize, label: &str, t
     for (index, (lane, kind)) in kinds.iter().enumerate() {
         let producer = pipeline.producer(*lane);
         for seq in 0..side_events as u64 {
-            if producer.send(event(*kind, "m4.side", seq)).await.is_accepted() {
+            if producer
+                .send(event(*kind, "m4.side", seq))
+                .await
+                .is_accepted()
+            {
                 side[index] += 1;
             } else {
                 side_dropped[index] += 1;
@@ -303,9 +328,7 @@ async fn scenario_isolated(file_burst: usize, side_events: usize, label: &str, t
     let health = pipeline.health();
     println!("\n{label}");
     println!("  total lane capacity={capacity_bytes} events");
-    println!(
-        "  file sent={file_burst} accepted={file_accepted} dropped={file_dropped}"
-    );
+    println!("  file sent={file_burst} accepted={file_accepted} dropped={file_dropped}");
     println!(
         "  process accepted={}/{}  network accepted={}/{}  dns accepted={}/{}",
         side[0], side_events, side[1], side_events, side[2], side_events
@@ -330,10 +353,11 @@ async fn scenario_isolated(file_burst: usize, side_events: usize, label: &str, t
         metrics.pending_batches
     );
     let wait = metrics.batch_wait.as_ref().map(|w| (w.p50_us, w.p99_us));
-    let persist = metrics.persist_latency.as_ref().map(|p| (p.p50_us, p.p99_us));
-    println!(
-        "  scheduler_wait p50/p99={wait:?} us  persist_latency p50/p99={persist:?} us"
-    );
+    let persist = metrics
+        .persist_latency
+        .as_ref()
+        .map(|p| (p.p50_us, p.p99_us));
+    println!("  scheduler_wait p50/p99={wait:?} us  persist_latency p50/p99={persist:?} us");
     println!(
         "  per-lane persist: {}",
         metrics

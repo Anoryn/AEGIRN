@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
-use usp_app_common::{USPError, USPResult};
-use usp_collector_core::{
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_collector_core::{
     DnsCollectorConfig, FileCollectorConfig, NetworkCollectorConfig, ProcessCollectorConfig,
 };
-use usp_event_pipeline::IsolationConfig;
+use aegirn_event_pipeline::IsolationConfig;
 
 /// 应用总配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +27,9 @@ pub struct AppConfig {
     /// 采集器独立队列与持久化调度配置（阶段 3 / M4）。缺省即为默认值，
     /// 旧配置文件中没有该字段时按默认值运行，不需要迁移。
     pub isolation: IsolationConfig,
+    /// 数据保留清理与 MySQL 容量治理配置（阶段 3 / 存储治理）。
+    /// 缺省即为默认值，旧配置文件无需迁移。
+    pub maintenance: MaintenanceConfig,
 }
 
 impl Default for AppConfig {
@@ -43,13 +46,14 @@ impl Default for AppConfig {
             network_collector: NetworkCollectorConfig::default(),
             dns_collector: DnsCollectorConfig::default(),
             isolation: IsolationConfig::default(),
+            maintenance: MaintenanceConfig::default(),
         }
     }
 }
 
 impl AppConfig {
     /// 校验配置。校验失败时返回 `E_CONFIG`，由上层统一处理。
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         self.server.validate()?;
         self.database.validate()?;
         self.collection.validate()?;
@@ -61,6 +65,125 @@ impl AppConfig {
         self.network_collector.validate()?;
         self.dns_collector.validate()?;
         self.isolation.validate()?;
+        self.maintenance.validate()?;
+        Ok(())
+    }
+}
+
+/// 数据保留与容量治理配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    /// 是否启用定时清理任务。
+    pub enabled: bool,
+    /// 清理任务执行间隔（秒）。
+    pub interval_sec: u64,
+    /// 每批 DELETE 行数（避免长事务/长锁）。
+    pub delete_batch_size: u32,
+    /// 单个周期内每个目标的最大批次数（限制单次工作量）。
+    pub max_batches_per_cycle: u32,
+    /// 普通事件保留天数（process/file/network/dns 且 severity < 3）。
+    pub event_retention_days: u32,
+    /// 重要安全数据（告警/高风险/审计/安全类）保留天数；0 = 永不按时间删除。
+    pub protected_retention_days: u32,
+    /// 进程归因实例保留天数（应 ≥ 重要数据保留期，保护仍在引用的上下文）。
+    pub process_retention_days: u32,
+    /// 采集统计保留天数。
+    pub stat_retention_days: u32,
+    /// 运行日志保留天数。
+    pub log_retention_days: u32,
+    /// 运行日志总量上限（字节）。当前正在写入的日志永不删除。
+    pub log_max_total_bytes: u64,
+    /// MySQL 本库容量预算（字节）。0 = 不启用容量上限（仍做监控）。
+    pub db_capacity_bytes: u64,
+    /// 容量预警阈值（百分比，占容量预算）。
+    pub db_warning_pct: u8,
+    /// 同一清理目标连续失败多少次后暂停该目标（避免无限重试）。
+    pub max_consecutive_failures: u32,
+    /// 物理磁盘保护线（字节）：数据库所在卷剩余空间低于该值时**强制**进入 Protect。
+    ///
+    /// 与 `db_capacity_bytes` 相互独立，两者不可互相替代：
+    /// - `db_capacity_bytes` 是应用层预算（业务数据能长多大、普通事件准入）；
+    /// - 本值是物理保护线（整个卷不能被写满，binlog/undo/其他文件同样计入）。
+    /// `0` = 不启用磁盘保护线（仍做只读监控与报警）。
+    pub disk_free_floor_bytes: u64,
+    /// binlog 总量预警线（字节）。`0` = 不预警。
+    ///
+    /// 注意：MySQL 的 `max_binlog_size` 只限制**单文件**大小，不是总量上限；
+    /// binlog 的真实总量上限由 `binlog_expire_logs_seconds` 与写入速率共同决定。
+    pub binlog_budget_bytes: u64,
+    /// binlog 总量保护线（字节）：达到后保护普通事件写入以降低增速。`0` = 仅预警不限制。
+    pub binlog_protect_bytes: u64,
+    /// 单轮保留清理的时间预算（毫秒）：到期结束本轮，下一轮续删。
+    pub cleanup_time_budget_ms: u64,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_sec: 3600,
+            delete_batch_size: 500,
+            max_batches_per_cycle: 1000,
+            event_retention_days: 3,
+            protected_retention_days: 90,
+            process_retention_days: 90,
+            stat_retention_days: 3,
+            log_retention_days: 7,
+            log_max_total_bytes: 200 * 1024 * 1024,
+            // 预算依据（2026-12-13 实测，暂定值）：
+            // security_event 分区逻辑占用约 1.39GiB；仓库+backend/target+外置缓存约 3.1GiB。
+            // 按项目 5GB 总预算反推，数据库可分配上限约 1.6GiB；取 1536MiB 留出余量。
+            // 尚无 3 天连续增长数据，后续需按真实增长复核；不构成 MySQL 硬配额。
+            db_capacity_bytes: 1536 * 1024 * 1024,
+            db_warning_pct: 80,
+            max_consecutive_failures: 3,
+            // 依据：数据库卷与构建产物同盘时，保留 5GiB 可避免一次构建（目标 10GB 上限
+            // 中的增量部分）把盘写满；该线只影响普通事件准入，不影响重要数据保留。
+            disk_free_floor_bytes: 5 * 1024 * 1024 * 1024,
+            // 依据（2026-12-13 实测）：3 天过期窗口下 binlog 常态 5.4–12GiB（75–168MB/h），
+            // 21.78GiB 为批量写入后的峰值；超过 12GiB 说明写入量明显高于常态。
+            binlog_budget_bytes: 12 * 1024 * 1024 * 1024,
+            // 默认只预警不限制：总量保护一旦触发会丢弃普通事件，需显式授权后再启用。
+            binlog_protect_bytes: 0,
+            // 单轮清理 120s 上限，避免长时间占用数据库。
+            cleanup_time_budget_ms: 120_000,
+        }
+    }
+}
+
+impl MaintenanceConfig {
+    pub fn validate(&self) -> AEGIRNResult<()> {
+        if self.interval_sec < 60 {
+            return Err(AEGIRNError::Config(
+                "maintenance.interval_sec must be >= 60".to_string(),
+            ));
+        }
+        if self.delete_batch_size == 0 || self.delete_batch_size > 10_000 {
+            return Err(AEGIRNError::Config(
+                "maintenance.delete_batch_size must be in 1..=10000".to_string(),
+            ));
+        }
+        if self.max_batches_per_cycle == 0 || self.max_batches_per_cycle > 10_000 {
+            return Err(AEGIRNError::Config(
+                "maintenance.max_batches_per_cycle must be in 1..=10000".to_string(),
+            ));
+        }
+        if self.event_retention_days == 0 {
+            return Err(AEGIRNError::Config(
+                "maintenance.event_retention_days must be >= 1".to_string(),
+            ));
+        }
+        if self.db_warning_pct == 0 || self.db_warning_pct > 100 {
+            return Err(AEGIRNError::Config(
+                "maintenance.db_warning_pct must be in 1..=100".to_string(),
+            ));
+        }
+        if self.log_max_total_bytes < 1024 * 1024 {
+            return Err(AEGIRNError::Config(
+                "maintenance.log_max_total_bytes must be >= 1MiB".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -74,10 +197,10 @@ pub struct PathsConfig {
 }
 
 impl PathsConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if let Some(root) = self.data_root.as_deref() {
             if root.trim().is_empty() {
-                return Err(USPError::Config("paths.data_root must not be empty".into()));
+                return Err(AEGIRNError::Config("paths.data_root must not be empty".into()));
             }
         }
         Ok(())
@@ -103,19 +226,19 @@ impl Default for MetricsConfig {
 }
 
 impl MetricsConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if !(250..=60_000).contains(&self.sample_interval_ms) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "metrics.sample_interval_ms must be in 250..=60000".into(),
             ));
         }
-        if self.history_samples > usp_app_common::metrics::SampleWindow::<()>::MAX_SAMPLES {
-            return Err(USPError::Config(
+        if self.history_samples > aegirn_app_common::metrics::SampleWindow::<()>::MAX_SAMPLES {
+            return Err(AEGIRNError::Config(
                 "metrics.history_samples must be in 0..=3600".into(),
             ));
         }
         if !(1..=self.sample_interval_ms).contains(&self.probe_timeout_ms) {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "metrics probe timeout must fit within its sample interval".into(),
             ));
         }
@@ -139,28 +262,28 @@ impl Default for ServerConfig {
             bind: "127.0.0.1".to_string(),
             port: 8787,
             request_timeout_ms: 10_000,
-            token_env: "USP_API_TOKEN".to_string(),
+            token_env: "AEGIRN_API_TOKEN".to_string(),
         }
     }
 }
 
 impl ServerConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.bind != "127.0.0.1" && self.bind != "localhost" && self.bind != "::1" {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "server.bind must be loopback-only in v1".to_string(),
             ));
         }
         if self.port == 0 {
-            return Err(USPError::Config("server.port must be > 0".to_string()));
+            return Err(AEGIRNError::Config("server.port must be > 0".to_string()));
         }
         if self.request_timeout_ms < 1_000 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "server.request_timeout_ms must be >= 1000".to_string(),
             ));
         }
         if self.token_env.trim().is_empty() {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "server.token_env must not be empty".to_string(),
             ));
         }
@@ -181,7 +304,7 @@ pub struct DatabaseConfig {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            url_env: "USP_DATABASE_URL".to_string(),
+            url_env: "AEGIRN_DATABASE_URL".to_string(),
             max_connections: 10,
             acquire_timeout_sec: 5,
             migrate_on_start: true,
@@ -190,19 +313,19 @@ impl Default for DatabaseConfig {
 }
 
 impl DatabaseConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.url_env.trim().is_empty() {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "database.url_env must not be empty".to_string(),
             ));
         }
         if self.max_connections == 0 || self.max_connections > 100 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "database.max_connections must be in 1..=100".to_string(),
             ));
         }
         if self.acquire_timeout_sec == 0 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "database.acquire_timeout_sec must be > 0".to_string(),
             ));
         }
@@ -211,12 +334,12 @@ impl DatabaseConfig {
 
     /// 读取数据库连接串。返回值标记为 `#[secret]` 语义，禁止写入日志。
     #[tracing::instrument(skip_all)]
-    pub fn database_url(&self) -> USPResult<String> {
+    pub fn database_url(&self) -> AEGIRNResult<String> {
         let url = std::env::var(&self.url_env).map_err(|_| {
-            USPError::Config(format!("environment variable {} is not set", self.url_env))
+            AEGIRNError::Config(format!("environment variable {} is not set", self.url_env))
         })?;
         if url.trim().is_empty() {
-            return Err(USPError::Config(format!(
+            return Err(AEGIRNError::Config(format!(
                 "environment variable {} is empty",
                 self.url_env
             )));
@@ -247,24 +370,24 @@ impl Default for CollectionConfig {
 }
 
 impl CollectionConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.queue_capacity < 1_000 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "collection.queue_capacity must be >= 1000".to_string(),
             ));
         }
         if self.batch_size == 0 || self.batch_size > 10_000 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "collection.batch_size must be in 1..=10000".to_string(),
             ));
         }
         if self.batch_interval_ms < 10 {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "collection.batch_interval_ms must be >= 10".to_string(),
             ));
         }
         if self.wal_dir.trim().is_empty() {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "collection.wal_dir must not be empty".to_string(),
             ));
         }
@@ -292,16 +415,16 @@ impl Default for LoggingConfig {
 }
 
 impl LoggingConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         let valid = ["trace", "debug", "info", "warn", "error", "off"];
         if !valid.contains(&self.level.to_lowercase().as_str()) {
-            return Err(USPError::Config(format!(
+            return Err(AEGIRNError::Config(format!(
                 "logging.level must be one of {:?}",
                 valid
             )));
         }
         if self.dir.trim().is_empty() {
-            return Err(USPError::Config(
+            return Err(AEGIRNError::Config(
                 "logging.dir must not be empty".to_string(),
             ));
         }
@@ -330,20 +453,20 @@ mod tests {
     #[test]
     fn database_url_reads_env_only() {
         let cfg = DatabaseConfig {
-            url_env: "USP_TEST_DB_URL_UNIQUE_0001".to_string(),
+            url_env: "AEGIRN_TEST_DB_URL_UNIQUE_0001".to_string(),
             ..Default::default()
         };
         assert!(cfg.database_url().is_err());
-        std::env::set_var("USP_TEST_DB_URL_UNIQUE_0001", "mysql://example");
+        std::env::set_var("AEGIRN_TEST_DB_URL_UNIQUE_0001", "mysql://example");
         assert_eq!(cfg.database_url().unwrap(), "mysql://example");
-        std::env::remove_var("USP_TEST_DB_URL_UNIQUE_0001");
+        std::env::remove_var("AEGIRN_TEST_DB_URL_UNIQUE_0001");
     }
 
     #[test]
     fn collector_defaults_are_part_of_the_app_config() {
         let cfg = AppConfig::default();
         assert!(cfg.collector.enabled);
-        assert_eq!(cfg.collector.session_name, "USP-ProcessCollector");
+        assert_eq!(cfg.collector.session_name, "AEGIRN-ProcessCollector");
         assert_eq!(
             serde_json::to_value(&cfg).unwrap()["collector"]["bridge_capacity"],
             8_192
@@ -363,7 +486,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.file_collector.enabled);
         assert!(!cfg.file_collector.include_read_write);
-        assert_eq!(cfg.file_collector.session_name, "USP-FileCollector");
+        assert_eq!(cfg.file_collector.session_name, "AEGIRN-FileCollector");
         assert_eq!(
             serde_json::to_value(&cfg).unwrap()["file_collector"]["bridge_capacity"],
             16_384

@@ -6,12 +6,12 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use usp_event_model::UnifiedEvent;
+use aegirn_event_model::UnifiedEvent;
 
 use super::error::WalError;
 
 /// Segment 头：36 字节。
-pub const SEGMENT_MAGIC: [u8; 4] = [0x55, 0x53, 0x50, 0x57]; // "USPW"
+pub const SEGMENT_MAGIC: [u8; 4] = [0x55, 0x53, 0x50, 0x57]; // "AEGIRNW"
 pub const FORMAT_VERSION: u16 = 1;
 pub const SEGMENT_HEADER_LEN: usize = 36;
 /// 记录头：36 字节。
@@ -282,8 +282,8 @@ pub fn decode_event(payload: &[u8]) -> Result<UnifiedEvent, WalError> {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use usp_app_common::DeviceId;
-    use usp_event_model::{EventType, Severity};
+    use aegirn_app_common::DeviceId;
+    use aegirn_event_model::{EventType, Severity};
 
     fn sample_event(_sequence: u64) -> UnifiedEvent {
         let mut e = UnifiedEvent::new(
@@ -385,7 +385,9 @@ mod tests {
         let encoded = record.encode_exact(16 * 1024 * 1024).unwrap();
         let cut = encoded.len() - 5;
         match decode_record_at(Path::new("t"), &encoded[..cut], 0, 16 * 1024 * 1024) {
-            Err(WalError::TruncatedTail { expected, found, .. }) => {
+            Err(WalError::TruncatedTail {
+                expected, found, ..
+            }) => {
                 assert_eq!(expected, encoded.len());
                 assert_eq!(found, cut);
             }
@@ -438,10 +440,9 @@ mod tests {
         let mut offset = 0;
         let mut count = 0;
         while offset < buf.len() {
-            let decoded =
-                decode_record_at(Path::new("t"), &buf, offset, 16 * 1024 * 1024)
-                    .unwrap()
-                    .unwrap();
+            let decoded = decode_record_at(Path::new("t"), &buf, offset, 16 * 1024 * 1024)
+                .unwrap()
+                .unwrap();
             offset += decoded.total_len;
             count += 1;
         }
@@ -461,6 +462,8 @@ mod tests {
 
     #[test]
     fn empty_tail_returns_none() {
-        assert!(decode_record_at(Path::new("t"), &[], 0, 1024).unwrap().is_none());
+        assert!(decode_record_at(Path::new("t"), &[], 0, 1024)
+            .unwrap()
+            .is_none());
     }
 }

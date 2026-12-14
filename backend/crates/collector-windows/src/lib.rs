@@ -9,7 +9,7 @@
 //! `ETW 回调（ProcessTrace 线程）→ TDH 解码 → 有界桥接队列 → 分发任务 →
 //! 实例/路径关联 → ResolvedEventSink（流水线接入层）`。
 //!
-//! 平台无关部分在 `usp-collector-core`；本 crate 只包含 Win32 交互与编排。
+//! 平台无关部分在 `aegirn-collector-core`；本 crate 只包含 Win32 交互与编排。
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -59,7 +59,7 @@ pub use network_collector::WindowsNetworkCollector;
 #[cfg(not(windows))]
 pub use unsupported::{WindowsFileCollector, WindowsNetworkCollector, WindowsProcessCollector};
 
-use usp_collector_core::{CollectorMetricsSnapshot, FileMetricsSnapshot, NetworkMetricsSnapshot};
+use aegirn_collector_core::{CollectorMetricsSnapshot, FileMetricsSnapshot, NetworkMetricsSnapshot};
 
 /// 按名字检查 ETW 会话是否存在。非 Windows 平台恒为 `false`。
 #[cfg(not(windows))]

@@ -3,18 +3,23 @@
 //! 只有本模块（storage crate）执行数据库写入。提供事务、幂等插入、
 //! 指数退避重试与连接池健康检查。
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{MySql, QueryBuilder, Transaction};
 use tracing::{debug, warn};
-use usp_app_common::metrics::{LatencyHistogram, LatencySnapshot};
-use usp_app_common::{USPError, USPResult};
-use usp_event_model::UnifiedEvent;
+use aegirn_app_common::metrics::{LatencyHistogram, LatencySnapshot};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_event_model::{EventType, ProcessPayload, UnifiedEvent};
 
 use crate::database::Database;
+use crate::evidence_pins::EvidencePinSet;
+use crate::repositories::ProcessRepository;
+use crate::retention::{CapacityGuard, CapacityState};
 
 /// 批量写入配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,18 +47,18 @@ impl Default for BatchWriterConfig {
 }
 
 impl BatchWriterConfig {
-    pub fn validate(&self) -> USPResult<()> {
+    pub fn validate(&self) -> AEGIRNResult<()> {
         if self.batch_size == 0 || self.batch_size > 10_000 {
-            return Err(USPError::Config("batch_size must be 1..=10000".to_string()));
+            return Err(AEGIRNError::Config("batch_size must be 1..=10000".to_string()));
         }
         if self.max_wait_ms < 10 {
-            return Err(USPError::Config("max_wait_ms must be >= 10".to_string()));
+            return Err(AEGIRNError::Config("max_wait_ms must be >= 10".to_string()));
         }
         if self.max_retries > 10 {
-            return Err(USPError::Config("max_retries must be <= 10".to_string()));
+            return Err(AEGIRNError::Config("max_retries must be <= 10".to_string()));
         }
         if self.retry_base_ms < 10 {
-            return Err(USPError::Config("retry_base_ms must be >= 10".to_string()));
+            return Err(AEGIRNError::Config("retry_base_ms must be >= 10".to_string()));
         }
         Ok(())
     }
@@ -68,12 +73,75 @@ pub struct BatchWriteResult {
     pub duplicates: u64,
     /// 重试次数。
     pub retries: u32,
+    /// 容量保护丢弃的普通事件数。
+    pub dropped_by_capacity: u64,
 }
 
 /// 批量写入器。
 pub struct BatchWriter {
     config: BatchWriterConfig,
     operations: BatchOperations,
+    capacity_guard: Option<Arc<CapacityGuard>>,
+    /// 告警证据固定集合：Protect 态下豁免被引用的证据事件。
+    evidence_pins: Option<Arc<EvidencePinSet>>,
+}
+
+/// 将进程事件投影到 `process_instance`：启动写入、退出按 instance_id 幂等更新。
+///
+/// 仅在 `security_event` 批次提交成功后执行；它是派生数据，任何失败都不能
+/// 回滚或阻塞主事件写入。事件级去重 + upsert 主键 + exit_time 条件更新
+/// 共同保证重复/迟到事件不会制造重复实例或错误覆盖退出状态。
+async fn persist_process_lifecycle(db: &Database, events: &[UnifiedEvent]) {
+    for event in events
+        .iter()
+        .filter(|event| event.event_type == EventType::Process)
+    {
+        let Some(instance_id) = event.process_instance_id else {
+            continue;
+        };
+        let payload: ProcessPayload = match serde_json::from_value(event.payload.clone()) {
+            Ok(payload) => payload,
+            Err(error) => {
+                warn!(%error, "process payload decode failed; lifecycle projection skipped");
+                continue;
+            }
+        };
+        let outcome = match payload.action {
+            aegirn_event_model::ProcessAction::Start => {
+                let name = payload
+                    .process_name
+                    .clone()
+                    .or_else(|| {
+                        payload
+                            .image_path
+                            .rsplit(['\\', '/'])
+                            .next()
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                ProcessRepository::upsert(
+                    db,
+                    instance_id,
+                    event.device_id.as_uuid(),
+                    payload.pid,
+                    event.parent_instance_id,
+                    payload.parent_pid,
+                    &name,
+                    (!payload.image_path.is_empty()).then_some(payload.image_path.as_str()),
+                    event.event_time,
+                )
+                .await
+            }
+            aegirn_event_model::ProcessAction::Exit => {
+                ProcessRepository::mark_exit(db, instance_id, event.event_time)
+                    .await
+                    .map(|_| ())
+            }
+        };
+        if let Err(error) = outcome {
+            warn!(%error, "process lifecycle projection failed");
+        }
+    }
 }
 
 #[derive(Default)]
@@ -86,6 +154,7 @@ struct BatchOperations {
     duplicates: AtomicU64,
     failed_events: AtomicU64,
     retries: AtomicU64,
+    dropped_by_capacity: AtomicU64,
     last_success: AtomicI64,
     last_failure: AtomicI64,
     write_latency: LatencyHistogram,
@@ -97,6 +166,8 @@ pub struct BatchMetrics {
     pub event_persist_failed: u64,
     pub event_retry: u64,
     pub duplicate_rows: u64,
+    /// 容量保护丢弃的普通事件数。
+    pub dropped_by_capacity: u64,
     pub batches_submitted: u64,
     pub batches_succeeded: u64,
     pub batches_failed: u64,
@@ -108,17 +179,58 @@ pub struct BatchMetrics {
 }
 
 impl BatchWriter {
-    pub fn new(config: BatchWriterConfig) -> USPResult<Self> {
+    pub fn new(config: BatchWriterConfig) -> AEGIRNResult<Self> {
         config.validate()?;
         Ok(Self {
             config,
             operations: BatchOperations::default(),
+            capacity_guard: None,
+            evidence_pins: None,
         })
     }
 
+    /// 挂接容量写入保护（Protect 态下批量写入只保留重要安全数据行）。
+    pub fn with_capacity_guard(mut self, guard: Arc<CapacityGuard>) -> Self {
+        self.capacity_guard = Some(guard);
+        self
+    }
+
+    /// 挂接告警证据固定集合（Protect 态下告警引用的证据事件豁免丢弃）。
+    pub fn with_evidence_pins(mut self, pins: Arc<EvidencePinSet>) -> Self {
+        self.evidence_pins = Some(pins);
+        self
+    }
+
     /// 连接池健康检查。
-    pub async fn health_check(db: &Database) -> USPResult<()> {
+    pub async fn health_check(db: &Database) -> AEGIRNResult<()> {
         db.health_check().await
+    }
+
+    /// 写入前准入：固定告警证据，并在 Protect 态下按优先级过滤。
+    ///
+    /// 返回（保留事件, 被容量保护丢弃数）。非 Protect 态零拷贝直接借用原切片。
+    fn screen<'a>(&self, events: &'a [UnifiedEvent]) -> (Cow<'a, [UnifiedEvent]>, usize) {
+        if let Some(pins) = self.evidence_pins.as_deref() {
+            crate::evidence_pins::pin_alert_evidence(events, pins);
+        }
+        let Some(guard) = self.capacity_guard.as_deref() else {
+            return (Cow::Borrowed(events), 0);
+        };
+        if guard.state() != CapacityState::Protect {
+            return (Cow::Borrowed(events), 0);
+        }
+        let (keep, dropped) = guard.admit(events.to_vec(), self.evidence_pins.as_deref());
+        if dropped > 0 {
+            warn!(
+                dropped,
+                kept = keep.len(),
+                used_bytes = guard.used_bytes(),
+                capacity_bytes = guard.capacity_bytes(),
+                percent = guard.percent_used(),
+                "capacity protection active; ordinary events dropped (evidence pinned)"
+            );
+        }
+        (Cow::Owned(keep), dropped)
     }
 
     pub fn batch_size(&self) -> usize {
@@ -142,6 +254,7 @@ impl BatchWriter {
             event_persist_failed: ops.failed_events.load(Relaxed),
             event_retry: ops.retries.load(Relaxed),
             duplicate_rows: ops.duplicates.load(Relaxed),
+            dropped_by_capacity: ops.dropped_by_capacity.load(Relaxed),
             batches_submitted: submitted,
             batches_succeeded: succeeded,
             batches_failed: failed,
@@ -162,19 +275,42 @@ impl BatchWriter {
         &self,
         db: &Database,
         events: &[UnifiedEvent],
-    ) -> USPResult<BatchWriteResult> {
+    ) -> AEGIRNResult<BatchWriteResult> {
         if events.is_empty() {
             return Ok(BatchWriteResult::default());
         }
         if events.len() > self.config.batch_size {
-            return Err(USPError::InvalidInput(format!(
+            return Err(AEGIRNError::InvalidInput(format!(
                 "batch too large: {} > {}",
                 events.len(),
                 self.config.batch_size
             )));
         }
 
+        // 证据固定与容量准入：告警引用的原始事件先登记，再进入准入 —— 否则同批到达的
+        // 证据会被 Protect 先丢掉，形成「告警留下了、证据不见了」的悬空引用。
+        let (events, capacity_dropped) = self.screen(events);
+        let events = events.as_ref();
+        if events.is_empty() {
+            // 整批被保护丢弃：不视为失败，采集聚合会记为已处理。
+            if capacity_dropped > 0 {
+                self.operations
+                    .dropped_by_capacity
+                    .fetch_add(capacity_dropped as u64, Relaxed);
+            }
+            return Ok(BatchWriteResult {
+                dropped_by_capacity: capacity_dropped as u64,
+                ..BatchWriteResult::default()
+            });
+        }
+
         let mut result = BatchWriteResult::default();
+        result.dropped_by_capacity = capacity_dropped as u64;
+        if capacity_dropped > 0 {
+            self.operations
+                .dropped_by_capacity
+                .fetch_add(capacity_dropped as u64, Relaxed);
+        }
         let mut attempt = 0u32;
         let ops = &self.operations;
         let start = Instant::now();
@@ -199,6 +335,8 @@ impl BatchWriter {
                         .fetch_max(Utc::now().timestamp_millis(), Relaxed);
                     ops.write_latency.record(start.elapsed());
                     ops.successes.fetch_add(1, Relaxed);
+                    // 进程实例投影：事件已提交后写入，失败只告警，不影响安全事件主链路。
+                    persist_process_lifecycle(db, events).await;
                     return Ok(result);
                 }
                 Err(err) => {
@@ -221,7 +359,7 @@ impl BatchWriter {
         }
     }
 
-    async fn write_once(&self, db: &Database, events: &[UnifiedEvent]) -> USPResult<(u64, u64)> {
+    async fn write_once(&self, db: &Database, events: &[UnifiedEvent]) -> AEGIRNResult<(u64, u64)> {
         let mut tx: Transaction<'_, MySql> = db.begin().await?;
 
         // INSERT IGNORE：主键冲突时跳过（幂等），rows_affected 精确等于新增行数。
@@ -246,12 +384,12 @@ impl BatchWriter {
         let affected = query
             .execute(&mut *tx)
             .await
-            .map_err(|e| USPError::Database(format!("batch insert failed: {}", e)))?
+            .map_err(|e| AEGIRNError::Database(format!("batch insert failed: {}", e)))?
             .rows_affected();
 
         tx.commit()
             .await
-            .map_err(|e| USPError::Database(format!("commit failed: {}", e)))?;
+            .map_err(|e| AEGIRNError::Database(format!("commit failed: {}", e)))?;
 
         // INSERT IGNORE 下 rows_affected = 实际插入行数；
         // 差值即为被幂等跳过的重复事件数。
@@ -275,7 +413,7 @@ impl BatchOperations {
     }
 }
 
-fn validate_event_columns(events: &[UnifiedEvent]) -> USPResult<()> {
+fn validate_event_columns(events: &[UnifiedEvent]) -> AEGIRNResult<()> {
     let valid_datetime = |time: DateTime<Utc>| {
         (1000..=9999).contains(&time.year()) && time.nanosecond() < 1_000_000_000
     };
@@ -289,7 +427,7 @@ fn validate_event_columns(events: &[UnifiedEvent]) -> USPResult<()> {
             || !valid_datetime(event.event_time)
             || !valid_datetime(event.ingest_time)
         {
-            return Err(USPError::InvalidInput(
+            return Err(AEGIRNError::InvalidInput(
                 "event exceeds storage column constraints".into(),
             ));
         }
@@ -303,10 +441,10 @@ mod tests {
 
     #[tokio::test]
     async fn committed_identifier_columns_match_the_event() {
-        use usp_app_common::{CorrelationId, DeviceId, InstanceId};
-        use usp_event_model::{EventType, Severity};
+        use aegirn_app_common::{CorrelationId, DeviceId, InstanceId};
+        use aegirn_event_model::{EventType, Severity};
 
-        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
+        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
             return;
         };
         let db = crate::test_support::connect(&url, 1).await;
@@ -371,27 +509,86 @@ mod tests {
         assert_eq!(cfg.batch_size, 500);
     }
 
+    /// Protect 态准入：重要数据与告警证据保留，普通事件按类型计数丢弃。
+    /// 该用例不触达数据库（`screen` 为纯内存判定）。
+    #[test]
+    fn screen_keeps_protected_and_pinned_only_in_protect() {
+        use crate::evidence_pins::pin_alert_evidence;
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
+
+        let guard = Arc::new(CapacityGuard::new(1000, 80));
+        let pins = Arc::new(EvidencePinSet::default());
+        let writer = BatchWriter::new(BatchWriterConfig::default())
+            .unwrap()
+            .with_capacity_guard(guard.clone())
+            .with_evidence_pins(pins.clone());
+
+        let plain = |ty: EventType, sev: Severity| {
+            UnifiedEvent::new(
+                DeviceId::new(),
+                ty,
+                Utc::now(),
+                "screen-test",
+                sev,
+                serde_json::json!({}),
+            )
+        };
+        let evidence = plain(EventType::File, Severity::Low);
+        let ordinary = plain(EventType::Network, Severity::Low);
+        let mut alert = plain(EventType::Alert, Severity::Medium);
+        alert.payload = serde_json::json!({
+            "rule_id": "beh.file_then_connect.v1",
+            "source_event_ids": [evidence.event_id.to_string()],
+        });
+        let batch = vec![evidence.clone(), ordinary.clone(), alert.clone()];
+
+        // Normal 态：零过滤。
+        let (kept, dropped) = writer.screen(&batch);
+        assert_eq!(dropped, 0);
+        assert_eq!(kept.len(), 3);
+        assert!(pins.contains(&evidence.event_id), "告警证据应被固定");
+
+        // Protect 态：告警 + 被告警引用的证据保留，普通事件丢弃。
+        guard.observe(1000);
+        assert_eq!(guard.state(), CapacityState::Protect);
+        let (kept, dropped) = writer.screen(&batch);
+        assert_eq!(dropped, 1, "未被告警引用的普通事件被丢弃");
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|e| e.event_id == evidence.event_id));
+        assert!(kept.iter().any(|e| e.event_type == EventType::Alert));
+        assert_eq!(guard.dropped_of("network"), 1);
+
+        // Recovery 态：恢复全量写入。
+        guard.observe(850);
+        assert_eq!(guard.state(), CapacityState::Recovery);
+        let (kept, dropped) = writer.screen(&batch);
+        assert_eq!(dropped, 0);
+        assert_eq!(kept.len(), 3);
+        let _ = pin_alert_evidence(&batch, &pins);
+    }
+
     /// M4-A 审计取证（非回归、默认忽略）：单事件事务 vs 批量事务的真实吞吐。
     ///
     /// 现场链路 `BatchSink::commit_received` 每事件一次 `write_batch(&[event])`，
     /// 即每事件一个 MySQL 事务。本探针在同一库上测两种写法的实际耗时，
     /// 为 M4-C「统一持久化调度」提供可复现的量化依据。
     ///
-    /// 运行：`cargo test -p usp-storage --lib -- --ignored m4_a_probe --nocapture`
+    /// 运行：`cargo test -p aegirn-storage --lib -- --ignored m4_a_probe --nocapture`
     ///
     /// 测试数据：全部探针行 `source = 'm4.probe'`，结束前删除并复核归零。
     #[tokio::test]
     #[ignore = "measurement probe; run explicitly with --ignored --nocapture"]
     async fn m4_a_probe_single_row_vs_batch_transaction_throughput() {
-        use usp_app_common::DeviceId;
-        use usp_event_model::{EventType, Severity};
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
 
         const MARKER: &str = "m4.probe";
         const TOTAL: u64 = 1_000;
         const BATCH: usize = 500;
 
-        let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-            eprintln!("SKIP: USP_DATABASE_URL not set");
+        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
             return;
         };
         let db = crate::test_support::connect(&url, 4).await;

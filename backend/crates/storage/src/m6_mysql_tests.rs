@@ -7,23 +7,23 @@
 //! 所有写入行的 `dedup_key` 以 `m6:` 前缀标记，测试结束前按该前缀删除并复核归零。
 //! 选择 `dedup_key` 而非 `source` 作为清理标记：`source` 无索引，删除会全分区扫描
 //! （4.5M 行实测 >20 秒），而 `idx_dedup` 可用前缀范围扫描。
-//! 未设置 `USP_DATABASE_URL` 时跳过（不伪装通过）。
+//! 未设置 `AEGIRN_DATABASE_URL` 时跳过（不伪装通过）。
 //!
 //! 位于 crate 内部而非 `tests/`：清理需要访问连接池，而 `Database::pool()` 是
 //! crate 私有。为不新增任意 SQL 执行的公共 API，本测试以 `#[cfg(test)]` 模块存在。
 
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
-use usp_app_common::DeviceId;
-use usp_event_model::{EventType, Severity, UnifiedEvent};
+use crate::batch_writer::{BatchWriter, BatchWriterConfig};
+use crate::database::Database;
 use crate::repositories::{
     alert_timeline, alerts_referencing, dns_events_for_correlation, domain_timeline, event_facts,
     instance_timeline, instances_with_pid, ip_timeline, network_events_for_correlation,
     process_facts, process_facts_many, CorrDnsFilter, CorrNetworkFilter, CorrPage,
 };
-use crate::batch_writer::{BatchWriter, BatchWriterConfig};
-use crate::database::Database;
+use chrono::{DateTime, TimeDelta, Utc};
+use aegirn_app_common::DeviceId;
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
 
 const MARKER: &str = "m6.correlation.test";
 
@@ -79,7 +79,7 @@ async fn seed(db: &Database) -> Seeded {
         }),
     );
     let mut parent_start = parent_start;
-    parent_start.process_instance_id = Some(usp_app_common::InstanceId::from(parent_instance));
+    parent_start.process_instance_id = Some(aegirn_app_common::InstanceId::from(parent_instance));
 
     let mut child_start = event(
         device,
@@ -93,7 +93,7 @@ async fn seed(db: &Database) -> Seeded {
             "signer": null, "sha256": null, "completeness": []
         }),
     );
-    child_start.process_instance_id = Some(usp_app_common::InstanceId::from(child_instance));
+    child_start.process_instance_id = Some(aegirn_app_common::InstanceId::from(child_instance));
     let child_start_event = child_start.event_id;
 
     // 子进程无退出事件：用于验证 MissingExit 而不是"仍在运行"
@@ -110,7 +110,7 @@ async fn seed(db: &Database) -> Seeded {
             "completeness": ["image_path"]
         }),
     );
-    parent_exit.process_instance_id = Some(usp_app_common::InstanceId::from(parent_instance));
+    parent_exit.process_instance_id = Some(aegirn_app_common::InstanceId::from(parent_instance));
 
     // 网络事件：携带 PID 与 conn_id，但**故意不设实例标识**（与真实数据一致）
     let mut network = event(
@@ -144,7 +144,7 @@ async fn seed(db: &Database) -> Seeded {
             "completeness": [], "pid": 9002
         }),
     );
-    dns.process_instance_id = Some(usp_app_common::InstanceId::from(child_instance));
+    dns.process_instance_id = Some(aegirn_app_common::InstanceId::from(child_instance));
     let dns_event = dns.event_id;
 
     // 第二条子进程 DNS：把实例的 last_observed 推到 +5min，
@@ -160,7 +160,7 @@ async fn seed(db: &Database) -> Seeded {
             "query_status": "no_records", "completeness": ["answer_ips"], "pid": 9002
         }),
     );
-    dns_tail.process_instance_id = Some(usp_app_common::InstanceId::from(child_instance));
+    dns_tail.process_instance_id = Some(aegirn_app_common::InstanceId::from(child_instance));
     let dns_tail_event = dns_tail.event_id;
 
     let mut alert = UnifiedEvent::alert(
@@ -198,7 +198,15 @@ async fn seed(db: &Database) -> Seeded {
     writer
         .write_batch(
             db,
-            &[parent_start, child_start, parent_exit, network, dns, dns_tail, alert],
+            &[
+                parent_start,
+                child_start,
+                parent_exit,
+                network,
+                dns,
+                dns_tail,
+                alert,
+            ],
         )
         .await
         .expect("seed insert");
@@ -226,9 +234,8 @@ async fn cleanup(db: &Database, ids: &[uuid::Uuid]) -> i64 {
     if ids.is_empty() {
         return 0;
     }
-    let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "DELETE FROM security_event WHERE event_id IN (",
-    );
+    let mut query =
+        sqlx::QueryBuilder::<sqlx::MySql>::new("DELETE FROM security_event WHERE event_id IN (");
     let mut separated = query.separated(", ");
     for id in ids {
         separated.push_bind(id.to_string());
@@ -240,8 +247,9 @@ async fn cleanup(db: &Database, ids: &[uuid::Uuid]) -> i64 {
         .await
         .expect("cleanup delete");
 
-    let mut verify =
-        sqlx::QueryBuilder::<sqlx::MySql>::new("SELECT COUNT(*) FROM security_event WHERE event_id IN (");
+    let mut verify = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "SELECT COUNT(*) FROM security_event WHERE event_id IN (",
+    );
     let mut separated = verify.separated(", ");
     for id in ids {
         separated.push_bind(id.to_string());
@@ -256,8 +264,8 @@ async fn cleanup(db: &Database, ids: &[uuid::Uuid]) -> i64 {
 }
 
 async fn connect() -> Option<Database> {
-    let Ok(url) = std::env::var("USP_DATABASE_URL") else {
-        eprintln!("SKIP: USP_DATABASE_URL not set");
+    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
+        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
         return None;
     };
     let db = Database::connect(&url, 4, Duration::from_secs(5))
@@ -278,7 +286,10 @@ async fn mysql_correlation_queries_return_real_evidence() {
         .expect("parent facts present");
     assert_eq!(parent.pid, Some(9001));
     assert_eq!(parent.parent_pid, Some(4));
-    assert!(parent.create_time.is_some(), "start event must give create_time");
+    assert!(
+        parent.create_time.is_some(),
+        "start event must give create_time"
+    );
     assert!(parent.exit_time.is_some(), "exit event must give exit_time");
     assert_eq!(parent.process_name.as_deref(), Some("explorer.exe"));
 
@@ -304,13 +315,22 @@ async fn mysql_correlation_queries_return_real_evidence() {
     assert_eq!(batch.len(), 2);
 
     // 4) 同 PID 实例集合
-    let by_pid = instances_with_pid(&db, seeded.device.as_uuid(), 9002, seeded.window_start, seeded.window_end)
-        .await
-        .expect("instances by pid");
+    let by_pid = instances_with_pid(
+        &db,
+        seeded.device.as_uuid(),
+        9002,
+        seeded.window_start,
+        seeded.window_end,
+    )
+    .await
+    .expect("instances by pid");
     assert_eq!(by_pid.len(), 1, "only the seeded instance uses pid 9002");
 
     // 5) 实例时间线：精确关联的进程/DNS 事件 + PID 推断的网络事件
-    let page = CorrPage { limit: 50, after: None };
+    let page = CorrPage {
+        limit: 50,
+        after: None,
+    };
     let timeline = instance_timeline(
         &db,
         seeded.child,
@@ -329,13 +349,18 @@ async fn mysql_correlation_queries_return_real_evidence() {
     let ids: Vec<&str> = timeline.iter().map(|r| r.event_id.as_str()).collect();
     assert!(ids.contains(&seeded.child_start_event.to_string().as_str()));
     assert!(ids.contains(&seeded.dns_event.to_string().as_str()));
-    assert!(ids.contains(&seeded.network_event.to_string().as_str()), "pid-inferred network event must be included");
+    assert!(
+        ids.contains(&seeded.network_event.to_string().as_str()),
+        "pid-inferred network event must be included"
+    );
     assert!(
         ids.contains(&seeded.dns_tail_event.to_string().as_str()),
         "second instance-attributed dns query must be included"
     );
     // 时间线按 event_time 降序（确定性）
-    assert!(timeline.windows(2).all(|w| w[0].event_time >= w[1].event_time));
+    assert!(timeline
+        .windows(2)
+        .all(|w| w[0].event_time >= w[1].event_time));
 
     // 6) 以 IP 为中心：网络事件 + 响应含该 IP 的 DNS
     let ip_rows = ip_timeline(
@@ -350,7 +375,10 @@ async fn mysql_correlation_queries_return_real_evidence() {
     .expect("ip timeline");
     let types: Vec<&str> = ip_rows.iter().map(|r| r.event_type.as_str()).collect();
     assert!(types.contains(&"network"));
-    assert!(types.contains(&"dns"), "dns answer containing the ip must be included");
+    assert!(
+        types.contains(&"dns"),
+        "dns answer containing the ip must be included"
+    );
 
     // 7) 以域名为中心：大小写与尾点规范化后命中
     let domain_rows = domain_timeline(
@@ -364,7 +392,10 @@ async fn mysql_correlation_queries_return_real_evidence() {
     .await
     .expect("domain timeline");
     assert_eq!(domain_rows.len(), 1);
-    assert_eq!(domain_rows[0].related_entity.as_deref(), Some("Example.COM."));
+    assert_eq!(
+        domain_rows[0].related_entity.as_deref(),
+        Some("Example.COM.")
+    );
 
     // 8) 告警 ↔ 事件：显式 source_event_ids 引用
     let alerts = alerts_referencing(
@@ -442,11 +473,15 @@ async fn mysql_correlation_queries_return_real_evidence() {
     assert!(answers.contains("203.0.113.7"));
 
     // 12) 单事件关联要素
-    let facts = event_facts(&db, seeded.network_event, timeline
-        .iter()
-        .find(|r| r.event_id == seeded.network_event.to_string())
-        .map(|r| r.event_time)
-        .expect("network event in timeline"))
+    let facts = event_facts(
+        &db,
+        seeded.network_event,
+        timeline
+            .iter()
+            .find(|r| r.event_id == seeded.network_event.to_string())
+            .map(|r| r.event_time)
+            .expect("network event in timeline"),
+    )
     .await
     .expect("event facts")
     .expect("event facts present");
@@ -454,7 +489,10 @@ async fn mysql_correlation_queries_return_real_evidence() {
     assert_eq!(facts.pid, Some(9002));
     assert_eq!(facts.conn_id.as_deref(), Some("0x1234"));
     assert_eq!(facts.collector_attribution.as_deref(), Some("unmatched"));
-    assert!(facts.process_instance_id.is_none(), "network events carry no instance id");
+    assert!(
+        facts.process_instance_id.is_none(),
+        "network events carry no instance id"
+    );
 
     // 清理并复核：本次创建的行必须全部删除
     assert_eq!(

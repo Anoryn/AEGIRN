@@ -2,7 +2,7 @@
 //!
 //! 运行：
 //! ```text
-//! cargo test -p usp-event-pipeline --test m4_stress -- --ignored --test-threads=1 --nocapture
+//! cargo test -p aegirn-event-pipeline --test m4_stress -- --ignored --test-threads=1 --nocapture
 //! ```
 //!
 //! 这些用例使用**有界小容量**制造真实背压，不依赖 ETW 与数据库，因此结果可重复：
@@ -15,9 +15,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use usp_app_common::{DeviceId, USPResult};
-use usp_event_model::{EventType, Severity, UnifiedEvent};
-use usp_event_pipeline::{
+use aegirn_app_common::{DeviceId, AEGIRNResult};
+use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+use aegirn_event_pipeline::{
     BatchEventSink, BatchPersistOutcome, CollectorLane, EventPreprocessor, IsolatedPipeline,
     IsolationConfig, LaneConfig, SchedulerConfig, StagedBatch,
 };
@@ -33,7 +33,7 @@ struct CountingSink {
 
 #[async_trait]
 impl BatchEventSink for CountingSink {
-    async fn stage(&self, events: &[UnifiedEvent]) -> USPResult<StagedBatch> {
+    async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
         let n = events.len() as u64;
         Ok(StagedBatch {
             first_sequence: 1,
@@ -46,7 +46,7 @@ impl BatchEventSink for CountingSink {
         &self,
         staged: &StagedBatch,
         _events: &[UnifiedEvent],
-    ) -> USPResult<BatchPersistOutcome> {
+    ) -> AEGIRNResult<BatchPersistOutcome> {
         tokio::time::sleep(PER_EVENT * staged.events as u32).await;
         self.persisted
             .fetch_add(staged.events as u64, Ordering::Relaxed);
@@ -68,7 +68,7 @@ struct PassThrough;
 
 #[async_trait]
 impl EventPreprocessor for PassThrough {
-    async fn prepare(&self, event: UnifiedEvent) -> USPResult<Option<UnifiedEvent>> {
+    async fn prepare(&self, event: UnifiedEvent) -> AEGIRNResult<Option<UnifiedEvent>> {
         Ok(Some(event))
     }
     fn name(&self) -> &'static str {
@@ -121,6 +121,12 @@ fn config(
             max_retry_backoff_ms: 20,
             shutdown_timeout_ms: 30_000,
         },
+        // M4 调度语义测试：关闭检测，保持批次/序号断言与既有口径一致。
+        detection: aegirn_event_pipeline::isolation::DetectionConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        behavior: Default::default(),
     }
 }
 
@@ -157,8 +163,7 @@ async fn file_flood_does_not_displace_other_collectors() {
     const FLOOD: u64 = 40_000;
     const SIDE: u64 = 500;
 
-    let (mut pipeline, persisted, _, max_batch) =
-        build(config(2_048, 4_096, 2_048, 1_024, 256));
+    let (mut pipeline, persisted, _, max_batch) = build(config(2_048, 4_096, 2_048, 1_024, 256));
     pipeline.start().unwrap();
 
     let file = pipeline.producer(CollectorLane::File);
@@ -185,7 +190,11 @@ async fn file_flood_does_not_displace_other_collectors() {
     {
         let producer = pipeline.producer(lane);
         for seq in 0..SIDE {
-            if producer.send(event(EventType::File, seq)).await.is_accepted() {
+            if producer
+                .send(event(EventType::File, seq))
+                .await
+                .is_accepted()
+            {
                 side_accepted[index] += 1;
             }
         }
@@ -208,7 +217,10 @@ async fn file_flood_does_not_displace_other_collectors() {
     );
 
     // 结构性断言：文件 lane 有界（必丢），其他三条 lane 一条不丢。
-    assert!(file_accepted < FLOOD, "bounded file lane must reject under flood");
+    assert!(
+        file_accepted < FLOOD,
+        "bounded file lane must reject under flood"
+    );
     assert_eq!(
         side_accepted,
         [SIDE, SIDE, SIDE],
@@ -223,7 +235,10 @@ async fn file_flood_does_not_displace_other_collectors() {
         "accepted events must all reach persistence"
     );
     assert_eq!(persisted.load(Ordering::Relaxed), metrics.events_persisted);
-    assert!(max_batch.load(Ordering::Relaxed) <= 256, "batch cap enforced");
+    assert!(
+        max_batch.load(Ordering::Relaxed) <= 256,
+        "batch cap enforced"
+    );
 }
 
 /// 测试二：网络洪峰不直接挤占其他采集器。
@@ -240,7 +255,11 @@ async fn network_flood_does_not_displace_other_collectors() {
     let flood = tokio::spawn(async move {
         let mut accepted = 0u64;
         for seq in 0..FLOOD {
-            if network.send(event(EventType::Network, seq)).await.is_accepted() {
+            if network
+                .send(event(EventType::Network, seq))
+                .await
+                .is_accepted()
+            {
                 accepted += 1;
             }
         }
@@ -259,7 +278,11 @@ async fn network_flood_does_not_displace_other_collectors() {
     {
         let producer = pipeline.producer(lane);
         for seq in 0..SIDE {
-            if producer.send(event(EventType::Dns, seq)).await.is_accepted() {
+            if producer
+                .send(event(EventType::Dns, seq))
+                .await
+                .is_accepted()
+            {
                 side_accepted[index] += 1;
             }
         }
@@ -293,7 +316,11 @@ async fn all_lanes_saturated_stay_fair_and_complete() {
         floods.push(tokio::spawn(async move {
             let mut accepted = 0u64;
             for seq in 0..PER_LANE {
-                if producer.send(event(EventType::File, seq)).await.is_accepted() {
+                if producer
+                    .send(event(EventType::File, seq))
+                    .await
+                    .is_accepted()
+                {
                     accepted += 1;
                 }
             }
@@ -336,7 +363,11 @@ async fn all_lanes_saturated_stay_fair_and_complete() {
     assert!(max_batch.load(Ordering::Relaxed) <= 128);
     let health = pipeline.health();
     for lane in &health.lanes {
-        assert!(lane.depth <= lane.capacity, "lane {} exceeded capacity", lane.lane);
+        assert!(
+            lane.depth <= lane.capacity,
+            "lane {} exceeded capacity",
+            lane.lane
+        );
     }
     // 公平性：没有哪条 lane 占到已落盘事件的 60% 以上（权重 3/2/3/2，理论份额约 30%）。
     for lane in &metrics.lanes {
