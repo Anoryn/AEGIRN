@@ -121,7 +121,7 @@ impl WindowsProcessCollector {
             );
         }
         if self.probe.stale_session {
-            warn!(
+            info!(
                 session = %self.config.session_name,
                 "a stale ETW session with the same name exists and will be stopped"
             );

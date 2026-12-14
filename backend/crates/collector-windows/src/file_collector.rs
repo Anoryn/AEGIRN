@@ -8,8 +8,8 @@
 //! - 进程归因复用 M1 的 `InstanceTracker`（共享同一份实例标识），并显式区分
 //!   "存活实例命中 / 近期退出命中 / 未关联 / PID 复用拒绝"。
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -21,9 +21,9 @@ use tracing::{debug, error, info, warn};
 use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
 use aegirn_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
 use aegirn_collector_core::{
-    channel, FileAlert, FileCollectorConfig, FileCollectorMetrics, FileEventBridge, FileEventKind,
-    FilePathCache, FileSignal, InstanceTracker, PathSource, ProcessAttribution, RawFileEvent,
-    ResolvedFileEvent, ResolvedFileEventSink, SubmitOutcome,
+    channel, FileAlert, FileAlertKind, FileCollectorConfig, FileCollectorMetrics, FileEventBridge,
+    FileEventKind, FilePathCache, FileSignal, InstanceTracker, PathSource, ProcessAttribution,
+    RawFileEvent, ResolvedFileEvent, ResolvedFileEventSink, SubmitOutcome,
 };
 
 use crate::constants::{FILE_KEYWORDS_DEFAULT, FILE_KEYWORDS_IO, KERNEL_FILE_PROVIDER};
@@ -120,6 +120,7 @@ impl WriteTracker {
                 self.entries.remove(&key);
                 self.alerts_emitted = self.alerts_emitted.saturating_add(1);
                 let alert = FileAlert {
+                    kind: FileAlertKind::LargeFileWrite,
                     event_time: at,
                     pid: key.0,
                     path: key.1,
@@ -127,6 +128,7 @@ impl WriteTracker {
                     threshold_bytes: threshold,
                     window_secs,
                     removable_drive: removable,
+                    sha256: None,
                     process_instance_id: None,
                     correlation_id: None,
                 };
@@ -160,6 +162,7 @@ impl WriteTracker {
             self.entries.remove(&key);
             self.alerts_emitted = self.alerts_emitted.saturating_add(1);
             let alert = FileAlert {
+                kind: FileAlertKind::LargeFileWrite,
                 event_time: at,
                 pid: key.0,
                 path: key.1,
@@ -167,12 +170,150 @@ impl WriteTracker {
                 threshold_bytes: threshold,
                 window_secs,
                 removable_drive: removable,
+                sha256: None,
                 process_instance_id: None,
                 correlation_id: None,
             };
             return Some((alert, bytes));
         }
         None
+    }
+}
+
+// ---- 恶意文件落地查杀 --------------------------------------------------------
+
+/// 高危可执行后缀（小写比较）。落地于高危目录的可执行/脚本文件是常见投毒载荷。
+const HIGH_RISK_EXTENSIONS: [&str; 6] = [".exe", ".dll", ".scr", ".vbs", ".ps1", ".bat"];
+
+/// 高危落地目录标记（小写包含匹配）。覆盖 `C:\Users\Public`、任意用户的
+/// `%TEMP%`（`...\AppData\Local\Temp\`）与浏览器 `Downloads` 目录。
+const HIGH_RISK_DIR_MARKERS: [&str; 3] = [
+    r"c:\users\public\",
+    r"\appdata\local\temp\",
+    r"\downloads\",
+];
+
+/// 系统目录豁免前缀：Windows 目录（含 System32/SysWOW64）下的可执行文件属于
+/// 系统正常行为，不触发落地告警。
+const SYSTEM_SAFE_PREFIXES: [&str; 1] = [r"c:\windows\"];
+
+/// 预置测试黑名单：SHA-256 of 空内容（0 字节）。用于验证"创建空文件即命中"的
+/// 端到端链路；生产环境通过 [`HashBlacklist::add`] 动态下发情报。
+const TEST_MALICIOUS_HASH: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// 本地内存恶意样本 SHA-256 黑名单。
+///
+/// 读多写少、临界区极短，标准库 `RwLock` 足够；`add` 是动态添加接口，
+/// 留给后续管理通道（IOC 情报下发）调用。
+#[derive(Debug, Default)]
+pub struct HashBlacklist {
+    entries: RwLock<HashSet<String>>,
+}
+
+impl HashBlacklist {
+    /// 预置测试样本的黑名单（含空文件摘要）。
+    pub fn with_test_entries() -> Self {
+        let blacklist = Self::default();
+        blacklist.add(TEST_MALICIOUS_HASH.to_string());
+        blacklist
+    }
+
+    /// 是否命中黑名单（大小写不敏感）。
+    pub fn contains(&self, hash: &str) -> bool {
+        self.entries
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&hash.to_lowercase())
+    }
+
+    /// 动态添加样本摘要（自动小写归一化）。非法长度/字符的输入被静默拒绝，
+    /// 重复添加无副作用。
+    pub fn add(&self, hash: String) {
+        let hash = hash.trim().to_lowercase();
+        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            self.entries
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(hash);
+        }
+    }
+}
+
+/// 高危落地判定：高危后缀 **且** 位于高危目录 **且** 不在系统目录。
+fn is_high_risk_drop_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    if !HIGH_RISK_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return false;
+    }
+    if SYSTEM_SAFE_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return false;
+    }
+    HIGH_RISK_DIR_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// 分块读取文件并计算 SHA-256（小写十六进制，64 字符）。
+/// 供独立异步任务调用，绝不阻塞 ETW / 分发线程。
+async fn hash_file_sha256(path: &str) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(to_lower_hex(&hasher.finalize()))
+}
+
+fn to_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// 投递落地检测告警并逐结果记账。与写入告警共用同一套背压语义。
+async fn drop_scan_emit(
+    alert: FileAlert,
+    sink: &Arc<dyn ResolvedFileEventSink>,
+    metrics: &Arc<FileCollectorMetrics>,
+    message: &'static str,
+) {
+    warn!(
+        pid = alert.pid,
+        path = %alert.path,
+        sha256 = alert.sha256.as_deref().unwrap_or("-"),
+        message
+    );
+    match sink.submit_alert(alert).await {
+        Ok(SubmitOutcome::Accepted) => FileCollectorMetrics::inc(&metrics.submitted),
+        Ok(SubmitOutcome::Dropped) => {
+            FileCollectorMetrics::inc(&metrics.pipeline_dropped);
+            warn!("file drop alert dropped by pipeline backpressure");
+        }
+        Ok(SubmitOutcome::ProtectionFailed) => {
+            FileCollectorMetrics::inc(&metrics.pipeline_protection_failed);
+        }
+        Ok(SubmitOutcome::Closed) => {
+            FileCollectorMetrics::inc(&metrics.pipeline_closed);
+            warn!("pipeline closed; file drop alert not delivered");
+        }
+        Err(error) => {
+            FileCollectorMetrics::inc(&metrics.sink_errors);
+            warn!(code = error.code(), "file drop alert sink rejected event");
+        }
     }
 }
 
@@ -184,6 +325,8 @@ pub struct WindowsFileCollector {
     cache: Arc<Mutex<FilePathCache>>,
     /// 大文件写入聚合状态机（有界 2000 项）。每次启动重建，避免跨会话复用。
     write_tracker: Arc<Mutex<WriteTracker>>,
+    /// 恶意样本 SHA-256 黑名单。启动时预置测试样本，运行期可动态添加。
+    hash_blacklist: Arc<HashBlacklist>,
     /// M1 的进程实例追踪表（共享句柄）。`None` 表示进程采集器未运行。
     tracker: Option<Arc<Mutex<InstanceTracker>>>,
     session: Option<EtwSession>,
@@ -214,6 +357,7 @@ impl WindowsFileCollector {
             metrics: Arc::new(FileCollectorMetrics::default()),
             cache: Arc::new(Mutex::new(cache)),
             write_tracker: Arc::new(Mutex::new(WriteTracker::new())),
+            hash_blacklist: Arc::new(HashBlacklist::with_test_entries()),
             tracker,
             session: None,
             bridge: None,
@@ -231,6 +375,12 @@ impl WindowsFileCollector {
 
     pub fn metrics(&self) -> Arc<FileCollectorMetrics> {
         self.metrics.clone()
+    }
+
+    /// 恶意样本黑名单句柄：管理通道（IOC 情报下发）可通过
+    /// [`HashBlacklist::add`] 在运行期动态添加检测摘要。
+    pub fn hash_blacklist(&self) -> Arc<HashBlacklist> {
+        self.hash_blacklist.clone()
     }
 
     fn cache_snapshot(&self) -> Option<aegirn_collector_core::PathCacheStats> {
@@ -328,6 +478,7 @@ impl WindowsFileCollector {
                 receiver,
                 self.cache.clone(),
                 self.write_tracker.clone(),
+                self.hash_blacklist.clone(),
                 tracker,
                 self.sink.clone(),
                 self.metrics.clone(),
@@ -482,6 +633,7 @@ async fn dispatch_loop(
     mut receiver: Receiver<FileSignal>,
     cache: Arc<Mutex<FilePathCache>>,
     write_tracker: Arc<Mutex<WriteTracker>>,
+    hash_blacklist: Arc<HashBlacklist>,
     tracker: Option<Arc<Mutex<InstanceTracker>>>,
     sink: Arc<dyn ResolvedFileEventSink>,
     metrics: Arc<FileCollectorMetrics>,
@@ -542,7 +694,9 @@ async fn dispatch_loop(
                 if let Some((mut alert, total)) = generated {
                     alert.process_instance_id = resolved.process.instance_id();
                     alert.correlation_id = resolved.process.correlation();
-                    warn!(
+                    // 告警事件已通过 sink 进入流水线与前端，日志降为 debug：
+                    // 高频写入场景（构建、解压）下每分钟可触发数十次，WARN 会刷屏。
+                    debug!(
                         pid = alert.pid,
                         path = %alert.path,
                         total_bytes = total,
@@ -573,6 +727,77 @@ async fn dispatch_loop(
                 }
             }
             continue;
+        }
+
+        // 恶意文件落地查杀：高危后缀 + 高危目录 + 非系统目录的 Create 事件触发检测。
+        // 中危告警（可疑落地）在分发线程内同步投递；SHA-256 查杀在独立异步任务中
+        // 分块读取取样，绝不阻塞 ETW 回调与本分发循环。
+        if resolved.kind == FileEventKind::Create {
+            if let Some(path) = resolved.path.clone() {
+                if is_high_risk_drop_path(&path) {
+                    let alert = FileAlert {
+                        kind: FileAlertKind::SuspiciousFileDrop,
+                        event_time: resolved.raw.event_time(),
+                        pid: resolved.raw.pid,
+                        path: path.clone(),
+                        total_bytes: 0,
+                        threshold_bytes: 0,
+                        window_secs: 0,
+                        removable_drive: false,
+                        sha256: None,
+                        process_instance_id: resolved.process.instance_id(),
+                        correlation_id: resolved.process.correlation(),
+                    };
+                    drop_scan_emit(
+                        alert,
+                        &sink,
+                        &metrics,
+                        "suspicious file drop: high-risk extension in high-risk location",
+                    )
+                    .await;
+
+                    let blacklist = hash_blacklist.clone();
+                    let hash_sink = sink.clone();
+                    let hash_metrics = metrics.clone();
+                    let pid = resolved.raw.pid;
+                    let event_time = resolved.raw.event_time();
+                    let instance_id = resolved.process.instance_id();
+                    let correlation = resolved.process.correlation();
+                    tokio::spawn(async move {
+                        match hash_file_sha256(&path).await {
+                            Ok(digest) => {
+                                if blacklist.contains(&digest) {
+                                    let alert = FileAlert {
+                                        kind: FileAlertKind::MaliciousFileDrop,
+                                        event_time,
+                                        pid,
+                                        path,
+                                        total_bytes: 0,
+                                        threshold_bytes: 0,
+                                        window_secs: 0,
+                                        removable_drive: false,
+                                        sha256: Some(digest),
+                                        process_instance_id: instance_id,
+                                        correlation_id: correlation,
+                                    };
+                                    drop_scan_emit(
+                                        alert,
+                                        &hash_sink,
+                                        &hash_metrics,
+                                        "malicious file drop: sha256 blacklist hit",
+                                    )
+                                    .await;
+                                }
+                            }
+                            // 取样失败通常意味着文件在落地后被立即删除/重命名
+                            //（恶意载荷的常见形态），可疑落地告警已覆盖，仅记诊断。
+                            Err(error) => {
+                                debug!(%error, "drop hash sampling failed before read completed");
+                            }
+                        }
+                    });
+                }
+            }
         }
 
         match sink.submit(resolved).await {
@@ -733,6 +958,7 @@ mod tests {
     struct CountingSink {
         accepted: Arc<AtomicUsize>,
         paths: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        alerts: Arc<Mutex<Vec<FileAlert>>>,
     }
 
     #[async_trait]
@@ -743,6 +969,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((event.path.clone().unwrap_or_default(), event.old_path.clone()));
+            Ok(SubmitOutcome::Accepted)
+        }
+
+        async fn submit_alert(&self, alert: FileAlert) -> AEGIRNResult<SubmitOutcome> {
+            self.alerts.lock().unwrap().push(alert);
             Ok(SubmitOutcome::Accepted)
         }
 
@@ -837,12 +1068,14 @@ mod tests {
         let sink = Arc::new(CountingSink {
             accepted: Arc::new(AtomicUsize::new(0)),
             paths: paths.clone(),
+            alerts: Arc::new(Mutex::new(Vec::new())),
         });
         let metrics = Arc::new(FileCollectorMetrics::default());
         let handle = tokio::spawn(dispatch_loop(
             receiver,
             cache.clone(),
             Arc::new(Mutex::new(WriteTracker::new())),
+            Arc::new(HashBlacklist::default()),
             Some(tracker),
             sink.clone(),
             metrics.clone(),
@@ -933,12 +1166,14 @@ mod tests {
         let sink = Arc::new(CountingSink {
             accepted: Arc::new(AtomicUsize::new(0)),
             paths: Arc::new(Mutex::new(Vec::new())),
+            alerts: Arc::new(Mutex::new(Vec::new())),
         });
         let metrics = Arc::new(FileCollectorMetrics::default());
         let handle = tokio::spawn(dispatch_loop(
             receiver,
             cache.clone(),
             Arc::new(Mutex::new(WriteTracker::new())),
+            Arc::new(HashBlacklist::default()),
             None,
             sink.clone(),
             metrics.clone(),
@@ -966,5 +1201,129 @@ mod tests {
         assert_eq!(sink.accepted.load(Ordering::SeqCst), 1);
         // 通过 FileKey 命中（事件本身没有 FileObject 映射）。
         assert_eq!(metrics.snapshot(None).submitted, 1);
+    }
+
+    /// 高危落地判定：后缀、目录、系统豁免三个条件必须同时成立。
+    #[test]
+    fn high_risk_drop_path_detection() {
+        // 高危后缀 + 高危目录：命中。
+        assert!(is_high_risk_drop_path(r"C:\Users\Public\payload.exe"));
+        assert!(is_high_risk_drop_path(r"C:\Users\Public\downloader.dll"));
+        assert!(is_high_risk_drop_path(
+            r"C:\Users\alice\AppData\Local\Temp\run.vbs"
+        ));
+        assert!(is_high_risk_drop_path(r"C:\Users\alice\Downloads\setup.bat"));
+        // 大小写不敏感。
+        assert!(is_high_risk_drop_path(r"c:\users\public\OLD.SCR"));
+
+        // 非高危后缀：不命中。
+        assert!(!is_high_risk_drop_path(r"C:\Users\Public\report.pdf"));
+        // 高危后缀但不在高危目录：不命中。
+        assert!(!is_high_risk_drop_path(r"D:\work\tools\build.ps1"));
+        // 系统目录豁免：Windows/System32 下的可执行文件是正常行为。
+        assert!(!is_high_risk_drop_path(r"C:\Windows\System32\kernel32.dll"));
+        assert!(!is_high_risk_drop_path(r"C:\Windows\SysWOW64\legacy.exe"));
+    }
+
+    /// 预置测试黑名单必须等于"空内容"的 SHA-256：保证创建空文件即可复现命中。
+    #[test]
+    fn empty_input_hashes_to_the_builtin_test_entry() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(to_lower_hex(&Sha256::digest([])), TEST_MALICIOUS_HASH);
+    }
+
+    /// 端到端：在一个 `\AppData\Local\Temp\` 形态的高危目录落地一个空的 .exe →
+    /// 先触发可疑落地告警（中危），异步 Hash 查杀随后命中黑名单，
+    /// 触发恶意落地告警（最高危，携带摘要）。
+    #[tokio::test]
+    async fn malicious_file_drop_alert_fires_on_blacklist_hit() {
+        // 测试进程的 temp_dir 可能被环境重定向（如沙箱托管目录），
+        // 因此在 temp_dir 下合成一个带 `\AppData\Local\Temp\` 标记段的路径，
+        // 保证判定与环境无关。
+        let dir = std::env::temp_dir()
+            .join("aegirn_drop_scan")
+            .join(r"AppData\Local\Temp");
+        std::fs::create_dir_all(&dir).expect("创建合成高危目录");
+        let path = dir.join("aegirn_drop_scan_test.exe");
+        std::fs::File::create(&path).expect("创建空测试文件");
+        assert!(
+            is_high_risk_drop_path(path.to_str().expect("temp path")),
+            "测试前置：合成路径必须命中高危落地判定"
+        );
+
+        let (bridge, receiver) = channel::<FileSignal>(8);
+        let cache = Arc::new(Mutex::new(FilePathCache::new(64, 120)));
+        let alerts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(CountingSink {
+            accepted: Arc::new(AtomicUsize::new(0)),
+            paths: Arc::new(Mutex::new(Vec::new())),
+            alerts: alerts.clone(),
+        });
+        let metrics = Arc::new(FileCollectorMetrics::default());
+        let handle = tokio::spawn(dispatch_loop(
+            receiver,
+            cache.clone(),
+            Arc::new(Mutex::new(WriteTracker::new())),
+            Arc::new(HashBlacklist::with_test_entries()),
+            None,
+            sink.clone(),
+            metrics.clone(),
+            Vec::new(),
+        ));
+
+        assert_eq!(
+            bridge.try_offer(FileSignal::Event(raw(
+                FileEventKind::Create,
+                77,
+                Some(path.to_str().expect("temp path"))
+            ))),
+            aegirn_collector_core::BridgeOffer::Accepted
+        );
+        drop(bridge);
+        handle.await.unwrap();
+
+        // Hash 查杀在独立任务中执行，轮询等待其落地（上限 2 秒）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while alerts.lock().unwrap().len() < 2
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let emitted = alerts.lock().unwrap().clone();
+        assert_eq!(
+            emitted.len(),
+            2,
+            "必须同时产出可疑落地与恶意落地两条告警"
+        );
+        assert_eq!(
+            emitted[0].kind,
+            FileAlertKind::SuspiciousFileDrop,
+            "第一条为可疑落地（中危检测事实）"
+        );
+        assert_eq!(emitted[1].kind, FileAlertKind::MaliciousFileDrop);
+        assert_eq!(
+            emitted[1].sha256.as_deref(),
+            Some(TEST_MALICIOUS_HASH),
+            "恶意告警必须携带命中的摘要"
+        );
+        assert_eq!(emitted[0].pid, 4242);
+        assert_eq!(emitted[1].pid, 4242);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 黑名单动态添加接口：添加后即可命中，且非法输入被拒绝。
+    #[test]
+    fn hash_blacklist_supports_dynamic_addition() {
+        let blacklist = HashBlacklist::default();
+        assert!(!blacklist.contains(TEST_MALICIOUS_HASH));
+        blacklist.add(TEST_MALICIOUS_HASH.to_string());
+        assert!(blacklist.contains(TEST_MALICIOUS_HASH));
+        assert!(blacklist.contains(TEST_MALICIOUS_HASH.to_uppercase().as_str()));
+        // 重复添加与非法输入均无副作用。
+        blacklist.add(TEST_MALICIOUS_HASH.to_string());
+        blacklist.add("not-a-hash".to_string());
+        assert!(!blacklist.contains("not-a-hash"));
     }
 }

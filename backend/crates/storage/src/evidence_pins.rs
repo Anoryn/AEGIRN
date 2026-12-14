@@ -13,6 +13,7 @@
 //!   `(严重级别, 固定时间)` 取前 N 条，而不是简单地取最旧的 N 条。
 //! - **不做外部 I/O**：只被写入路径与清理路径同步查询，临界区极短，不跨 `await`。
 
+use crate::database::Database;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -313,7 +314,24 @@ pub async fn hydrate_with(
     pins: &EvidencePinSet,
     window: Duration,
     max_alerts: usize,
-) -> Result<HydrationReport, sqlx::Error> {
+) -> Result<HydrationReport, sqlx::Error>
+    {
+        match db.inner() {
+            crate::dialect::DbInner::MySql(pool) => hydrate_with__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, pins, window, max_alerts).await,
+            crate::dialect::DbInner::Sqlite(pool) => hydrate_with__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, pins, window, max_alerts).await,
+        }
+    }
+
+    async fn hydrate_with__impl_mysql(
+        db: &Database,
+        pool: &sqlx::MySqlPool,
+        dialect: crate::dialect::Dialect,
+        pins: &EvidencePinSet,
+        window: Duration,
+        max_alerts: usize,
+    ) -> Result<HydrationReport, sqlx::Error>
+    
+    {
     let max_alerts = max_alerts.clamp(1, 10_000);
     let since = (Utc::now() - TimeDelta::from_std(window).unwrap_or_default()).naive_utc();
     // 多取一行用于判定「是否还有未覆盖的告警」，不伪装成完整覆盖。
@@ -325,7 +343,66 @@ pub async fn hydrate_with(
     )
     .bind(since)
     .bind(fetch)
-    .fetch_all(db.pool())
+    .fetch_all(pool)
+    .await?;
+
+    let truncated = rows.len() > max_alerts;
+    let mut grouped: Vec<(u8, Vec<Uuid>)> = Vec::new();
+    let mut scanned = 0u64;
+    for (severity, payload) in rows.into_iter().take(max_alerts) {
+        scanned += 1;
+        let ids: Vec<Uuid> = payload
+            .get("source_event_ids")
+            .and_then(|value| value.as_array())
+            .map(|list| {
+                list.iter()
+                    .take(MAX_HYDRATE_REFS_PER_ALERT)
+                    .filter_map(|item| item.as_str())
+                    .filter_map(|text| Uuid::parse_str(text).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !ids.is_empty() {
+            grouped.push((severity_weight_of(severity), ids));
+        }
+    }
+    let mut report = HydrationReport {
+        alerts_scanned: scanned,
+        references_pinned: 0,
+        truncated,
+    };
+    if grouped.is_empty() {
+        return Ok(report);
+    }
+    grouped.sort_by(|a, b| b.0.cmp(&a.0));
+    for (weight, ids) in grouped {
+        report.references_pinned += pins.pin_many_weighted(ids, weight) as u64;
+    }
+    Ok(report)
+}
+
+    async fn hydrate_with__impl_sqlite(
+        db: &Database,
+        pool: &sqlx::SqlitePool,
+        dialect: crate::dialect::Dialect,
+        pins: &EvidencePinSet,
+        window: Duration,
+        max_alerts: usize,
+    ) -> Result<HydrationReport, sqlx::Error>
+    
+    {
+    let max_alerts = max_alerts.clamp(1, 10_000);
+    let since = (Utc::now() - TimeDelta::from_std(window).unwrap_or_default()).naive_utc();
+    // 多取一行用于判定「是否还有未覆盖的告警」，不伪装成完整覆盖。
+    let fetch = (max_alerts as u32).saturating_add(1);
+    let rows: Vec<(i8, serde_json::Value)> = sqlx::query_as(
+        "SELECT severity, payload FROM security_event \
+         WHERE event_type = 'alert' AND event_time >= ? \
+         ORDER BY event_time DESC LIMIT ?",
+    )
+    .bind(since)
+    .bind(fetch)
+    .fetch_all(pool)
     .await?;
 
     let truncated = rows.len() > max_alerts;

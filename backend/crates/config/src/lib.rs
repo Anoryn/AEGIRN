@@ -7,11 +7,16 @@ pub mod device;
 pub mod loader;
 pub mod model;
 pub mod paths;
+pub mod storage_settings;
 
 pub use loader::{config_path_from_env, load, load_from_path, write_default_template};
 pub use model::{
-    AppConfig, CollectionConfig, DatabaseConfig, LoggingConfig, MaintenanceConfig, PathsConfig,
-    ServerConfig,
+    AppConfig, CollectionConfig, DatabaseBackend, DatabaseConfig, LoggingConfig, MaintenanceConfig,
+    PathsConfig, ServerConfig,
 };
 pub use device::{device_id_path, load_or_create_device_id, DEVICE_ID_RELATIVE_PATH};
 pub use paths::{ensure_storage_dir, ResolvedPaths, DATA_DIR_ENV, MIN_FREE_BYTES};
+pub use storage_settings::{
+    load as load_storage_backend, save as save_storage_backend, storage_backend_path,
+    StorageBackendSettings,
+};

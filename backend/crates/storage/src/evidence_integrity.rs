@@ -15,7 +15,6 @@
 use std::collections::HashSet;
 
 use serde::Serialize;
-use sqlx::MySqlPool;
 use tracing::warn;
 
 use crate::database::Database;
@@ -91,11 +90,26 @@ pub async fn check_alerts(
     db: &Database,
     alerts: &[(String, serde_json::Value)],
 ) -> Result<Vec<EvidenceVerdict>, sqlx::Error> {
-    let alerts = &alerts[..alerts.len().min(MAX_ALERTS_PER_CHECK)];
+    match db.inner() {
+        crate::dialect::DbInner::MySql(pool) => check_alerts_impl(pool, alerts).await,
+        crate::dialect::DbInner::Sqlite(pool) => check_alerts_impl(pool, alerts).await,
+    }
+}
 
-    // 1) 汇总需要核对的事件 ID（去重、有界）。
-    let mut wanted: HashSet<String> = HashSet::new();
-    let mut per_alert: Vec<(usize, usize)> = Vec::with_capacity(alerts.len());
+async fn check_alerts_impl<DB: sqlx::Database>(
+    pool: &sqlx::Pool<DB>,
+    alerts: &[(String, serde_json::Value)],
+) -> Result<Vec<EvidenceVerdict>, sqlx::Error>
+where
+    for<'a> DB::Arguments<'a>: sqlx::IntoArguments<'a, DB>,
+    for<'r> usize: sqlx::ColumnIndex<DB::Row>,
+    for<'a> String: sqlx::Decode<'a, DB> + sqlx::Type<DB>,
+    for<'a> &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+    for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
+{
+    let alerts = &alerts[..alerts.len().min(MAX_ALERTS_PER_CHECK)];
+    let mut wanted = HashSet::new();
+    let mut per_alert = Vec::with_capacity(alerts.len());
     for (_, payload) in alerts {
         let declared = references_of(payload);
         let take = declared.len().min(MAX_REFS_PER_ALERT);
@@ -104,23 +118,19 @@ pub async fn check_alerts(
         }
         per_alert.push((take, declared.len()));
     }
-
-    // 2) 分块查询实际存在的事件 ID。
     let ids: Vec<String> = wanted.into_iter().collect();
-    let mut existing: HashSet<String> = HashSet::with_capacity(ids.len());
+    let mut existing = HashSet::with_capacity(ids.len());
     for chunk in ids.chunks(ID_CHUNK) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let sql = format!("SELECT event_id FROM security_event WHERE event_id IN ({placeholders})");
         let mut query = sqlx::query_as::<_, (String,)>(&sql);
         for id in chunk {
-            query = query.bind(id);
+            query = query.bind(id.as_str());
         }
-        for (event_id,) in query.fetch_all(pool_of(db)).await? {
+        for (event_id,) in query.fetch_all(pool).await? {
             existing.insert(event_id);
         }
     }
-
-    // 3) 逐告警汇总。
     let mut out = Vec::with_capacity(alerts.len());
     for (index, (alert_id, payload)) in alerts.iter().enumerate() {
         let declared = references_of(payload);
@@ -143,29 +153,41 @@ pub async fn check_alerts(
     Ok(out)
 }
 
-/// 整库级别的悬空引用抽样统计（只读、有界），用于运维判断证据链健康度。
-///
-/// `sample` 为参与抽样的最近告警数（上限 [`MAX_ALERTS_PER_CHECK`]）。
 pub async fn sample_recent(
     db: &Database,
     sample: usize,
 ) -> Result<Vec<EvidenceVerdict>, sqlx::Error> {
+    match db.inner() {
+        crate::dialect::DbInner::MySql(pool) => sample_recent_impl(pool, sample).await,
+        crate::dialect::DbInner::Sqlite(pool) => sample_recent_impl(pool, sample).await,
+    }
+}
+
+async fn sample_recent_impl<DB: sqlx::Database>(
+    pool: &sqlx::Pool<DB>,
+    sample: usize,
+) -> Result<Vec<EvidenceVerdict>, sqlx::Error>
+where
+    for<'a> DB::Arguments<'a>: sqlx::IntoArguments<'a, DB>,
+    for<'r> usize: sqlx::ColumnIndex<DB::Row>,
+    for<'a> String: sqlx::Decode<'a, DB> + sqlx::Type<DB>,
+    for<'a> serde_json::Value: sqlx::Decode<'a, DB> + sqlx::Type<DB>,
+    u32: for<'a> sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+    for<'a> &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+    for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
+{
     let sample = sample.clamp(1, MAX_ALERTS_PER_CHECK);
     let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
         "SELECT event_id, payload FROM security_event \
          WHERE event_type = 'alert' ORDER BY event_time DESC LIMIT ?",
     )
     .bind(sample as u32)
-    .fetch_all(pool_of(db))
+    .fetch_all(pool)
     .await?;
     if rows.is_empty() {
         warn!("no alert rows available for evidence integrity sampling");
     }
-    check_alerts(db, &rows).await
-}
-
-fn pool_of(db: &Database) -> &MySqlPool {
-    db.pool()
+    check_alerts_impl(pool, &rows).await
 }
 
 #[cfg(test)]

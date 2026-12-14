@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,7 +6,7 @@ use chrono::{DateTime, Utc};
 use tokio::net::TcpListener;
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 use aegirn_auth::{Role, TokenVerifier};
-use aegirn_config::ServerConfig;
+use aegirn_config::{DatabaseBackend, ServerConfig};
 use aegirn_diagnostics::HealthAggregator;
 use aegirn_storage::Database;
 
@@ -21,6 +22,12 @@ pub struct AppState {
     pub started_at: DateTime<Utc>,
     pub request_timeout: Duration,
     pub monitoring: Option<MonitoringReceiver>,
+    /// 存储后端选择文件（数据库之外）。
+    pub storage_settings_path: Option<PathBuf>,
+    /// 主配置中的默认后端，供前端显示“已选择/运行中”差异。
+    pub configured_backend: DatabaseBackend,
+    /// 数据根目录，用于解析隔离区目录。
+    pub data_root: Option<PathBuf>,
 }
 
 impl AppState {
@@ -39,7 +46,23 @@ impl AppState {
             started_at: Utc::now(),
             request_timeout,
             monitoring: None,
+            storage_settings_path: None,
+            configured_backend: DatabaseBackend::Sqlite,
+            data_root: None,
         }
+    }
+
+    /// 绑定存储后端设置（仅服务启动时调用一次）。
+    pub fn with_storage_settings(mut self, path: PathBuf, backend: DatabaseBackend) -> Self {
+        self.storage_settings_path = Some(path);
+        self.configured_backend = backend;
+        self
+    }
+
+    /// 绑定数据根目录（仅服务启动时调用一次）。
+    pub fn with_data_root(mut self, root: PathBuf) -> Self {
+        self.data_root = Some(root);
+        self
     }
 
     pub fn uptime_seconds(&self) -> i64 {

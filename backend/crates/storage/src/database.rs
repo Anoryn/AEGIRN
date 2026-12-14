@@ -1,16 +1,30 @@
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::mysql::MySqlPoolOptions;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::MySqlPool;
+use sqlx::SqlitePool;
 use tracing::info;
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
-/// 数据库连接封装。唯一持有 [`MySqlPool`] 的类型。
+use crate::dialect::{Backend, DbInner, Dialect};
+
+/// 数据库连接封装。唯一持有连接池的类型；运行时持有 MySQL 或 SQLite 之一。
 #[derive(Debug, Clone)]
 pub struct Database {
-    pool: MySqlPool,
+    inner: PoolKind,
+    /// SQLite 文件绝对路径，用于容量与磁盘统计。
+    sqlite_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+enum PoolKind {
+    MySql(MySqlPool),
+    Sqlite(SqlitePool),
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -32,24 +46,15 @@ impl DatabaseMetrics {
     }
 }
 
-/// binlog 物理占用快照（文件系统口径）。
-///
-/// 依据：`SHOW BINARY LOGS` 需要 `REPLICATION CLIENT` 权限，应用账号通常不具备；
-/// binlog 与数据目录同卷，用文件大小求和同样是真实口径，且不依赖额外授权。
-/// 目录不可读时返回错误，调用方必须记为「未知」，绝不当作 0。
+/// binlog 物理占用快照（文件系统口径；仅 MySQL 有意义）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct BinlogFootprint {
-    /// 正在使用的 binlog 文件数（不含 `.index`）。
     pub files: u32,
-    /// 全部 binlog 文件总字节数。
     pub total_bytes: u64,
-    /// 最旧文件的修改时间。
     pub oldest_modified: Option<DateTime<Utc>>,
-    /// 最新文件的修改时间。
     pub newest_modified: Option<DateTime<Utc>>,
 }
 
-/// `name` 是否为 binlog 数据文件（`<host>-bin.<数字>`，排除 `.index`）。
 fn is_binlog_data_file(name: &str) -> bool {
     let Some((_, suffix)) = name.rsplit_once('.') else {
         return false;
@@ -57,7 +62,7 @@ fn is_binlog_data_file(name: &str) -> bool {
     name.contains("-bin.") && !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// 本库容量统计（数据与索引逻辑占用，来自 information_schema.partitions）。
+/// 本库容量统计。MySQL 来自 information_schema；SQLite 来自 PRAGMA + 文件大小。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaSize {
     pub data_bytes: u64,
@@ -66,8 +71,6 @@ pub struct SchemaSize {
 }
 
 impl SchemaSize {
-    /// 对 SUM 结果做 NULL/DECIMAL/负值归一化；`parts` 为参与统计的表或分区行数。
-    /// 返回 None 表示统计不可用（不得当作 0 容量）。
     pub fn from_raw(data: Option<i64>, index: Option<i64>, parts: i64) -> Option<Self> {
         if parts <= 0 || data.is_none() || index.is_none() {
             return None;
@@ -83,8 +86,18 @@ impl SchemaSize {
 }
 
 impl Database {
-    /// 建立连接池。连接串由调用方从环境变量读取，禁止硬编码在源码中。
+    /// 兼容旧调用方的 MySQL 连接方式。新代码应使用 [`Database::connect_mysql`]
+    /// 或 [`Database::connect_sqlite`]。
     pub async fn connect(
+        url: &str,
+        max_connections: u32,
+        acquire_timeout: Duration,
+    ) -> AEGIRNResult<Self> {
+        Self::connect_mysql(url, max_connections, acquire_timeout).await
+    }
+
+    /// 建立 MySQL 连接池。连接串由调用方从环境变量读取，禁止硬编码在源码中。
+    pub async fn connect_mysql(
         url: &str,
         max_connections: u32,
         acquire_timeout: Duration,
@@ -101,121 +114,285 @@ impl Database {
                 ))
             })?;
 
-        info!("database connection pool established");
-        Ok(Self { pool })
+        info!("mysql database connection pool established");
+        Ok(Self {
+            inner: PoolKind::MySql(pool),
+            sqlite_path: None,
+        })
     }
 
-    /// 返回内部连接池引用，仅供本 crate 的仓储实现使用。
-    pub(crate) fn pool(&self) -> &MySqlPool {
-        &self.pool
+    /// 建立 SQLite 连接池并执行生产 PRAGMA。
+    ///
+    /// PRAGMA 在**每个连接**上生效：通过 `after_connect` 回调设置，避免
+    /// 多连接场景下只有首连接启用 WAL / foreign_keys。
+    pub async fn connect_sqlite(path: &Path, busy_timeout_ms: u64) -> AEGIRNResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                AEGIRNError::Database(format!(
+                    "cannot create sqlite directory {}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let timeout = Duration::from_millis(busy_timeout_ms.max(100));
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .busy_timeout(timeout)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .auto_vacuum(sqlx::sqlite::SqliteAutoVacuum::Incremental);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(timeout.max(Duration::from_secs(1)))
+            .after_connect(move |connection, _meta| {
+                let busy = busy_timeout_ms.max(100) as i64;
+                Box::pin(async move {
+                    sqlx::query("PRAGMA journal_mode=WAL")
+                        .execute(&mut *connection)
+                        .await?;
+                    sqlx::query("PRAGMA synchronous=NORMAL")
+                        .execute(&mut *connection)
+                        .await?;
+                    sqlx::query("PRAGMA foreign_keys=ON")
+                        .execute(&mut *connection)
+                        .await?;
+                    let pragma = format!("PRAGMA busy_timeout={busy}");
+                    sqlx::query(&pragma).execute(&mut *connection).await?;
+                    Ok(())
+                })
+            })
+            .connect_with(options)
+            .await
+            .map_err(|e| {
+                AEGIRNError::Database(format!(
+                    "cannot connect to SQLite {}: {}",
+                    path.display(),
+                    sanitize_db_error(&e)
+                ))
+            })?;
+        info!(path = %path.display(), "sqlite database connection pool established");
+        Ok(Self {
+            inner: PoolKind::Sqlite(pool),
+            sqlite_path: Some(path.to_path_buf()),
+        })
     }
 
-    /// 开启事务（仅供本 crate 的批量写入器使用）。
-    pub(crate) async fn begin(&self) -> AEGIRNResult<sqlx::Transaction<'_, sqlx::MySql>> {
-        self.pool
+    pub fn backend(&self) -> Backend {
+        match &self.inner {
+            PoolKind::MySql(_) => Backend::MySql,
+            PoolKind::Sqlite(_) => Backend::Sqlite,
+        }
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        match self.backend() {
+            Backend::MySql => Dialect::MYSQL,
+            Backend::Sqlite => Dialect::SQLITE,
+        }
+    }
+
+    /// 仅供 `with_db!` 宏使用。
+    pub(crate) fn inner(&self) -> DbInner<'_> {
+        match &self.inner {
+            PoolKind::MySql(pool) => DbInner::MySql(pool),
+            PoolKind::Sqlite(pool) => DbInner::Sqlite(pool),
+        }
+    }
+
+    /// 仅供旧版 MySQL 专用测试夹具使用；生产代码必须经 `with_db!` 分派。
+    pub fn pool(&self) -> &MySqlPool {
+        self.mysql_pool()
+            .expect("mysql-only test fixture called with sqlite backend")
+    }
+
+    pub fn mysql_pool(&self) -> Option<&MySqlPool> {
+        match &self.inner {
+            PoolKind::MySql(pool) => Some(pool),
+            _ => None,
+        }
+    }
+
+    pub fn sqlite_pool(&self) -> Option<&SqlitePool> {
+        match &self.inner {
+            PoolKind::Sqlite(pool) => Some(pool),
+            _ => None,
+        }
+    }
+
+    /// 开启 MySQL 事务（BatchWriter 使用）。
+    pub(crate) async fn begin_mysql(&self) -> AEGIRNResult<sqlx::Transaction<'_, sqlx::MySql>> {
+        self.mysql_pool()
+            .ok_or_else(|| AEGIRNError::Database("backend is not mysql".to_string()))?
             .begin()
             .await
-            .map_err(|e| AEGIRNError::Database(format!("begin transaction failed: {}", e)))
+            .map_err(|e| AEGIRNError::Database(format!("begin mysql transaction failed: {}", e)))
+    }
+
+    /// 开启 SQLite 事务（BatchWriter 使用）。
+    pub(crate) async fn begin_sqlite(&self) -> AEGIRNResult<sqlx::Transaction<'_, sqlx::Sqlite>> {
+        self.sqlite_pool()
+            .ok_or_else(|| AEGIRNError::Database("backend is not sqlite".to_string()))?
+            .begin()
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("begin sqlite transaction failed: {}", e)))
     }
 
     /// 健康检查。失败时返回错误，由 diagnostics 聚合为 Unhealthy。
     pub async fn health_check(&self) -> AEGIRNResult<()> {
-        sqlx::query("SELECT 1")
-            .execute(self.pool())
-            .await
-            .map_err(|e| {
-                AEGIRNError::Database(format!("health check failed: {}", sanitize_db_error(&e)))
-            })?;
-        Ok(())
+        crate::with_db!(self, |pool, _dialect| health_check_impl(pool).await)
     }
 
     /// 优雅关闭连接池。
     pub async fn close(&self) {
-        self.pool.close().await;
+        match &self.inner {
+            PoolKind::MySql(pool) => pool.close().await,
+            PoolKind::Sqlite(pool) => pool.close().await,
+        }
         info!("database connection pool closed");
     }
 
-    /// 本库容量统计（data+index 逻辑占用）。
-    ///
-    /// 口径：information_schema.partitions 中本 schema 的所有行逐行求和。
-    /// 分区表在该视图中每个分区一行（无重复父表行），普通表一行；因此
-    /// SUM 天然覆盖 security_event 的全部分区且不会与父表重复计算。
-    /// CAST 处理 DECIMAL，COALESCE 处理 NULL；无有效统计行时返回错误，
-    /// 绝不返回虚假的低容量。
-    ///
-    /// 注意：这是**应用层预算口径**，不是 MySQL 硬配额，也不包含
-    /// binlog / undo / redo / 共享表空间与文件系统碎片等实际磁盘占用。
+    /// 本库容量统计（data+index 合计字节）。
     pub async fn schema_size(&self) -> AEGIRNResult<SchemaSize> {
-        let row: (Option<i64>, Option<i64>, i64) = sqlx::query_as(
-            "SELECT CAST(SUM(data_length) AS SIGNED), \
-                    CAST(SUM(index_length) AS SIGNED), \
-                    COUNT(*) \
-             FROM information_schema.partitions WHERE table_schema = DATABASE()",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| AEGIRNError::Database(format!("schema size probe failed: {e}")))?;
-        SchemaSize::from_raw(row.0, row.1, row.2).ok_or_else(|| {
-            AEGIRNError::Database("schema size probe returned no usable partition statistics".into())
-        })
+        match &self.inner {
+            PoolKind::MySql(pool) => {
+                let row: (Option<i64>, Option<i64>, i64) = sqlx::query_as(
+                    "SELECT CAST(SUM(data_length) AS SIGNED), \
+                            CAST(SUM(index_length) AS SIGNED), \
+                            COUNT(*) \
+                     FROM information_schema.partitions WHERE table_schema = DATABASE()",
+                )
+                .fetch_one(pool)
+                .await
+                .map_err(|e| AEGIRNError::Database(format!("schema size failed: {}", e)))?;
+                SchemaSize::from_raw(row.0, row.1, row.2).ok_or_else(|| {
+                    AEGIRNError::Database("schema size statistics unavailable".to_string())
+                })
+            }
+            PoolKind::Sqlite(pool) => {
+                let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+                    .fetch_one(pool)
+                    .await
+                    .map_err(|e| AEGIRNError::Database(format!("sqlite page_count failed: {e}")))?;
+                let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+                    .fetch_one(pool)
+                    .await
+                    .map_err(|e| AEGIRNError::Database(format!("sqlite page_size failed: {e}")))?;
+                let freelist: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+                    .fetch_one(pool)
+                    .await
+                    .map_err(|e| AEGIRNError::Database(format!("sqlite freelist failed: {e}")))?;
+                let used = (page_count - freelist).max(0) as u64;
+                let data_bytes = used.saturating_mul(page_size.max(0) as u64);
+                let path = self.sqlite_path.as_deref().ok_or_else(|| {
+                    AEGIRNError::Database("sqlite file path unavailable".to_string())
+                })?;
+                let file_bytes = std::fs::metadata(path)
+                    .map(|meta| meta.len())
+                    .map_err(|error| {
+                        AEGIRNError::Database(format!(
+                            "cannot stat sqlite file {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                let total_bytes = file_bytes.max(data_bytes);
+                Ok(SchemaSize {
+                    data_bytes,
+                    index_bytes: total_bytes.saturating_sub(data_bytes),
+                    total_bytes,
+                })
+            }
+        }
+    }
+
+    pub async fn schema_size_bytes(&self) -> AEGIRNResult<u64> {
+        Ok(self.schema_size().await?.total_bytes)
     }
 
     /// 数据库实际写入卷的剩余空间（字节）。
-    ///
-    /// 口径：`SELECT @@datadir`（只读）得到的**真实数据目录**，再取该卷的可用空间。
-    /// 这正是 binlog / undo / redo / 表空间共同落盘的位置，因此它是物理磁盘保护的
-    /// 正确探测目标 —— 而不是本项目工作区所在盘。
     pub async fn data_volume_free_bytes(&self) -> Result<u64, String> {
-        let (datadir,): (String,) = sqlx::query_as("SELECT @@datadir")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = datadir.trim();
-        if path.is_empty() {
-            return Err("mysql reported an empty datadir".to_string());
+        match &self.inner {
+            PoolKind::MySql(pool) => {
+                let (datadir,): (String,) = sqlx::query_as("SELECT @@datadir")
+                    .fetch_one(pool)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let path = datadir.trim();
+                if path.is_empty() {
+                    return Err("mysql reported an empty datadir".to_string());
+                }
+                fs2::available_space(path)
+                    .map_err(|error| format!("available_space({path}): {error}"))
+            }
+            PoolKind::Sqlite(_) => {
+                let path = self
+                    .sqlite_path
+                    .as_deref()
+                    .ok_or_else(|| "sqlite path not configured".to_string())?;
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                fs2::available_space(parent)
+                    .map_err(|error| format!("available_space({}): {error}", parent.display()))
+            }
         }
-        fs2::available_space(path).map_err(|error| format!("available_space({path}): {error}"))
     }
 
-    /// 统计 binlog 物理占用（`<datadir>` 下的 `*-bin.<序号>` 文件之和）。
-    ///
-    /// 不执行 `SHOW BINARY LOGS`（无权限），不修改、不删除任何 binlog。
+    /// binlog 占用统计：仅 MySQL。SQLite 返回明确错误（不伪造 0）。
     pub async fn binlog_footprint(&self) -> Result<BinlogFootprint, String> {
+        let PoolKind::MySql(pool) = &self.inner else {
+            return Err("binlog footprint is only available for MySQL".to_string());
+        };
         let (datadir,): (String,) = sqlx::query_as("SELECT @@datadir")
-            .fetch_one(&self.pool)
+            .fetch_one(pool)
             .await
             .map_err(|error| error.to_string())?;
         binlog_footprint_at(datadir.trim())
     }
 
-    /// 兼容旧调用方：返回 data+index 合计字节。
-    pub async fn schema_size_bytes(&self) -> AEGIRNResult<u64> {        Ok(self.schema_size().await?.total_bytes)
-    }
-
-    /// 当前空闲连接数，用于诊断。
     pub fn idle_connections(&self) -> u32 {
-        self.pool.num_idle() as u32
+        match &self.inner {
+            PoolKind::MySql(pool) => pool.num_idle() as u32,
+            PoolKind::Sqlite(pool) => pool.num_idle() as u32,
+        }
     }
 
-    /// Bounded probe for background sampling. SQLx does not expose active MySQL sessions.
+    pub fn pool_size(&self) -> u32 {
+        match &self.inner {
+            PoolKind::MySql(pool) => pool.size(),
+            PoolKind::Sqlite(pool) => pool.size(),
+        }
+    }
+
     pub async fn metrics(&self, timeout: Duration) -> DatabaseMetrics {
         let connected = tokio::time::timeout(timeout, self.health_check())
             .await
             .is_ok_and(|result| result.is_ok());
         DatabaseMetrics {
             connected: Some(connected),
-            pool_connections: Some(self.pool.size()),
+            pool_connections: Some(self.pool_size()),
             idle_connections: Some(self.idle_connections()),
             active_connections: None,
         }
     }
 }
 
-/// 数据库错误文本脱敏（委托 `aegirn_app_common::redact_error_text`）。
-///
-/// 覆盖 `user@host`、连接串 URL、SQL 语句片段与引号内标识符（表名/列名/数据值），
-/// 防止 sqlx 报错把库结构或账户信息泄露给前端或落盘到日志。
-/// `AEGIRNError::Database` 的 Display 亦统一经过同一脱敏器。
+async fn health_check_impl<DB: sqlx::Database>(pool: &sqlx::Pool<DB>) -> AEGIRNResult<()>
+where
+    for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
+    for<'a> DB::Arguments<'a>: sqlx::IntoArguments<'a, DB>,
+{
+    sqlx::query("SELECT 1")
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            AEGIRNError::Database(format!("health check failed: {}", sanitize_db_error(&e)))
+        })?;
+    Ok(())
+}
+
 fn sanitize_db_error(err: &sqlx::Error) -> String {
     aegirn_app_common::redact_error_text(&err.to_string())
 }
@@ -249,11 +426,9 @@ mod tests {
         assert_eq!(size.data_bytes, 700_000_000);
         assert_eq!(size.index_bytes, 250_000_000);
         assert_eq!(size.total_bytes, 950_000_000);
-        // NULL/DECIMAL 输入与空统计不得得到 0 容量。
         assert!(SchemaSize::from_raw(None, Some(1), 3).is_none());
         assert!(SchemaSize::from_raw(Some(1), None, 3).is_none());
         assert!(SchemaSize::from_raw(Some(0), Some(0), 0).is_none());
-        // 负值与溢出上界收敛为 0 / saturating。
         let clamped = SchemaSize::from_raw(Some(-5), Some(-2), 1).unwrap();
         assert_eq!(clamped.total_bytes, 0);
         let maxed = SchemaSize::from_raw(Some(i64::MAX), Some(i64::MAX), 1).unwrap();
@@ -261,7 +436,6 @@ mod tests {
     }
 }
 
-/// 目录级 binlog 统计（纯函数，便于单测；不做任何写操作）。
 fn binlog_footprint_at(dir: &str) -> Result<BinlogFootprint, String> {
     let entries = std::fs::read_dir(dir).map_err(|error| format!("read_dir({dir}): {error}"))?;
     let mut files = 0u32;
@@ -286,7 +460,6 @@ fn binlog_footprint_at(dir: &str) -> Result<BinlogFootprint, String> {
         }
     }
     if files == 0 {
-        // 目录可读但没有任何 binlog 文件：可能是 log_bin 关闭或目录不同 —— 报错而不是报 0。
         return Err(format!("no binlog data files found under {dir}"));
     }
     Ok(BinlogFootprint {
@@ -311,31 +484,21 @@ mod binlog_footprint_tests {
         assert!(!is_binlog_data_file("nostem.000001"));
     }
 
-    /// 真实数据目录（只读）：统计当前 binlog 占用，用于运维核对。
     #[tokio::test]
     #[ignore = "reads the live MySQL datadir (read-only); run explicitly with --ignored"]
     async fn binlog_footprint_probe_on_real_directory() {
         let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
             return;
         };
         let db = crate::database::Database::connect(&url, 1, std::time::Duration::from_secs(5))
             .await
             .expect("connect");
         let footprint = db.binlog_footprint().await.expect("binlog footprint");
-        eprintln!(
-            "binlog files={} total={:.2} GB oldest={:?} newest={:?}",
-            footprint.files,
-            footprint.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            footprint.oldest_modified,
-            footprint.newest_modified
-        );
         assert!(footprint.files > 0);
         assert!(footprint.total_bytes > 0);
         db.close().await;
     }
 
-    /// 目录不存在时返回错误（不伪造 0）。
     #[test]
     fn missing_directory_is_an_error_not_zero() {
         assert!(binlog_footprint_at("Z:/definitely/not/here").is_err());

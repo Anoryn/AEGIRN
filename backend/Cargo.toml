@@ -59,7 +59,7 @@ tracing-appender = "0.2"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
-sqlx = { version = "0.8", features = ["runtime-tokio", "mysql", "macros", "chrono", "uuid", "json"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "mysql", "sqlite", "macros", "chrono", "uuid", "json"] }
 sha2 = "0.10"
 crc32fast = "1"
 fs2 = "0.4"

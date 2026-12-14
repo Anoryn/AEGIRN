@@ -6,6 +6,9 @@
     "token_env": "AEGIRN_API_TOKEN"
   },
   "database": {
+    "backend": "sqlite",
+    "sqlite_path": "var/aegirn.db",
+    "busy_timeout_ms": 5000,
     "url_env": "AEGIRN_DATABASE_URL",
     "max_connections": 10,
     "acquire_timeout_sec": 5,
@@ -82,7 +85,7 @@
     "interval_sec": 3600,
     "delete_batch_size": 500,
     "max_batches_per_cycle": 200,
-    "event_retention_days": 3,
+    "event_retention_days": 1,
     "protected_retention_days": 90,
     "process_retention_days": 90,
     "stat_retention_days": 3,

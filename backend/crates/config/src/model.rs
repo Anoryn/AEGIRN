@@ -291,23 +291,69 @@ impl ServerConfig {
     }
 }
 
+/// 存储后端类型。默认 SQLite（零配置），MySQL 为可选高级后端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseBackend {
+    Sqlite,
+    MySql,
+}
+
+impl std::fmt::Display for DatabaseBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite => f.write_str("sqlite"),
+            Self::MySql => f.write_str("mysql"),
+        }
+    }
+}
+
+impl DatabaseBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::MySql => "mysql",
+        }
+    }
+
+    pub fn parse(value: &str) -> AEGIRNResult<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "sqlite" => Ok(Self::Sqlite),
+            "mysql" => Ok(Self::MySql),
+            _ => Err(AEGIRNError::Config(
+                "database.backend must be sqlite or mysql".to_string(),
+            )),
+        }
+    }
+}
+
 /// 数据库配置。只保存环境变量名，不保存 URL 或密码。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DatabaseConfig {
+    /// 当前启用的后端；默认 sqlite。
+    pub backend: DatabaseBackend,
+    /// MySQL 连接串环境变量名（SQLite 模式下不读取）。
     pub url_env: String,
     pub max_connections: u32,
     pub acquire_timeout_sec: u64,
     pub migrate_on_start: bool,
+    /// SQLite 数据库文件位置（相对路径基于 data_root）。
+    pub sqlite_path: String,
+    /// SQLite busy_timeout（毫秒）。
+    pub busy_timeout_ms: u64,
 }
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
+            backend: DatabaseBackend::Sqlite,
             url_env: "AEGIRN_DATABASE_URL".to_string(),
             max_connections: 10,
             acquire_timeout_sec: 5,
             migrate_on_start: true,
+            sqlite_path: "var/aegirn.db".to_string(),
+            busy_timeout_ms: 5_000,
         }
     }
 }
@@ -327,6 +373,16 @@ impl DatabaseConfig {
         if self.acquire_timeout_sec == 0 {
             return Err(AEGIRNError::Config(
                 "database.acquire_timeout_sec must be > 0".to_string(),
+            ));
+        }
+        if self.sqlite_path.trim().is_empty() {
+            return Err(AEGIRNError::Config(
+                "database.sqlite_path must not be empty".to_string(),
+            ));
+        }
+        if !(100..=60_000).contains(&self.busy_timeout_ms) {
+            return Err(AEGIRNError::Config(
+                "database.busy_timeout_ms must be in 100..=60000".to_string(),
             ));
         }
         Ok(())

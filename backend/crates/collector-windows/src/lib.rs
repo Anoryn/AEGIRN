@@ -53,7 +53,7 @@ pub use dns_collector::{DnsCollectorStatus, WindowsDnsCollector};
 #[cfg(windows)]
 pub use etw::session_exists_named;
 #[cfg(windows)]
-pub use file_collector::WindowsFileCollector;
+pub use file_collector::{HashBlacklist, WindowsFileCollector};
 #[cfg(windows)]
 pub use network_collector::WindowsNetworkCollector;
 #[cfg(not(windows))]

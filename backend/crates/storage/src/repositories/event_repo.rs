@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{FromRow, MySql, QueryBuilder};
+use sqlx::{FromRow, MySql, Sqlite};
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 use aegirn_event_model::{EventType, ProcessAction, Severity};
 use uuid::Uuid;
@@ -312,8 +312,24 @@ impl EventRepository {
         db: &Database,
         event_id: Uuid,
         event_time: DateTime<Utc>,
-    ) -> AEGIRNResult<Option<EventDetailRow>> {
-        let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+    ) -> AEGIRNResult<Option<EventDetailRow>>
+    {
+        match db.inner() {
+            crate::dialect::DbInner::MySql(pool) => Self::detail__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, event_id, event_time).await,
+            crate::dialect::DbInner::Sqlite(pool) => Self::detail__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, event_id, event_time).await,
+        }
+    }
+
+    async fn detail__impl_mysql(
+        db: &Database,
+        pool: &sqlx::MySqlPool,
+        dialect: crate::dialect::Dialect,
+        event_id: Uuid,
+        event_time: DateTime<Utc>,
+    ) -> AEGIRNResult<Option<EventDetailRow>>
+    
+    {
+        let mut query = crate::dialect::DialectQueryBuilder::<MySql>::new(dialect, "SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
         query.push(EVENT_COLUMNS)
             .push(",")
             .push(EVENT_SUMMARY_COLUMN)
@@ -322,7 +338,30 @@ impl EventRepository {
             .push(" AND event_time = ").push_bind(event_time);
         query
             .build_query_as()
-            .fetch_optional(db.pool())
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| AEGIRNError::Database(format!("event lookup failed: {error}")))
+    }
+
+    async fn detail__impl_sqlite(
+        db: &Database,
+        pool: &sqlx::SqlitePool,
+        dialect: crate::dialect::Dialect,
+        event_id: Uuid,
+        event_time: DateTime<Utc>,
+    ) -> AEGIRNResult<Option<EventDetailRow>>
+    
+    {
+        let mut query = crate::dialect::DialectQueryBuilder::<Sqlite>::new(dialect, "SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+        query.push(EVENT_COLUMNS)
+            .push(",")
+            .push(EVENT_SUMMARY_COLUMN)
+            .push(", CASE WHEN JSON_STORAGE_SIZE(payload) <= 65536 THEN payload ELSE NULL END AS payload FROM security_event WHERE event_id = ")
+            .push_bind(event_id.to_string())
+            .push(" AND event_time = ").push_bind(event_time);
+        query
+            .build_query_as()
+            .fetch_optional(pool)
             .await
             .map_err(|error| AEGIRNError::Database(format!("event lookup failed: {error}")))
     }
@@ -339,7 +378,23 @@ impl EventRepository {
         db: &Database,
         filters: &EventWindow,
         network: &NetworkEventFilter,
-    ) -> AEGIRNResult<Vec<EventSummary>> {
+    ) -> AEGIRNResult<Vec<EventSummary>>
+    {
+        match db.inner() {
+            crate::dialect::DbInner::MySql(pool) => Self::page_with_network__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, filters, network).await,
+            crate::dialect::DbInner::Sqlite(pool) => Self::page_with_network__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, filters, network).await,
+        }
+    }
+
+    async fn page_with_network__impl_mysql(
+        db: &Database,
+        pool: &sqlx::MySqlPool,
+        dialect: crate::dialect::Dialect,
+        filters: &EventWindow,
+        network: &NetworkEventFilter,
+    ) -> AEGIRNResult<Vec<EventSummary>>
+    
+    {
         if filters.start >= filters.end
             || filters.end - filters.start > chrono::Duration::days(7)
             || !(1..=100).contains(&filters.limit)
@@ -367,7 +422,7 @@ impl EventRepository {
             (None, Some(required)) => Some(required.event_type()),
             (None, None) => None,
         };
-        let mut query = QueryBuilder::<MySql>::new("SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+        let mut query = crate::dialect::DialectQueryBuilder::<MySql>::new(dialect, "SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
         query
             .push(EVENT_COLUMNS)
             .push(",")
@@ -497,7 +552,178 @@ impl EventRepository {
         query.push(order).push_bind(u32::from(filters.limit) + 1);
         query
             .build_query_as()
-            .fetch_all(db.pool())
+            .fetch_all(pool)
+            .await
+            .map_err(|error| AEGIRNError::Database(format!("event query failed: {error}")))
+    }
+
+    async fn page_with_network__impl_sqlite(
+        db: &Database,
+        pool: &sqlx::SqlitePool,
+        dialect: crate::dialect::Dialect,
+        filters: &EventWindow,
+        network: &NetworkEventFilter,
+    ) -> AEGIRNResult<Vec<EventSummary>>
+    
+    {
+        if filters.start >= filters.end
+            || filters.end - filters.start > chrono::Duration::days(7)
+            || !(1..=100).contains(&filters.limit)
+        {
+            return Err(AEGIRNError::InvalidInput("invalid event query bounds".into()));
+        }
+        filters
+            .file
+            .validate()
+            .map_err(|reason| AEGIRNError::InvalidInput(reason.to_string()))?;
+        network
+            .validate()
+            .map_err(|reason| AEGIRNError::InvalidInput(reason.to_string()))?;
+        // 网络 / DNS 过滤必须与事件类型一致：未给出类型时自动收窄，给出其他类型视为冲突。
+        let kind = network
+            .kind()
+            .map_err(|reason| AEGIRNError::InvalidInput(reason.to_string()))?;
+        let event_type = match (filters.event_type, kind) {
+            (Some(existing), Some(required)) if existing != required.event_type() => {
+                return Err(AEGIRNError::InvalidInput(
+                    "network filters require event_type=network or dns".into(),
+                ));
+            }
+            (Some(existing), _) => Some(existing),
+            (None, Some(required)) => Some(required.event_type()),
+            (None, None) => None,
+        };
+        let mut query = crate::dialect::DialectQueryBuilder::<Sqlite>::new(dialect, "SELECT /*+ MAX_EXECUTION_TIME(750) */ ");
+        query
+            .push(EVENT_COLUMNS)
+            .push(",")
+            .push(EVENT_SUMMARY_COLUMN)
+            .push(" FROM security_event WHERE event_time >= ")
+            .push_bind(filters.start)
+            .push(" AND event_time < ")
+            .push_bind(filters.end);
+        if let Some(event_type) = event_type {
+            query
+                .push(" AND event_type = ")
+                .push_bind(event_type.as_str());
+        }
+        if let Some(severity) = filters.severity {
+            query.push(" AND severity = ").push_bind(severity as i8);
+        }
+        if let Some(device) = filters.device_id {
+            query
+                .push(" AND device_id = ")
+                .push_bind(device.to_string());
+        }
+        if let Some(process) = filters.process_instance_id {
+            query
+                .push(" AND process_instance_id = ")
+                .push_bind(process.to_string());
+        }
+        if let Some(event) = filters.event_id {
+            query.push(" AND event_id = ").push_bind(event.to_string());
+        }
+        // PID 与动作位于 payload 中：限定在时间窗口内扫描，不额外建立 JSON 索引。
+        if let Some(pid) = filters.payload_pid {
+            query
+                .push(" AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')) = ")
+                .push_bind(pid.to_string());
+        }
+        if let Some(action) = filters.process_action.as_ref() {
+            query
+                .push(" AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.action')) = ")
+                .push_bind(match action {
+                    ProcessAction::Start => "start",
+                    ProcessAction::Exit => "exit",
+                });
+        }
+        // 文件维度过滤：payload 的 JSON 提取；路径比较不区分大小写以匹配 Windows 语义。
+        if let Some(operation) = filters.file.operation.as_deref() {
+            query
+                .push(" AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.operation')) = ")
+                .push_bind(operation.to_string());
+        }
+        if let Some(path) = filters.file.path.as_deref() {
+            query
+                .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.path'))) = LOWER(")
+                .push_bind(path.to_string())
+                .push(")");
+        }
+        if let Some(prefix) = filters.file.path_prefix.as_deref() {
+            query
+                .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.path'))) LIKE LOWER(")
+                .push_bind(format!("{}%", escape_like(prefix)))
+                .push(")");
+        }
+        // 网络连接维度（阶段 3 / M3）：等值比较不区分大小写，仅在 event_type=network 下生效。
+        if let Some(protocol) = network.protocol.as_deref() {
+            query
+                .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.protocol'))) = LOWER(")
+                .push_bind(protocol.to_string())
+                .push(")");
+        }
+        if let Some(address) = network.local_address.as_deref() {
+            query
+                .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.local_addr'))) = LOWER(")
+                .push_bind(address.to_string())
+                .push(")");
+        }
+        if let Some(address) = network.remote_address.as_deref() {
+            query
+                .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_addr'))) = LOWER(")
+                .push_bind(address.to_string())
+                .push(")");
+        }
+        if let Some(port) = network.remote_port {
+            query
+                .push(" AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_port')) = ")
+                .push_bind(port.to_string());
+        }
+        // DNS 维度：域名只做等值与后缀匹配（`%.example.com`），禁止 `LIKE '%x%'`；
+        // 用户输入中的 `%` / `_` / `\\` 先转义，避免被当成通配符。
+        if let Some(name) = network.dns_query_name.as_deref() {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            query
+                .push(" AND (LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name'))) = LOWER(")
+                .push_bind(name.to_string())
+                .push(") OR LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name'))) LIKE LOWER(")
+                .push_bind(format!("%.{}", escape_like(name)))
+                .push("))");
+        }
+        if let Some(query_type) = network.dns_query_type.as_deref() {
+            query
+                .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_type'))) = LOWER(")
+                .push_bind(query_type.to_string())
+                .push(")");
+        }
+        if let Some(status) = network.query_status.as_deref() {
+            query
+                .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_status'))) = LOWER(")
+                .push_bind(status.to_string())
+                .push(")");
+        }
+        let (comparison, order) = match filters.order {
+            EventOrder::Asc => (">", " ORDER BY event_time ASC, event_id ASC LIMIT "),
+            EventOrder::Desc => ("<", " ORDER BY event_time DESC, event_id DESC LIMIT "),
+        };
+        if let Some((time, id)) = filters.after {
+            query
+                .push(" AND (event_time ")
+                .push(comparison)
+                .push(" ")
+                .push_bind(time)
+                .push(" OR (event_time = ")
+                .push_bind(time)
+                .push(" AND event_id ")
+                .push(comparison)
+                .push(" ")
+                .push_bind(id.to_string())
+                .push("))");
+        }
+        query.push(order).push_bind(u32::from(filters.limit) + 1);
+        query
+            .build_query_as()
+            .fetch_all(pool)
             .await
             .map_err(|error| AEGIRNError::Database(format!("event query failed: {error}")))
     }

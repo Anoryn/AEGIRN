@@ -288,6 +288,7 @@ impl ConnectionCache {
         }
     }
 
+    #[cfg(test)]
     fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),

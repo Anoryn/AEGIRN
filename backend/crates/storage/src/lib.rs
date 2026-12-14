@@ -5,6 +5,7 @@
 
 pub mod batch_writer;
 pub mod database;
+pub mod dialect;
 pub mod dead_letter;
 pub mod evidence_integrity;
 pub mod evidence_pins;

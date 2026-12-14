@@ -11,7 +11,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{FromRow, MySql, QueryBuilder};
+use sqlx::{FromRow, MySql, QueryBuilder, Sqlite};
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 use aegirn_event_model::{EventType, Severity};
 use uuid::Uuid;
@@ -152,22 +152,74 @@ pub struct RiskEventRepository;
 
 impl RiskEventRepository {
     /// 下推分页查询，返回 `limit + 1` 行用于判断是否还有下一页。
-    pub async fn page(db: &Database, filter: &RiskEventFilter) -> AEGIRNResult<Vec<RiskEventRow>> {
+    pub async fn page(db: &Database, filter: &RiskEventFilter) -> AEGIRNResult<Vec<RiskEventRow>>
+    {
+        match db.inner() {
+            crate::dialect::DbInner::MySql(pool) => Self::page__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, filter).await,
+            crate::dialect::DbInner::Sqlite(pool) => Self::page__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, filter).await,
+        }
+    }
+
+    async fn page__impl_mysql(
+        db: &Database,
+        pool: &sqlx::MySqlPool,
+        dialect: crate::dialect::Dialect,
+        filter: &RiskEventFilter,
+    ) -> AEGIRNResult<Vec<RiskEventRow>>
+    
+    {
         filter
             .validate()
             .map_err(|reason| AEGIRNError::InvalidInput(reason.to_string()))?;
         let mut query = build_query(filter);
         query
             .build_query_as()
-            .fetch_all(db.pool())
+            .fetch_all(pool)
+            .await
+            .map_err(|error| AEGIRNError::Database(format!("risk event query failed: {error}")))
+    }
+
+    async fn page__impl_sqlite(
+        db: &Database,
+        pool: &sqlx::SqlitePool,
+        dialect: crate::dialect::Dialect,
+        filter: &RiskEventFilter,
+    ) -> AEGIRNResult<Vec<RiskEventRow>>
+    
+    {
+        filter
+            .validate()
+            .map_err(|reason| AEGIRNError::InvalidInput(reason.to_string()))?;
+        let mut query = build_query_sqlite(filter);
+        query
+            .build_query_as()
+            .fetch_all(pool)
             .await
             .map_err(|error| AEGIRNError::Database(format!("risk event query failed: {error}")))
     }
 }
 
 /// 构造参数化查询。最简单形式：单表 + event_type + 时间窗 + 排序 + 分页。
-fn build_query(filter: &RiskEventFilter) -> QueryBuilder<'_, MySql> {
-    let mut query = QueryBuilder::<MySql>::new("SELECT ");
+fn build_query(filter: &RiskEventFilter) -> crate::dialect::DialectQueryBuilder<MySql> {
+    let mut query = crate::dialect::DialectQueryBuilder::<MySql>::new(crate::dialect::Dialect::MYSQL, "SELECT ");
+    query
+        .push(RISK_EVENT_COLUMNS)
+        .push(" FROM security_event WHERE event_type = ")
+        .push_bind(EventType::Alert.as_str())
+        .push(" AND event_time >= ")
+        .push_bind(filter.start)
+        .push(" AND event_time < ")
+        .push_bind(filter.end);
+    let order = match filter.order {
+        EventOrder::Asc => " ORDER BY event_time ASC, event_id ASC LIMIT ",
+        EventOrder::Desc => " ORDER BY event_time DESC, event_id DESC LIMIT ",
+    };
+    query.push(order).push_bind(u32::from(filter.limit) + 1);
+    query
+}
+
+fn build_query_sqlite(filter: &RiskEventFilter) -> crate::dialect::DialectQueryBuilder<Sqlite> {
+    let mut query = crate::dialect::DialectQueryBuilder::<Sqlite>::new(crate::dialect::Dialect::SQLITE, "SELECT ");
     query
         .push(RISK_EVENT_COLUMNS)
         .push(" FROM security_event WHERE event_type = ")

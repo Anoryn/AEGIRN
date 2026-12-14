@@ -54,12 +54,24 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
             Some(Permission::ReadHealth)
         }
         ("GET", "/api/v1/version") => Some(Permission::ReadHealth),
-        ("GET", "/api/v1/system/status") => Some(Permission::ReadHealth),
+        ("GET", "/api/v1/system/status")
+        | ("GET", "/api/v1/settings/storage-backend") => Some(Permission::ReadHealth),
+        ("POST", "/api/v1/settings/storage-backend") => Some(Permission::DeleteData),
         // 响应处置：防火墙进程网络阻断为高风险写操作，需 ModifyNetworkAccess。
         (
             "POST",
             "/api/v1/response/block" | "/api/v1/response/unblock",
         ) => Some(Permission::ModifyNetworkAccess),
+        (
+            "GET",
+            "/api/v1/response/quarantine",
+        ) => Some(Permission::QuarantineFile),
+        (
+            "POST",
+            "/api/v1/response/quarantine"
+                | "/api/v1/response/quarantine/restore"
+                | "/api/v1/response/quarantine/delete",
+        ) => Some(Permission::QuarantineFile),
         // 响应处置：进程终止为最高风险写操作，需 KillProcess。
         ("POST", "/api/v1/response/terminate") => Some(Permission::KillProcess),
         ("GET", "/api/v1/events" | "/api/v1/events/{event_id}") => Some(Permission::ReadEvents),
@@ -147,6 +159,18 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::correlation::unified_timeline),
         )
         .route("/api/v1/health", get(health_handler))
+        .route(
+            "/api/v1/response/quarantine",
+            get(crate::quarantine::list_handler).post(crate::quarantine::quarantine_handler),
+        )
+        .route(
+            "/api/v1/response/quarantine/restore",
+            post(crate::quarantine::restore_handler),
+        )
+        .route(
+            "/api/v1/response/quarantine/delete",
+            post(crate::quarantine::delete_handler),
+        )
         .route("/api/v1/response/block", post(crate::firewall::block_handler))
         .route(
             "/api/v1/response/unblock",
@@ -161,6 +185,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/pipeline/metrics", get(pipeline_metrics))
         .route("/api/v1/version", get(version_handler))
         .route("/api/v1/system/status", get(system_status_handler))
+        .route(
+            "/api/v1/settings/storage-backend",
+            get(crate::storage_settings::get).post(crate::storage_settings::set),
+        )
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             state.request_timeout,

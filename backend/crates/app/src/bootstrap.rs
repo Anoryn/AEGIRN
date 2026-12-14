@@ -18,7 +18,8 @@ use aegirn_collector_windows::{
 };
 use aegirn_config::{
     config_path_from_env, ensure_storage_dir, load_from_path, load_or_create_device_id,
-    write_default_template, AppConfig, ResolvedPaths,
+    load_storage_backend, storage_backend_path, write_default_template, AppConfig,
+    DatabaseBackend, ResolvedPaths,
 };
 use aegirn_diagnostics::{
     init_service_tracing, init_tracing, HealthAggregator, HealthStatus, TracingGuard,
@@ -147,12 +148,18 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     health.update(ModuleHealth::healthy("app-core"))?;
     health.update(ModuleHealth::new("app-api", HealthStatus::Starting))?;
 
-    let database = match config.database.database_url() {
-        Ok(url) => {
-            let db = Database::connect(
-                &url,
-                config.database.max_connections,
-                Duration::from_secs(config.database.acquire_timeout_sec),
+    // 运行时选择优先级：独立设置文件 > 主配置（默认 SQLite）。
+    let settings_path = storage_backend_path(&paths.data_root);
+    let selected_backend = match load_storage_backend(&settings_path)? {
+        Some(settings) => settings.backend,
+        None => config.database.backend,
+    };
+
+    let database = match selected_backend {
+        DatabaseBackend::Sqlite => {
+            let db = Database::connect_sqlite(
+                &paths.sqlite_path,
+                config.database.busy_timeout_ms,
             )
             .await?;
             if config.database.migrate_on_start {
@@ -160,17 +167,34 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
             }
             db.health_check().await?;
             health.update(ModuleHealth::healthy("storage"))?;
-            info!("database connected and migrations verified");
+            info!(path = %paths.sqlite_path.display(), "sqlite backend ready");
             Some(db)
         }
-        Err(_) => {
-            health.update(
-                ModuleHealth::new("storage", HealthStatus::Degraded)
-                    .with_message("database URL not configured"),
-            )?;
-            info!("database not configured; running in degraded mode");
-            None
-        }
+        DatabaseBackend::MySql => match config.database.database_url() {
+            Ok(url) => {
+                let db = Database::connect_mysql(
+                    &url,
+                    config.database.max_connections,
+                    Duration::from_secs(config.database.acquire_timeout_sec),
+                )
+                .await?;
+                if config.database.migrate_on_start {
+                    aegirn_storage::run_migrations(&db).await?;
+                }
+                db.health_check().await?;
+                health.update(ModuleHealth::healthy("storage"))?;
+                info!("mysql backend ready");
+                Some(db)
+            }
+            Err(_) => {
+                health.update(
+                    ModuleHealth::new("storage", HealthStatus::Degraded)
+                        .with_message("MySQL selected but connection URL is not configured"),
+                )?;
+                warn!("MySQL selected but AEGIRN_DATABASE_URL is not set; running degraded");
+                None
+            }
+        },
     };
 
     let device_id = load_or_create_device_id(&paths.data_root)?;
@@ -183,7 +207,9 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
         database.clone(),
         aegirn_auth::Role::Administrator,
         Duration::from_millis(config.server.request_timeout_ms),
-    );
+    )
+    .with_storage_settings(settings_path, selected_backend)
+    .with_data_root(paths.data_root.clone());
 
     state.monitoring = Some(monitoring);
 

@@ -31,15 +31,18 @@ pub struct ResolvedPaths {
     pub data_root: PathBuf,
     pub wal_dir: PathBuf,
     pub log_dir: PathBuf,
+    /// SQLite 数据库文件绝对路径；仅在 `database.backend=sqlite` 时使用。
+    pub sqlite_path: PathBuf,
 }
 
 impl AppConfig {
-    /// 按统一规则解析 WAL 与日志目录，返回绝对路径。
+    /// 按统一规则解析 WAL、日志目录与 SQLite 文件，返回绝对路径。
     pub fn resolve_storage_paths(&self, console_mode: bool) -> AEGIRNResult<ResolvedPaths> {
         let root = self.data_root(console_mode)?;
         Ok(ResolvedPaths {
             wal_dir: resolve_one(&root, &self.collection.wal_dir, "collection.wal_dir")?,
             log_dir: resolve_one(&root, &self.logging.dir, "logging.dir")?,
+            sqlite_path: resolve_one(&root, &self.database.sqlite_path, "database.sqlite_path")?,
             data_root: root,
         })
     }
@@ -238,6 +241,10 @@ mod tests {
 
     #[test]
     fn console_and_service_defaults_differ() {
+        // 显式 AEGIRN_DATA_DIR 会覆盖平台默认值；该场景由下面的用例覆盖。
+        if std::env::var_os(DATA_DIR_ENV).is_some() {
+            return;
+        }
         let console = AppConfig::default().resolve_storage_paths(true).unwrap();
         let service = AppConfig::default().resolve_storage_paths(false).unwrap();
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {

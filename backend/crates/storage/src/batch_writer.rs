@@ -5,12 +5,12 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{MySql, QueryBuilder, Transaction};
+use sqlx::{MySql, Sqlite, Transaction};
 use tracing::{debug, warn};
 use aegirn_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
@@ -84,6 +84,19 @@ pub struct BatchWriter {
     capacity_guard: Option<Arc<CapacityGuard>>,
     /// 告警证据固定集合：Protect 态下豁免被引用的证据事件。
     evidence_pins: Option<Arc<EvidencePinSet>>,
+    /// Protect 态容量告警限流状态：持续保护下每 [`CAPACITY_LOG_INTERVAL`]
+    /// 最多一条 WARN，聚合期间累计丢弃量，避免逐批刷屏。
+    capacity_log: Mutex<CapacityLogState>,
+}
+
+/// 容量保护 WARN 的最小间隔。
+const CAPACITY_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct CapacityLogState {
+    last_log_at: Option<Instant>,
+    dropped_since_log: u64,
+    batches_since_log: u64,
 }
 
 /// 将进程事件投影到 `process_instance`：启动写入、退出按 instance_id 幂等更新。
@@ -186,6 +199,7 @@ impl BatchWriter {
             operations: BatchOperations::default(),
             capacity_guard: None,
             evidence_pins: None,
+            capacity_log: Mutex::new(CapacityLogState::default()),
         })
     }
 
@@ -217,20 +231,46 @@ impl BatchWriter {
             return (Cow::Borrowed(events), 0);
         };
         if guard.state() != CapacityState::Protect {
+            // 状态退出保护即复位限流窗口：下一轮 Protect 从首条告警开始。
+            if let Ok(mut state) = self.capacity_log.lock() {
+                *state = CapacityLogState::default();
+            }
             return (Cow::Borrowed(events), 0);
         }
         let (keep, dropped) = guard.admit(events.to_vec(), self.evidence_pins.as_deref());
         if dropped > 0 {
+            self.log_capacity_drop(dropped, keep.len(), guard);
+        }
+        (Cow::Owned(keep), dropped)
+    }
+
+    /// Protect 态丢批告警，按 [`CAPACITY_LOG_INTERVAL`] 限流并聚合累计值。
+    /// 丢弃事实本身逐批计入 metrics（`dropped_by_capacity`），日志只做人类可读摘要。
+    fn log_capacity_drop(&self, dropped: usize, kept: usize, guard: &CapacityGuard) {
+        let Ok(mut state) = self.capacity_log.lock() else {
+            return;
+        };
+        state.dropped_since_log += dropped as u64;
+        state.batches_since_log += 1;
+        let should_log = state
+            .last_log_at
+            .map(|at| at.elapsed() >= CAPACITY_LOG_INTERVAL)
+            .unwrap_or(true);
+        if should_log {
             warn!(
-                dropped,
-                kept = keep.len(),
+                dropped = state.dropped_since_log,
+                batches = state.batches_since_log,
+                kept_last_batch = kept,
                 used_bytes = guard.used_bytes(),
                 capacity_bytes = guard.capacity_bytes(),
                 percent = guard.percent_used(),
-                "capacity protection active; ordinary events dropped (evidence pinned)"
+                throttle_secs = CAPACITY_LOG_INTERVAL.as_secs(),
+                "capacity protection active; ordinary events dropped (evidence pinned, log throttled)"
             );
+            state.last_log_at = Some(Instant::now());
+            state.dropped_since_log = 0;
+            state.batches_since_log = 0;
         }
-        (Cow::Owned(keep), dropped)
     }
 
     pub fn batch_size(&self) -> usize {
@@ -359,11 +399,27 @@ impl BatchWriter {
         }
     }
 
-    async fn write_once(&self, db: &Database, events: &[UnifiedEvent]) -> AEGIRNResult<(u64, u64)> {
-        let mut tx: Transaction<'_, MySql> = db.begin().await?;
+    async fn write_once(&self, db: &Database, events: &[UnifiedEvent]) -> AEGIRNResult<(u64, u64)>
+    {
+        match db.inner() {
+            crate::dialect::DbInner::MySql(pool) => Self::write_once__impl_mysql(self, db, pool, crate::dialect::Dialect::MYSQL, events).await,
+            crate::dialect::DbInner::Sqlite(pool) => Self::write_once__impl_sqlite(self, db, pool, crate::dialect::Dialect::SQLITE, events).await,
+        }
+    }
+
+    async fn write_once__impl_mysql(
+        &self,
+        db: &Database,
+        pool: &sqlx::MySqlPool,
+        dialect: crate::dialect::Dialect,
+        events: &[UnifiedEvent],
+    ) -> AEGIRNResult<(u64, u64)>
+    
+    {
+        let mut tx: Transaction<'_, MySql> = db.begin_mysql().await?;
 
         // INSERT IGNORE：主键冲突时跳过（幂等），rows_affected 精确等于新增行数。
-        let mut builder: QueryBuilder<'_, MySql> = QueryBuilder::new(
+        let mut builder: crate::dialect::DialectQueryBuilder<MySql> = crate::dialect::DialectQueryBuilder::<MySql>::new(dialect, 
             "INSERT IGNORE INTO security_event (event_id, device_id, event_type, event_time, ingest_time, source, process_instance_id, severity, correlation_id, schema_version, payload, dedup_key) ",
         );
         builder.push_values(events, |mut b, event| {
@@ -380,7 +436,58 @@ impl BatchWriter {
                 .push_bind(event.payload.clone())
                 .push_bind(event.dedup_key.clone());
         });
-        let query = builder.build();
+        let query = builder.build_query();
+        let affected = query
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("batch insert failed: {}", e)))?
+            .rows_affected();
+
+        tx.commit()
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("commit failed: {}", e)))?;
+
+        // INSERT IGNORE 下 rows_affected = 实际插入行数；
+        // 差值即为被幂等跳过的重复事件数。
+        let duplicates = events.len() as u64 - affected;
+        debug!(
+            inserted = affected,
+            duplicates = duplicates,
+            "batch committed"
+        );
+        Ok((affected, duplicates))
+    }
+
+    async fn write_once__impl_sqlite(
+        &self,
+        db: &Database,
+        pool: &sqlx::SqlitePool,
+        dialect: crate::dialect::Dialect,
+        events: &[UnifiedEvent],
+    ) -> AEGIRNResult<(u64, u64)>
+    
+    {
+        let mut tx: Transaction<'_, Sqlite> = db.begin_sqlite().await?;
+
+        // INSERT IGNORE：主键冲突时跳过（幂等），rows_affected 精确等于新增行数。
+        let mut builder: crate::dialect::DialectQueryBuilder<Sqlite> = crate::dialect::DialectQueryBuilder::<Sqlite>::new(dialect, 
+            "INSERT IGNORE INTO security_event (event_id, device_id, event_type, event_time, ingest_time, source, process_instance_id, severity, correlation_id, schema_version, payload, dedup_key) ",
+        );
+        builder.push_values(events, |mut b, event| {
+            b.push_bind(event.event_id.to_string())
+                .push_bind(event.device_id.to_string())
+                .push_bind(event.event_type.as_str())
+                .push_bind(event.event_time)
+                .push_bind(event.ingest_time)
+                .push_bind(event.source.clone())
+                .push_bind(event.process_instance_id.map(|v| v.to_string()))
+                .push_bind(event.severity as i8)
+                .push_bind(event.correlation_id.map(|v| v.to_string()))
+                .push_bind(event.schema_version as i16)
+                .push_bind(event.payload.clone())
+                .push_bind(event.dedup_key.clone());
+        });
+        let query = builder.build_query();
         let affected = query
             .execute(&mut *tx)
             .await

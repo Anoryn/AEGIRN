@@ -67,7 +67,7 @@ pub use file_metrics::{FileCollectorMetrics, FileMetricsSnapshot};
 pub use file_normalize::{FileEventNormalizer, ProcessAttribution, ResolvedFileEvent};
 pub use file_pipeline_sink::FilePipelineEventSink;
 pub use file_resolver::{FilePathCache, PathCacheStats, PathSource, ResolvedPath};
-pub use file_sink::{FileAlert, ResolvedFileEventSink};
+pub use file_sink::{FileAlert, FileAlertKind, ResolvedFileEventSink};
 pub use instance::{
     ExitOutcome, InstanceTracker, LiveInstance, PidResolution, RecentExit, StartOutcome,
     TrackerStatsSnapshot,

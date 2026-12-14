@@ -251,10 +251,6 @@ impl EvidenceDto {
             speculative: level.is_speculative(),
         }
     }
-
-    fn unconfirmed(kind: CorrelationKind, message: &str) -> Self {
-        Self::from_reason(&CorrelationReason::unconfirmed(kind, message))
-    }
 }
 
 #[derive(Debug, Serialize)]

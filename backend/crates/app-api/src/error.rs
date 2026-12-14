@@ -31,7 +31,13 @@ pub(crate) enum ErrorCode {
     InvalidInput,
     EventNotFound,
     Database,
+    /// 契约预留：当前没有路由构造该错误，但前端 `http.ts` 已按
+    /// `E_QUERY_BUSY` 做重试分支，删除会破坏错误码契约。
+    #[allow(dead_code)]
     QueryBusy,
+    NotFound,
+    Conflict,
+    Io,
     QueryTimeout,
     MonitorUnavailable,
     RequestTimeout,
@@ -47,6 +53,9 @@ impl ErrorCode {
             Self::EventNotFound => "E_EVENT_NOT_FOUND",
             Self::Database => "E_DATABASE",
             Self::QueryBusy => "E_QUERY_BUSY",
+            Self::NotFound => "E_NOT_FOUND",
+            Self::Conflict => "E_CONFLICT",
+            Self::Io => "E_IO",
             Self::QueryTimeout => "E_QUERY_TIMEOUT",
             Self::MonitorUnavailable => "E_MONITOR_UNAVAILABLE",
             Self::RequestTimeout => "E_REQUEST_TIMEOUT",
@@ -60,9 +69,11 @@ impl ErrorCode {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::InvalidInput => StatusCode::BAD_REQUEST,
             Self::EventNotFound => StatusCode::NOT_FOUND,
-            Self::Database | Self::QueryBusy | Self::MonitorUnavailable => {
+            Self::Database | Self::QueryBusy | Self::MonitorUnavailable | Self::Io => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::Conflict => StatusCode::CONFLICT,
             Self::QueryTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -111,6 +122,9 @@ mod tests {
             (ErrorCode::EventNotFound, 404, "E_EVENT_NOT_FOUND"),
             (ErrorCode::Database, 503, "E_DATABASE"),
             (ErrorCode::QueryBusy, 503, "E_QUERY_BUSY"),
+            (ErrorCode::NotFound, 404, "E_NOT_FOUND"),
+            (ErrorCode::Conflict, 409, "E_CONFLICT"),
+            (ErrorCode::Io, 503, "E_IO"),
             (ErrorCode::QueryTimeout, 504, "E_QUERY_TIMEOUT"),
             (ErrorCode::MonitorUnavailable, 503, "E_MONITOR_UNAVAILABLE"),
             (ErrorCode::RequestTimeout, 408, "E_REQUEST_TIMEOUT"),

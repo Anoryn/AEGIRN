@@ -6,6 +6,9 @@
     "token_env": "AEGIRN_API_TOKEN"
   },
   "database": {
+    "backend": "sqlite",
+    "sqlite_path": "var/aegirn.db",
+    "busy_timeout_ms": 5000,
     "url_env": "AEGIRN_DATABASE_URL",
     "max_connections": 10,
     "acquire_timeout_sec": 5,
@@ -112,24 +115,5 @@
       "max_subjects": 4096,
       "max_observations_per_subject": 64
     }
-  },
-  "maintenance": {
-    "enabled": true,
-    "interval_sec": 3600,
-    "delete_batch_size": 500,
-    "max_batches_per_cycle": 1000,
-    "event_retention_days": 3,
-    "protected_retention_days": 90,
-    "process_retention_days": 90,
-    "stat_retention_days": 3,
-    "log_retention_days": 7,
-    "log_max_total_bytes": 209715200,
-    "db_capacity_bytes": 1610612736,
-    "db_warning_pct": 80,
-    "max_consecutive_failures": 3,
-    "disk_free_floor_bytes": 5368709120,
-    "binlog_budget_bytes": 12884901888,
-    "binlog_protect_bytes": 0,
-    "cleanup_time_budget_ms": 120000
   }
 }

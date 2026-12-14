@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use chrono::Utc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
 use windows_sys::core::GUID;
@@ -105,8 +105,9 @@ impl EtwSession {
         let name = wide(session_name);
 
         // 同名残留会话：上次异常退出时未清理。先停掉，避免 StartTraceW 返回 183。
+        // 这是每次启动至多一次的预期恢复行为，info 即可，不作为告警刷屏。
         if session_exists(&name) {
-            warn!(
+            info!(
                 session = %session_name,
                 "stale ETW session detected; stopping it before start"
             );
