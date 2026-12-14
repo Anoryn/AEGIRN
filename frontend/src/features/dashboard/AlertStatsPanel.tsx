@@ -7,6 +7,7 @@ import {
   DatePicker,
   Drawer,
   Empty,
+  Modal,
   Row,
   Space,
   Statistic,
@@ -20,7 +21,13 @@ import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
+import {
+  blockProcessNetwork,
+  defaultRuleName,
+  unblockProcessNetwork,
+} from '../../services/response';
 import type {
+  RiskEventDetail,
   RiskEventPage,
   RiskEventSummary,
   RiskLevel,
@@ -31,6 +38,7 @@ import {
   RISK_LEVEL_META,
   buildRiskEventQuery,
   formatConfidence,
+  riskEventDetailPath,
   riskLevelMeta,
 } from '../detection/query';
 import AlertLevelPie from './AlertLevelPie';
@@ -57,6 +65,22 @@ function describeFailure(cause: unknown, fallback: string): string {
   return `${fallback}：请求被中断或本地服务未启动`;
 }
 
+/**
+ * 从告警详情 evidence 中提取可阻断的进程路径。
+ * 优先级：文件写入路径 > 子进程镜像 > 进程镜像 > 父进程镜像。
+ */
+function extractBlockablePath(detail: RiskEventDetail): string | null {
+  const evidence = detail.evidence ?? {};
+  const candidates = ['path', 'child_image_path', 'image_path', 'parent_image_path'];
+  for (const key of candidates) {
+    const value = evidence[key];
+    if (typeof value === 'string' && value.trim() !== '') {
+      return value;
+    }
+  }
+  return null;
+}
+
 export interface AlertStatsPanelProps {
   /** 由主代理在 App.tsx 挂载导航；未传时给出明确提示，不做死按钮。 */
   onNavigateToAlerts?: (level: RiskLevel) => void;
@@ -76,6 +100,81 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
   const [loading, setLoading] = useState(false);
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [detailRow, setDetailRow] = useState<RiskEventSummary | null>(null);
+  // 响应处置：本会话内已添加的防火墙阻断规则（规则名集合）。
+  const [blockedRules, setBlockedRules] = useState<Set<string>>(new Set());
+  const [blocking, setBlocking] = useState(false);
+
+  /** 读取告警详情 → 提取进程路径 → 确认后调用防火墙阻断/解除接口。 */
+  const onQuickBlockNetwork = useCallback(async (row: RiskEventSummary) => {
+    if (!row.event_time) {
+      message.warning(MISSING_EVENT_TIME_HINT);
+      return;
+    }
+    setBlocking(true);
+    let detail: RiskEventDetail;
+    try {
+      detail = await apiGetSignal<RiskEventDetail>(
+        riskEventDetailPath(row.event_id, row.event_time),
+        new AbortController().signal,
+      );
+    } catch (cause) {
+      message.error(describeFailure(cause, '读取告警详情失败'));
+      setBlocking(false);
+      return;
+    }
+
+    const path = extractBlockablePath(detail);
+    if (!path) {
+      message.warning('该告警未关联可阻断的进程路径，请在进程监控页操作');
+      setBlocking(false);
+      return;
+    }
+    const ruleName = defaultRuleName(path);
+    const isBlocked = blockedRules.has(ruleName);
+
+    Modal.confirm({
+      title: isBlocked ? '确认解除该进程的网络阻断？' : '🛡️ 一键断网：阻断该进程的网络访问？',
+      content: (
+        <Space direction="vertical" size={4}>
+          <Typography.Text code>{path}</Typography.Text>
+          <Typography.Text type="secondary">
+            {isBlocked
+              ? `将移除防火墙规则 ${ruleName}，恢复该进程的出站网络访问。`
+              : `将添加 Windows 防火墙出站 Block 规则（${ruleName}），该进程将无法发起任何出站连接。`}
+          </Typography.Text>
+        </Space>
+      ),
+      okText: isBlocked ? '确认解除' : '确认阻断',
+      okButtonProps: isBlocked ? undefined : { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          if (isBlocked) {
+            await unblockProcessNetwork(ruleName);
+            setBlockedRules((current) => {
+              const next = new Set(current);
+              next.delete(ruleName);
+              return next;
+            });
+            message.success('已解除该进程网络阻断');
+          } else {
+            await blockProcessNetwork(path, ruleName);
+            setBlockedRules((current) => new Set(current).add(ruleName));
+            message.success('已阻断该进程网络');
+          }
+        } catch (cause) {
+          const text = isBlocked ? '解除阻断失败' : '阻断失败';
+          message.error(
+            cause instanceof ApiError
+              ? describeFailure(cause, text)
+              : `${text}：请求被中断或本地服务未启动`,
+          );
+          throw cause;
+        }
+      },
+    });
+    setBlocking(false);
+  }, [blockedRules]);
 
   const controllerRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef(false);
@@ -227,20 +326,42 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
     {
       title: '操作',
       key: 'action',
-      width: 76,
+      width: 140,
       render: (_value: unknown, row) => (
-        <Tooltip title={row.event_time ? undefined : MISSING_EVENT_TIME_HINT}>
-          <span>
-            <Button
-              type="link"
-              size="small"
-              disabled={!row.event_time}
-              onClick={() => setDetailRow(row)}
-            >
-              详情
-            </Button>
-          </span>
-        </Tooltip>
+        <Space size={0}>
+          <Tooltip title={row.event_time ? undefined : MISSING_EVENT_TIME_HINT}>
+            <span>
+              <Button
+                type="link"
+                size="small"
+                disabled={!row.event_time}
+                onClick={() => setDetailRow(row)}
+              >
+                详情
+              </Button>
+            </span>
+          </Tooltip>
+          <Tooltip
+            title={
+              row.event_time
+                ? '读取告警详情并阻断关联进程的网络访问'
+                : MISSING_EVENT_TIME_HINT
+            }
+          >
+            <span>
+              <Button
+                type="link"
+                size="small"
+                danger
+                loading={blocking}
+                disabled={!row.event_time}
+                onClick={() => void onQuickBlockNetwork(row)}
+              >
+                🛡️ 断网
+              </Button>
+            </span>
+          </Tooltip>
+        </Space>
       ),
     },
   ];
