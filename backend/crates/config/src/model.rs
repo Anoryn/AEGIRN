@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 use aegirn_collector_core::{
     DnsCollectorConfig, FileCollectorConfig, NetworkCollectorConfig, ProcessCollectorConfig,
+    RegistryCollectorConfig,
 };
 use aegirn_event_pipeline::IsolationConfig;
 
@@ -24,6 +25,8 @@ pub struct AppConfig {
     pub network_collector: NetworkCollectorConfig,
     /// Windows DNS 查询采集器配置（阶段 3 / M3-B）。缺省即为默认值（默认关闭）。
     pub dns_collector: DnsCollectorConfig,
+    /// Windows 持久化防护配置（阶段 5）。缺省即为默认值（默认启用）。
+    pub registry_collector: RegistryCollectorConfig,
     /// 采集器独立队列与持久化调度配置（阶段 3 / M4）。缺省即为默认值，
     /// 旧配置文件中没有该字段时按默认值运行，不需要迁移。
     pub isolation: IsolationConfig,
@@ -45,6 +48,7 @@ impl Default for AppConfig {
             file_collector: FileCollectorConfig::default(),
             network_collector: NetworkCollectorConfig::default(),
             dns_collector: DnsCollectorConfig::default(),
+            registry_collector: RegistryCollectorConfig::default(),
             isolation: IsolationConfig::default(),
             maintenance: MaintenanceConfig::default(),
         }
@@ -64,6 +68,7 @@ impl AppConfig {
         self.file_collector.validate()?;
         self.network_collector.validate()?;
         self.dns_collector.validate()?;
+        self.registry_collector.validate()?;
         self.isolation.validate()?;
         self.maintenance.validate()?;
         Ok(())
@@ -526,6 +531,25 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&cfg).unwrap()["collector"]["bridge_capacity"],
             8_192
+        );
+    }
+
+    /// 持久化防护默认启用：自启动写入是最常见的"防卸载复活"手段，
+    /// 关闭会让防线静默失效；旧配置缺字段时按默认值启用。
+    #[test]
+    fn registry_collector_is_enabled_by_default() {
+        let cfg = AppConfig::default();
+        assert!(cfg.registry_collector.enabled);
+        assert_eq!(
+            cfg.registry_collector.session_name,
+            "AEGIRN-PersistenceCollector"
+        );
+        assert!(cfg.registry_collector.watch_startup_folders);
+        assert!(cfg.registry_collector.watch_scheduled_tasks);
+        let legacy: AppConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(
+            legacy.registry_collector.enabled,
+            "legacy config without the field must keep persistence protection on"
         );
     }
 

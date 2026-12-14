@@ -10,11 +10,13 @@ use aegirn_app_core::{Module, ModuleHealth};
 use aegirn_auth::{generate_token, TokenVerifier};
 use aegirn_collector_core::{
     DnsEventNormalizer, DnsPipelineEventSink, FileEventNormalizer, FilePipelineEventSink,
-    NetworkEventNormalizer, NetworkPipelineEventSink, PipelineEventSink, ProcessEventNormalizer,
+    NetworkEventNormalizer, NetworkPipelineEventSink, PersistencePipelineEventSink,
+    PipelineEventSink, ProcessEventNormalizer,
 };
 use aegirn_event_pipeline::CollectorLane;
 use aegirn_collector_windows::{
     WindowsDnsCollector, WindowsFileCollector, WindowsNetworkCollector, WindowsProcessCollector,
+    WindowsRegistryCollector,
 };
 use aegirn_config::{
     config_path_from_env, ensure_storage_dir, load_from_path, load_or_create_device_id,
@@ -53,6 +55,9 @@ pub struct Runtime {
     /// DNS 查询采集器（阶段 3 / M3-B）。`None` 表示未启用或启动失败。
     pub dns_collector: Option<Arc<Mutex<WindowsDnsCollector>>>,
     dns_collector_health: Option<JoinHandle<()>>,
+    /// 持久化防护采集器（阶段 5）。`None` 表示未启用或启动失败。
+    pub registry_collector: Option<Arc<Mutex<WindowsRegistryCollector>>>,
+    registry_collector_health: Option<JoinHandle<()>>,
     pub _tracing_guard: TracingGuard,
 }
 
@@ -507,6 +512,73 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
         )?;
     }
 
+    // 持久化防护采集器（阶段 5）：Run / RunOnce + 计划任务走 ETW 注册表会话，
+    // 启动文件夹走用户态轮询；ETW 不可用时 Run 键与任务目录自动降级为轮询。
+    //
+    // 队列复用 process lane：告警是"进程写入自启动位置"的进程级事实、量级极小，
+    // 单独新增第五车道会牵动隔离配置、健康数组与既有 API 语义；
+    // 在未做兼容迁移前复用 process lane 是有意取舍（见阶段 5 汇报）。
+    let mut registry_collector: Option<Arc<Mutex<WindowsRegistryCollector>>> = None;
+    let mut registry_collector_health: Option<JoinHandle<()>> = None;
+    if config.registry_collector.enabled {
+        match monitor.intake(CollectorLane::Process) {
+            Some(intake) => {
+                let sink = Arc::new(PersistencePipelineEventSink::with_intake(intake, device_id));
+                let tracker = shared_tracker(&collector, "registry").await;
+                let mut instance =
+                    WindowsRegistryCollector::new(config.registry_collector.clone(), sink)
+                        .with_tracker(tracker);
+                health.update(ModuleHealth::new("collector-registry", HealthStatus::Starting))?;
+                // ETW 不可用时采集器降级为轮询并返回 Ok；只有 required=true 且 ETW 失败才返回 Err。
+                match instance.start_with_device(device_id).await {
+                    Ok(()) => {
+                        health.update(instance.health().await)?;
+                        let shared = Arc::new(Mutex::new(instance));
+                        registry_collector_health = Some(spawn_registry_collector_health(
+                            shared.clone(),
+                            health.clone(),
+                        ));
+                        registry_collector = Some(shared);
+                        info!("persistence collector started by the service lifecycle");
+                    }
+                    Err(error) => {
+                        warn!(
+                            code = error.code(),
+                            "persistence collector failed to start; service continues degraded"
+                        );
+                        health.update(
+                            ModuleHealth::new("collector-registry", HealthStatus::Unhealthy)
+                                .with_message(format!("start failed: {}: {}", error.code(), error)),
+                        )?;
+                        if config.registry_collector.required {
+                            monitor.shutdown().await;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            None => {
+                warn!("event pipeline unavailable; persistence collector not started");
+                health.update(
+                    ModuleHealth::new("collector-registry", HealthStatus::Degraded)
+                        .with_message("event pipeline unavailable"),
+                )?;
+                if config.registry_collector.required {
+                    monitor.shutdown().await;
+                    return Err(AEGIRNError::Pipeline(
+                        "event pipeline unavailable while registry_collector.required=true"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    } else {
+        health.update(
+            ModuleHealth::new("collector-registry", HealthStatus::Stopped)
+                .with_message("persistence collector disabled by configuration"),
+        )?;
+    }
+
     let server = match serve(config.server.clone(), state).await {
         Ok(server) => server,
         Err(error) => {
@@ -534,6 +606,8 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
         network_collector_health,
         dns_collector,
         dns_collector_health,
+        registry_collector,
+        registry_collector_health,
         _tracing_guard: tracing_guard,
     })
 }
@@ -561,6 +635,10 @@ impl Runtime {
             task.abort();
             let _ = task.await;
         }
+        if let Some(task) = self.registry_collector_health.take() {
+            task.abort();
+            let _ = task.await;
+        }
         // 网络与 DNS 采集器先停：它们的归因也读取进程实例表，必须早于进程采集器停止，
         // 否则停止前的最后一批事件会退化为无归因。两者彼此独立，任一失败不影响另一个。
         if let Some(collector) = self.network_collector.take() {
@@ -581,6 +659,20 @@ impl Runtime {
             let health = guard.health_snapshot();
             if let Err(error) = self.health.update(health) {
                 warn!(code = error.code(), "dns collector health update failed during shutdown");
+            }
+        }
+        // 持久化防护采集器与网络/DNS 一样读取进程实例表，必须早于进程采集器停止。
+        if let Some(collector) = self.registry_collector.take() {
+            let mut guard = collector.lock().await;
+            if let Err(error) = guard.stop_collector().await {
+                error!(code = error.code(), "persistence collector failed to stop cleanly");
+            }
+            let health = guard.health_snapshot();
+            if let Err(error) = self.health.update(health) {
+                warn!(
+                    code = error.code(),
+                    "persistence collector health update failed during shutdown"
+                );
             }
         }
         // 文件采集器随后停：它的进程归因依赖进程采集器的实例表。
@@ -682,6 +774,30 @@ fn spawn_dns_collector_health(
             };
             if let Err(error) = health.update(snapshot) {
                 warn!(code = error.code(), "dns collector health refresh failed");
+                break;
+            }
+        }
+    })
+}
+
+/// 持久化防护采集器健康刷新任务。只读取状态，不改变采集行为。
+fn spawn_registry_collector_health(
+    collector: Arc<Mutex<WindowsRegistryCollector>>,
+    health: Arc<HealthAggregator>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(COLLECTOR_HEALTH_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        timer.tick().await;
+        loop {
+            timer.tick().await;
+            // 锁内只调用同步快照（不跨 await），出锁后再更新健康聚合。
+            let snapshot = {
+                let guard = collector.lock().await;
+                guard.health_snapshot()
+            };
+            if let Err(error) = health.update(snapshot) {
+                warn!(code = error.code(), "persistence collector health refresh failed");
                 break;
             }
         }

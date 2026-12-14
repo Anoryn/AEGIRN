@@ -334,6 +334,150 @@ impl DnsCollectorConfig {
     }
 }
 
+/// 持久化防护采集器 ETW 会话默认名称。
+pub const DEFAULT_REGISTRY_SESSION_NAME: &str = "AEGIRN-PersistenceCollector";
+
+/// Windows 持久化防护配置（阶段 5）：Run/RunOnce、启动文件夹、计划任务。
+///
+/// 默认启用：自启动写入是最常见的"防卸载复活"手段，关闭会让整条防线失效。
+/// 启动失败默认降级（`required = false`），用户态轮询会接管 Run 键与任务目录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RegistryCollectorConfig {
+    /// 是否启用持久化防护。
+    pub enabled: bool,
+    /// 启动失败是否阻断整个服务。默认 `false`：降级为轮询。
+    pub required: bool,
+    /// ETW 实时会话名称。变更会让旧会话成为孤儿，必须同时清理。
+    pub session_name: String,
+    /// 回调与分发任务之间的有界队列容量（仅高危路径事件进入）。
+    pub bridge_capacity: usize,
+    /// 是否按 PID 关联进程实例（复用 M1 的进程实例追踪表）。
+    pub resolve_process_instance: bool,
+    /// 用户态轮询周期（秒）。覆盖启动文件夹；ETW 不可用时还覆盖 Run 键与任务目录。
+    pub scan_interval_sec: u64,
+    /// 是否监控用户 / 公共启动文件夹。
+    pub watch_startup_folders: bool,
+    /// 是否监控计划任务（ETW TaskCache 键 + `System32\Tasks` 目录兜底）。
+    pub watch_scheduled_tasks: bool,
+    /// 是否订阅 `OpenKey` 事件以建立 `KeyObject → 键路径` 映射。
+    ///
+    /// 多数 Windows 版本的 `SetValueKey` 载荷不带键路径，必须靠 OpenKey 关联；
+    /// 但 OpenKey 是高频事件（整机注册表打开），在极端负载下可关闭本项，
+    /// 仅依赖载荷中的 `KeyName`（缺失时该条写入无法归位，会计入 `key_cache_misses`）。
+    pub subscribe_open_key: bool,
+    /// 停止时等待分发任务排空队列的最长时间（毫秒）。
+    pub shutdown_timeout_ms: u64,
+}
+
+impl Default for RegistryCollectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            required: false,
+            session_name: DEFAULT_REGISTRY_SESSION_NAME.to_string(),
+            bridge_capacity: 4_096,
+            resolve_process_instance: true,
+            scan_interval_sec: 30,
+            watch_startup_folders: true,
+            watch_scheduled_tasks: true,
+            subscribe_open_key: true,
+            shutdown_timeout_ms: 3_000,
+        }
+    }
+}
+
+impl RegistryCollectorConfig {
+    pub fn validate(&self) -> AEGIRNResult<()> {
+        if self.session_name.trim().is_empty() {
+            return Err(AEGIRNError::Config(
+                "registry_collector.session_name must not be empty".to_string(),
+            ));
+        }
+        if self.session_name.len() > 200 {
+            return Err(AEGIRNError::Config(
+                "registry_collector.session_name must be shorter than 200 bytes".to_string(),
+            ));
+        }
+        if [
+            DEFAULT_SESSION_NAME,
+            DEFAULT_FILE_SESSION_NAME,
+            DEFAULT_NETWORK_SESSION_NAME,
+            DEFAULT_DNS_SESSION_NAME,
+        ]
+        .contains(&self.session_name.as_str())
+        {
+            return Err(AEGIRNError::Config(
+                "registry_collector.session_name must differ from the process/file/network/dns collector sessions"
+                    .to_string(),
+            ));
+        }
+        if !(64..=1_000_000).contains(&self.bridge_capacity) {
+            return Err(AEGIRNError::Config(
+                "registry_collector.bridge_capacity must be in 64..=1000000".to_string(),
+            ));
+        }
+        if !(5..=3_600).contains(&self.scan_interval_sec) {
+            return Err(AEGIRNError::Config(
+                "registry_collector.scan_interval_sec must be in 5..=3600".to_string(),
+            ));
+        }
+        if !(100..=120_000).contains(&self.shutdown_timeout_ms) {
+            return Err(AEGIRNError::Config(
+                "registry_collector.shutdown_timeout_ms must be in 100..=120000".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod registry_config_tests {
+    use super::*;
+
+    #[test]
+    fn registry_collector_defaults_are_valid_and_enabled() {
+        let config = RegistryCollectorConfig::default();
+        config.validate().unwrap();
+        assert!(config.enabled);
+        assert!(!config.required);
+        assert_eq!(config.session_name, DEFAULT_REGISTRY_SESSION_NAME);
+        assert_eq!(config.scan_interval_sec, 30);
+        assert!(config.watch_startup_folders);
+        assert!(config.watch_scheduled_tasks);
+    }
+
+    #[test]
+    fn registry_collector_rejects_invalid_limits_and_shared_sessions() {
+        let mut config = RegistryCollectorConfig::default();
+        config.session_name = " ".into();
+        assert!(config.validate().is_err());
+
+        for shared in [
+            DEFAULT_SESSION_NAME,
+            DEFAULT_FILE_SESSION_NAME,
+            DEFAULT_NETWORK_SESSION_NAME,
+            DEFAULT_DNS_SESSION_NAME,
+        ] {
+            let mut config = RegistryCollectorConfig::default();
+            config.session_name = shared.to_string();
+            assert!(config.validate().is_err(), "{shared} 不得复用");
+        }
+
+        let mut config = RegistryCollectorConfig::default();
+        config.bridge_capacity = 63;
+        assert!(config.validate().is_err());
+
+        let mut config = RegistryCollectorConfig::default();
+        config.scan_interval_sec = 4;
+        assert!(config.validate().is_err());
+
+        let mut config = RegistryCollectorConfig::default();
+        config.shutdown_timeout_ms = 99;
+        assert!(config.validate().is_err());
+    }
+}
+
 #[cfg(test)]
 mod dns_config_tests {
     use super::*;

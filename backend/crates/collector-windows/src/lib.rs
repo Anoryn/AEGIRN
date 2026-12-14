@@ -37,6 +37,14 @@ mod network_decode;
 #[cfg(windows)]
 mod paths;
 #[cfg(windows)]
+mod persistence_scan;
+#[cfg(windows)]
+mod persistence_scan_registry;
+#[cfg(windows)]
+mod registry_collector;
+#[cfg(windows)]
+mod registry_decode;
+#[cfg(windows)]
 mod session;
 #[cfg(windows)]
 mod tdh;
@@ -56,8 +64,13 @@ pub use etw::session_exists_named;
 pub use file_collector::{HashBlacklist, WindowsFileCollector};
 #[cfg(windows)]
 pub use network_collector::WindowsNetworkCollector;
+#[cfg(windows)]
+pub use registry_collector::{RegistryCollectorStatus, WindowsRegistryCollector};
 #[cfg(not(windows))]
-pub use unsupported::{WindowsFileCollector, WindowsNetworkCollector, WindowsProcessCollector};
+pub use unsupported::{
+    RegistryCollectorStatus, WindowsFileCollector, WindowsNetworkCollector, WindowsProcessCollector,
+    WindowsRegistryCollector,
+};
 
 use aegirn_collector_core::{CollectorMetricsSnapshot, FileMetricsSnapshot, NetworkMetricsSnapshot};
 

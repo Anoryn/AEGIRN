@@ -36,14 +36,17 @@ pub mod network_metrics;
 pub mod network_normalize;
 pub mod network_sink;
 pub mod normalize;
+pub mod persistence_event;
+pub mod persistence_metrics;
+pub mod persistence_sink;
 pub mod pipeline_sink;
 pub mod sink;
 
 pub use bridge::{channel, Bridge, BridgeOffer, EventBridge, FileEventBridge};
 pub use config::{
     DnsCollectorConfig, FileCollectorConfig, NetworkCollectorConfig, ProcessCollectorConfig,
-    DEFAULT_DNS_SESSION_NAME, DEFAULT_FILE_SESSION_NAME, DEFAULT_NETWORK_SESSION_NAME,
-    DEFAULT_SESSION_NAME,
+    RegistryCollectorConfig, DEFAULT_DNS_SESSION_NAME, DEFAULT_FILE_SESSION_NAME,
+    DEFAULT_NETWORK_SESSION_NAME, DEFAULT_REGISTRY_SESSION_NAME, DEFAULT_SESSION_NAME,
 };
 pub use dns_event::{
     dns_fields, is_nxdomain, normalize_query_name, query_type_name, redact_query_name, QueryPhase,
@@ -78,6 +81,17 @@ pub use network_event::{
     ETW_NETWORK_SOURCE,
 };
 pub use network_metrics::{NetworkCollectorMetrics, NetworkMetricsSnapshot};
+pub use persistence_event::{
+    classify_registry_path, decode_registry_value, display_registry_path,
+    normalize_registry_path, registry_hive_label, scheduled_task_name, PersistenceAlert,
+    PersistenceAlertKind, RawRegistryEvent, RegistryOperation, RegistryPersistenceTarget,
+    DETECTOR as PERSISTENCE_DETECTOR, RULE_PERSISTENCE_REGISTRY_RUN,
+    RULE_PERSISTENCE_SCHEDULED_TASK, RULE_PERSISTENCE_STARTUP_FOLDER, RULE_VERSION,
+};
+pub use persistence_metrics::{PersistenceCollectorMetrics, PersistenceMetricsSnapshot};
+pub use persistence_sink::{
+    build_alert_event, build_payload, PersistenceEventSink, PersistencePipelineEventSink,
+};
 pub use network_normalize::{
     NetworkEventNormalizer, NetworkProcessAttribution, ResolvedNetworkEvent,
 };

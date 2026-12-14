@@ -5,6 +5,7 @@ import {
   Card,
   Col,
   DatePicker,
+  Descriptions,
   Drawer,
   Empty,
   Modal,
@@ -20,13 +21,13 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import { useQueryClient } from '@tanstack/react-query';
-import { RefreshCw, Shield } from 'lucide-react';
+import { RefreshCw, Shield, ShieldOff } from 'lucide-react';
 import type { Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
 import { decodeRiskEventDetail } from '../../services/decoders';
 import { queryKeys } from '../../services/queryKeys';
-import { useRiskEventListQuery, useRiskStatsQuery } from '../../services/queries';
-import { useBlockProcessNetworkMutation, useUnblockProcessNetworkMutation } from '../../services/mutations';
+import { useRiskEventDetailQuery, useRiskEventListQuery, useRiskStatsQuery } from '../../services/queries';
+import { useBlockProcessNetworkMutation, useUnblockProcessNetworkMutation, useTerminateProcessMutation } from '../../services/mutations';
 import { defaultRuleName } from '../../services/response';
 import type {
   RiskEventDetail,
@@ -42,6 +43,7 @@ import {
   riskLevelMeta,
 } from '../detection/query';
 import AlertLevelPie from './AlertLevelPie';
+import TrustAlertButton from '../detection/TrustAlertButton';
 import {
   MAX_RANGE_DAYS,
   RECENT_ALERT_LIMIT,
@@ -79,6 +81,143 @@ function extractBlockablePath(detail: RiskEventDetail): string | null {
   return null;
 }
 
+/**
+ * 从告警详情 evidence 中提取可终止的进程 PID。
+ * 只接受后端写入的正整数；缺失或非数字时明确提示，不做猜测。
+ */
+function extractPid(detail: RiskEventDetail): number | null {
+  const value = (detail.evidence ?? {}).pid;
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/** 自启动告警规则前缀（与后端 `detect.persistence_*` 口径一致）。 */
+const PERSISTENCE_RULE_PREFIX = 'detect.persistence_';
+
+function textOf(evidence: Record<string, unknown>, key: string): string | null {
+  const value = evidence[key];
+  if (typeof value === 'string') {
+    return value.trim() === '' ? null : value;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+}
+
+/**
+ * 自启动告警的具名事实：键路径 / 值名 / 命令值 / 写入进程 / PID。
+ * 只展示接口返回的 evidence，缺失字段直接省略，不做推断或补全。
+ */
+function PersistenceFacts({ evidence }: { evidence: Record<string, unknown> | null }) {
+  if (!evidence) {
+    return <Alert type="info" showIcon message="正在读取持久化证据…" />;
+  }
+  const process = [textOf(evidence, 'process_name'), textOf(evidence, 'image_path')]
+    .filter((value): value is string => Boolean(value))
+    .join(' · ');
+  const rows: [string, string][] = [
+    ['监控通道', textOf(evidence, 'monitor') === 'polling' ? '用户态轮询（ETW 降级）' : 'ETW 内核事件'],
+    [
+      '注册表键路径',
+      textOf(evidence, 'registry_key_display') ?? textOf(evidence, 'registry_key_path'),
+    ],
+    ['值名', textOf(evidence, 'registry_value_name')],
+    ['命令值', textOf(evidence, 'registry_value_data')],
+    ['写入进程', process === '' ? null : process],
+    ['PID', textOf(evidence, 'pid')],
+    ['计划任务名', textOf(evidence, 'task_name')],
+    ['启动文件夹文件', textOf(evidence, 'file_path')],
+  ].filter((row): row is [string, string] => Boolean(row[1]));
+
+  if (rows.length === 0) {
+    return (
+      <Alert
+        type="warning"
+        showIcon
+        message="证据中未发现可展示的持久化字段"
+        description="接口返回的 evidence 不含键路径 / 值名 / 文件路径，界面不做推导。"
+      />
+    );
+  }
+  return (
+    <Card size="small" title="自启动事实（evidence）">
+      <Descriptions size="small" column={1} bordered>
+        {rows.map(([label, value]) => (
+          <Descriptions.Item key={label} label={label}>
+            <Typography.Text code copyable={label !== '监控通道'}>
+              {value}
+            </Typography.Text>
+          </Descriptions.Item>
+        ))}
+      </Descriptions>
+    </Card>
+  );
+}
+
+/**
+ * 最近安全动态的详情抽屉：按复合主键读取完整证据，
+ * 自启动告警给出具名事实，并复用"终止进程"与"信任"响应。
+ */
+function AlertDetailDrawer({
+  row,
+  onClose,
+  onTerminate,
+}: {
+  row: RiskEventSummary;
+  onClose: () => void;
+  onTerminate: () => void;
+}) {
+  const detailQuery = useRiskEventDetailQuery(row.event_id, row.event_time ?? null);
+  const detail = detailQuery.data ?? null;
+  const error = detailQuery.error
+    ? describeFailure(detailQuery.error, '读取告警详情失败')
+    : null;
+  const pid = detail ? extractPid(detail) : null;
+  const isPersistence = row.rule_id.startsWith(PERSISTENCE_RULE_PREFIX);
+
+  return (
+    <Space direction="vertical" size="small" style={{ width: '100%' }}>
+      <Typography.Text>
+        规则：{row.rule_id}（v{row.rule_version}）
+      </Typography.Text>
+      <Typography.Text>
+        等级：{RISK_LEVEL_META[row.risk_level].label} · 置信度：
+        {formatConfidence(row.confidence)}
+      </Typography.Text>
+      <Typography.Text>命中原因：{row.reason || '—'}</Typography.Text>
+      <Typography.Text>源事件时间：{formatTime(row.source_event_time)}</Typography.Text>
+      <Typography.Text>事件 ID：{row.event_id}</Typography.Text>
+      <Typography.Text>事件时间：{formatTime(row.event_time)}</Typography.Text>
+
+      {error && <Alert type="error" showIcon message="详情不可用" description={error} />}
+      {detailQuery.isPending && <Card loading size="small" />}
+      {detail && isPersistence && <PersistenceFacts evidence={detail.evidence} />}
+      {detail && !isPersistence && (
+        <pre
+          style={{
+            background: '#1f1f1f',
+            border: '1px solid #303030',
+            borderRadius: 6,
+            padding: 12,
+            maxHeight: 240,
+            overflow: 'auto',
+          }}
+        >
+          {JSON.stringify(detail.evidence, null, 2)}
+        </pre>
+      )}
+      {detail && (
+        <Space wrap>
+          <Button danger disabled={pid === null} onClick={onTerminate}>
+            终止进程{pid === null ? '（无 PID）' : `（PID ${pid}）`}
+          </Button>
+          <TrustAlertButton row={row} onTrusted={onClose} />
+        </Space>
+      )}
+    </Space>
+  );
+}
+
 export interface AlertStatsPanelProps {
   /** 由主代理在 App.tsx 挂载导航；未传时给出明确提示，不做死按钮。 */
   onNavigateToAlerts?: (level: RiskLevel) => void;
@@ -97,7 +236,68 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
   const [blocking, setBlocking] = useState(false);
   const blockMutation = useBlockProcessNetworkMutation();
   const unblockMutation = useUnblockProcessNetworkMutation();
+  const terminateMutation = useTerminateProcessMutation();
   const queryClient = useQueryClient();
+
+  /**
+   * 读取告警详情 → 从 evidence.pid 取进程 → 确认后复用既有终止接口。
+   * 自启动类告警（`detect.persistence_*`）只有在写入进程仍存活时才有 PID。
+   */
+  const onTerminateProcess = useCallback(async (row: RiskEventSummary) => {
+    if (!row.event_time) {
+      message.warning(MISSING_EVENT_TIME_HINT);
+      return;
+    }
+    const eventTime = row.event_time;
+    let detail: RiskEventDetail;
+    try {
+      detail = await queryClient.fetchQuery({
+        queryKey: queryKeys.riskEvents.detail(row.event_id, eventTime),
+        queryFn: async ({ signal }) =>
+          decodeRiskEventDetail(
+            await apiGetSignal<unknown>(riskEventDetailPath(row.event_id, eventTime), signal),
+          ),
+      });
+    } catch (cause) {
+      message.error(describeFailure(cause, '读取告警详情失败'));
+      return;
+    }
+    const pid = extractPid(detail);
+    if (pid === null) {
+      message.warning('该告警未关联可终止的进程 PID，请在进程监控页操作');
+      return;
+    }
+    const imagePath = extractBlockablePath(detail);
+    Modal.confirm({
+      title: '确认终止该进程？',
+      content: (
+        <Space direction="vertical" size={4}>
+          <Typography.Text code>PID {pid}</Typography.Text>
+          {imagePath && <Typography.Text code>{imagePath}</Typography.Text>}
+          <Typography.Text type="secondary">
+            将调用系统强制终止（TerminateProcess）。系统核心进程会被后端拒绝。
+          </Typography.Text>
+        </Space>
+      ),
+      okText: '终止',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await terminateMutation.mutateAsync(pid);
+          message.success(`已终止进程 PID ${pid}`);
+          await queryClient.invalidateQueries({ queryKey: queryKeys.riskEvents.all() });
+        } catch (cause) {
+          message.error(
+            cause instanceof ApiError
+              ? describeFailure(cause, '终止进程失败')
+              : '终止进程失败：请求被中断或本地服务未启动',
+          );
+          throw cause;
+        }
+      },
+    });
+  }, [queryClient, terminateMutation]);
 
   /** 读取告警详情 → 提取进程路径 → 确认后调用防火墙阻断/解除接口。 */
   const onQuickBlockNetwork = useCallback(async (row: RiskEventSummary) => {
@@ -267,7 +467,7 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
     {
       title: '操作',
       key: 'action',
-      width: 140,
+      width: 280,
       render: (_value: unknown, row) => (
         <Space size={0}>
           <Tooltip title={row.event_time ? undefined : MISSING_EVENT_TIME_HINT}>
@@ -303,6 +503,28 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
               </Button>
             </span>
           </Tooltip>
+          <Tooltip
+            title={
+              row.event_time
+                ? '从告警证据取 PID，复用响应处置的终止进程接口'
+                : MISSING_EVENT_TIME_HINT
+            }
+          >
+            <span>
+              <Button
+                type="link"
+                size="small"
+                danger
+                icon={<ShieldOff size={16} />}
+                disabled={!row.event_time}
+                loading={terminateMutation.isPending}
+                onClick={() => void onTerminateProcess(row)}
+              >
+                终止进程
+              </Button>
+            </span>
+          </Tooltip>
+          <TrustAlertButton row={row} onTrusted={() => void recentQuery.refetch()} />
         </Space>
       ),
     },
@@ -460,27 +682,18 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
       </Row>
 
       <Drawer
-        title="告警摘要"
+        title="告警详情"
         open={detailRow !== null}
         onClose={() => setDetailRow(null)}
         width={560}
         destroyOnClose
       >
         {detailRow && (
-          <Space direction="vertical" size="small" style={{ width: '100%' }}>
-            <Typography.Text>规则：{detailRow.rule_id}（v{detailRow.rule_version}）</Typography.Text>
-            <Typography.Text>
-              等级：{RISK_LEVEL_META[detailRow.risk_level].label} · 置信度：
-              {formatConfidence(detailRow.confidence)}
-            </Typography.Text>
-            <Typography.Text>命中原因：{detailRow.reason || '—'}</Typography.Text>
-            <Typography.Text>源事件时间：{formatTime(detailRow.source_event_time)}</Typography.Text>
-            <Typography.Text>事件 ID：{detailRow.event_id}</Typography.Text>
-            <Typography.Text>事件时间：{formatTime(detailRow.event_time)}</Typography.Text>
-            <Typography.Text type="secondary">
-              以上字段来自列表响应；完整详情需按复合主键 (event_id, event_time) 读取，未返回的证据内容不做填充。
-            </Typography.Text>
-          </Space>
+          <AlertDetailDrawer
+            row={detailRow}
+            onClose={() => setDetailRow(null)}
+            onTerminate={() => void onTerminateProcess(detailRow)}
+          />
         )}
       </Drawer>
     </Space>

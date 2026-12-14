@@ -9,6 +9,40 @@ pub const KERNEL_FILE_PROVIDER: u128 = 0xEDD0_8927_9CC4_4E65_B970_C256_0FB5_C289
 /// `Microsoft-Windows-Kernel-Network` 提供程序 GUID。
 pub const KERNEL_NETWORK_PROVIDER: u128 = 0x7dd4_2a49_5329_4832_8dfd_43d9_7915_3a88;
 
+/// `Microsoft-Windows-Kernel-Registry` 提供程序 GUID（阶段 5 / 持久化防护）。
+///
+/// 来源：Win10 10240 官方 manifest（`70eb4f03-c1de-4f73-a051-33d13d5413bd`）。
+/// 该提供程序是内核侧注册表事件的用户态 ETW 出口，**不需要驱动**；管理员权限即可订阅。
+pub const KERNEL_REGISTRY_PROVIDER: u128 = 0x70eb_4f03_c1de_4f73_a051_33d1_3d54_13bd;
+
+// ---- 注册表事件关键字（官方 manifest，非 1<<n 顺序） ----
+
+/// `SetValueKey`：写入注册表值（自启动命令行落点）。
+pub const REGISTRY_KEYWORD_SET_VALUE: u64 = 0x100;
+/// `CreateKey`：创建键（计划任务注册时在 TaskCache\Tree 下建键）。
+pub const REGISTRY_KEYWORD_CREATE_KEY: u64 = 0x1000;
+/// `OpenKey`：打开键。仅用于建立 `KeyObject → 键路径` 映射，不解码为告警。
+pub const REGISTRY_KEYWORD_OPEN_KEY: u64 = 0x2000;
+
+/// 订阅掩码：SetValueKey + CreateKey + OpenKey。
+///
+/// `OpenKey` 必须包含：`SetValueKey` 载荷里的 `KeyName` 在多数 Windows 版本为空，
+/// 只有 `KeyObject`（内核对象地址），必须靠 OpenKey/CreateKey 事件建立映射。
+pub const REGISTRY_KEYWORDS: u64 =
+    REGISTRY_KEYWORD_SET_VALUE | REGISTRY_KEYWORD_CREATE_KEY | REGISTRY_KEYWORD_OPEN_KEY;
+
+/// 最小订阅掩码：SetValueKey + CreateKey（不订阅高频 OpenKey）。
+///
+/// 适用于 `registry_collector.subscribe_open_key = false` 或高负载终端；
+/// 代价是 `KeyName` 为空的事件无法归位（不会误报，只是缺失）。
+pub const REGISTRY_KEYWORDS_MINIMAL: u64 =
+    REGISTRY_KEYWORD_SET_VALUE | REGISTRY_KEYWORD_CREATE_KEY;
+
+/// 注册表事件 ID（manifest 的 `event value`）。
+pub const EVENT_REGISTRY_CREATE_KEY: u16 = 1;
+pub const EVENT_REGISTRY_OPEN_KEY: u16 = 2;
+pub const EVENT_REGISTRY_SET_VALUE: u16 = 5;
+
 /// IPv4 + IPv6 关键字（本机实测 0x30 足够）。
 pub const NETWORK_KEYWORDS: u64 = 0x30;
 

@@ -12,7 +12,8 @@ use aegirn_collector_core::{
     CollectorMetrics, CollectorMetricsSnapshot, FileCollectorConfig, FileCollectorMetrics,
     DnsCollectorConfig, DnsCollectorMetrics, DnsEventSink, DnsMetricsSnapshot, FileMetricsSnapshot,
     InstanceTracker, NetworkCollectorConfig, NetworkCollectorMetrics, NetworkEventSink,
-    NetworkMetricsSnapshot, ProcessCollectorConfig, ResolvedEventSink,
+    NetworkMetricsSnapshot, PersistenceCollectorMetrics, PersistenceEventSink,
+    PersistenceMetricsSnapshot, ProcessCollectorConfig, RegistryCollectorConfig, ResolvedEventSink,
     ResolvedFileEventSink,
 };
 
@@ -281,5 +282,75 @@ impl Module for WindowsDnsCollector {
     async fn health(&self) -> ModuleHealth {
         ModuleHealth::new(self.name(), HealthStatus::Unhealthy)
             .with_message("windows dns collector is unavailable on this platform")
+    }
+}
+
+/// 非 Windows 平台的持久化防护状态占位。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RegistryCollectorStatus {
+    pub state: CollectorState,
+    pub session_name: String,
+}
+
+impl RegistryCollectorStatus {
+    pub fn new(session_name: impl Into<String>) -> Self {
+        Self {
+            state: CollectorState::Stopped,
+            session_name: session_name.into(),
+        }
+    }
+}
+
+/// 非 Windows 平台持久化防护采集器占位：明确不可用，不产生模拟事件。
+pub struct WindowsRegistryCollector {
+    config: RegistryCollectorConfig,
+    _sink: Arc<dyn PersistenceEventSink>,
+}
+
+impl WindowsRegistryCollector {
+    pub fn new(config: RegistryCollectorConfig, sink: Arc<dyn PersistenceEventSink>) -> Self {
+        Self {
+            config,
+            _sink: sink,
+        }
+    }
+    pub fn with_tracker(self, _tracker: Option<Arc<std::sync::Mutex<InstanceTracker>>>) -> Self {
+        self
+    }
+    pub fn config(&self) -> &RegistryCollectorConfig {
+        &self.config
+    }
+    pub fn metrics(&self) -> Arc<PersistenceCollectorMetrics> {
+        Arc::new(PersistenceCollectorMetrics::default())
+    }
+    pub fn status(&self) -> RegistryCollectorStatus {
+        RegistryCollectorStatus::new(self.config.session_name.clone())
+    }
+    pub fn health_snapshot(&self) -> ModuleHealth {
+        ModuleHealth::new("collector-registry", HealthStatus::Unhealthy)
+            .with_message("windows persistence collector is unavailable on this platform")
+    }
+    pub async fn start_with_device(&mut self, _device: DeviceId) -> AEGIRNResult<()> {
+        Err(AEGIRNError::NotImplemented("windows_registry_collector"))
+    }
+    pub async fn stop_collector(&mut self) -> AEGIRNResult<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Module for WindowsRegistryCollector {
+    fn name(&self) -> &'static str {
+        "collector-registry"
+    }
+    async fn start(&mut self, ctx: &ModuleContext) -> AEGIRNResult<()> {
+        self.start_with_device(ctx.device_id).await
+    }
+    async fn stop(&mut self) -> AEGIRNResult<()> {
+        self.stop_collector().await
+    }
+    async fn health(&self) -> ModuleHealth {
+        ModuleHealth::new(self.name(), HealthStatus::Unhealthy)
+            .with_message("windows persistence collector is unavailable on this platform")
     }
 }

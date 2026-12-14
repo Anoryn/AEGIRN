@@ -290,6 +290,25 @@ impl EventSchema {
         None
     }
 
+    /// 取任意属性的原始字节（不校验输入类型）。
+    ///
+    /// 注册表事件的值数据是 `win:Binary`（`CapturedData`），类型表里没有对应的
+    /// 字符串/整数解释，必须原样取出后按 `Type` 自行解码；解码策略在
+    /// `aegirn_collector_core::decode_registry_value`，本层不做文本猜测。
+    ///
+    /// # Safety
+    /// `record` 必须是 ETW 回调给出的有效事件记录指针。
+    pub unsafe fn raw_property(
+        &self,
+        record: *const EVENT_RECORD,
+        name: &str,
+    ) -> Option<Vec<u8>> {
+        if !self.contains(name) {
+            return None;
+        }
+        self.property_bytes(record, name)
+    }
+
     /// 取 SID 属性，返回字符串形式与对齐后的字节（供账户名解析）。
     pub unsafe fn first_sid(
         &self,

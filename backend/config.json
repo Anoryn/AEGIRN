@@ -80,6 +80,18 @@
     "resolve_process_instance": true,
     "shutdown_timeout_ms": 3000
   },
+  "registry_collector": {
+    "enabled": true,
+    "required": false,
+    "session_name": "AEGIRN-PersistenceCollector",
+    "bridge_capacity": 4096,
+    "resolve_process_instance": true,
+    "scan_interval_sec": 30,
+    "watch_startup_folders": true,
+    "watch_scheduled_tasks": true,
+    "subscribe_open_key": true,
+    "shutdown_timeout_ms": 3000
+  },
   "isolation": {
     "process": {
       "capacity": 16384,

@@ -81,6 +81,8 @@ windows-sys = { version = "0.101", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_Globalization",
+    # 阶段 5 / 持久化防护：Run / RunOnce 用户态枚举（ETW 不可用时的降级通道）。
+    "Win32_System_Registry",
 ] }
 
 # Prefer a modest Release binary over maximal link-time optimization.
