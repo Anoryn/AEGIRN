@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '../../test/render';
 import dayjs from 'dayjs';
 import DnsMonitor from './DnsMonitor';
 import type { DnsEventPage, DnsEventRow, DnsStatsResponse } from '../../types/api';
@@ -134,7 +134,7 @@ describe('DnsMonitor', () => {
     });
     const empty = render(<DnsMonitor />);
     expect(await screen.findByText(/当前条件下没有 DNS 查询事件/)).toBeInTheDocument();
-    expect(statText('DNS 查询总量')).toBe('80');
+    await waitFor(() => expect(statText('DNS 查询总量')).toBe('80'));
     empty.unmount();
 
     stubFetch((url) => {

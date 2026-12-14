@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   Alert,
   Button,
@@ -25,8 +25,9 @@ import {
   ReloadOutlined,
 } from '@ant-design/icons';
 import dayjs, { type Dayjs } from 'dayjs';
-import { ApiError, apiGetSignal } from '../../services/http';
-import type { DnsEventPage, DnsEventRow, DnsStatsResponse, EventDetail, NamedCount } from '../../types/api';
+import { ApiError } from '../../services/http';
+import { useDnsEventsQuery, useDnsStatsQuery, useRawEventDetailQuery } from '../../services/queries';
+import type { DnsEventRow, NamedCount } from '../../types/api';
 import { describeError, formatCount, formatTime, shortId, severityMeta } from '../../lib/format';
 import TrendChart from '../../components/TrendChart';
 import {
@@ -39,7 +40,6 @@ import {
   dnsStatusMeta,
   formatAnswers,
   formatDurationMs,
-  rawEventDetailPath,
   trendData,
   validateWindow,
 } from './query';
@@ -104,30 +104,15 @@ export default function DnsMonitor({ onInvestigate, initialQueryName }: DnsMonit
   const [queryStatus, setQueryStatus] = useState<string | undefined>();
   const [pageSize, setPageSize] = useState(25);
 
-  const [page, setPage] = useState<DnsEventPage | null>(null);
   const [cursors, setCursors] = useState<string[]>([]);
   const [pageNumber, setPageNumber] = useState(1);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
-
-  const [stats, setStats] = useState<DnsStatsResponse | null>(null);
-  const [statsLoading, setStatsLoading] = useState(true);
-  const [statsError, setStatsError] = useState<string | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
 
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailView, setDetailView] = useState<DetailView>('dns');
   const [detailRow, setDetailRow] = useState<DnsEventRow | null>(null);
-  const [rawEvent, setRawEvent] = useState<EventDetail | null>(null);
-  const [rawLoading, setRawLoading] = useState(false);
-  const [rawError, setRawError] = useState<string | null>(null);
-
-  // DNS 页面独立的 controller / in-flight 守卫，与网络页面完全隔离。
-  const listController = useRef<AbortController | null>(null);
-  const statsController = useRef<AbortController | null>(null);
-  const rawController = useRef<AbortController | null>(null);
-  const listInFlight = useRef(false);
-  const statsInFlight = useRef(false);
+  const [rawMissingTimeError, setRawMissingTimeError] = useState<string | null>(null);
 
   const cursor = cursors[pageNumber - 1];
   const windowError = useMemo(() => validateWindow(range[0], range[1]), [range]);
@@ -137,142 +122,87 @@ export default function DnsMonitor({ onInvestigate, initialQueryName }: DnsMonit
     setPageNumber(1);
   }, []);
 
-  const load = useCallback(async () => {
-    if (windowError) {
-      setError(windowError);
-      return;
-    }
-    listController.current?.abort();
-    const controller = new AbortController();
-    listController.current = controller;
-    listInFlight.current = true;
-    setLoading(true);
-    try {
-      const result = await apiGetSignal<DnsEventPage>(
-        buildDnsEventQuery({
-          start: range[0].toISOString(),
-          end: range[1].toISOString(),
-          queryName: queryName.trim() || undefined,
-          queryType,
-          queryStatus,
-          limit: pageSize,
-          after: cursor,
-        }),
-        controller.signal,
-      );
-      if (controller.signal.aborted) return;
-      setPage(result);
-      setError(null);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setError(describeFailure(cause, 'DNS 事件查询失败'));
-    } finally {
-      if (listController.current === controller) listInFlight.current = false;
-      if (!controller.signal.aborted) setLoading(false);
-    }
-  }, [cursor, pageSize, queryName, queryStatus, queryType, range, windowError]);
+  // 查询串即缓存键：筛选条件变化生成新 key，相同参数直接命中缓存。
+  const listPath = buildDnsEventQuery({
+    start: range[0].toISOString(),
+    end: range[1].toISOString(),
+    queryName: queryName.trim() || undefined,
+    queryType,
+    queryStatus,
+    limit: pageSize,
+    after: cursor,
+  });
+  const statsPath = buildDnsStatsQuery({
+    from: range[0].toISOString(),
+    to: range[1].toISOString(),
+  });
 
-  const loadStats = useCallback(async () => {
-    if (windowError) {
-      setStatsError(windowError);
-      return;
-    }
-    statsController.current?.abort();
-    const controller = new AbortController();
-    statsController.current = controller;
-    statsInFlight.current = true;
-    setStatsLoading(true);
-    try {
-      const result = await apiGetSignal<DnsStatsResponse>(
-        buildDnsStatsQuery({ from: range[0].toISOString(), to: range[1].toISOString() }),
-        controller.signal,
-      );
-      if (controller.signal.aborted) return;
-      setStats(result);
-      setStatsError(null);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setStatsError(describeFailure(cause, 'DNS 统计查询失败'));
-    } finally {
-      if (statsController.current === controller) statsInFlight.current = false;
-      if (!controller.signal.aborted) setStatsLoading(false);
-    }
-  }, [range, windowError]);
+  const listQuery = useDnsEventsQuery(
+    listPath,
+    autoRefresh ? REFRESH_INTERVAL_MS : false,
+    !windowError,
+  );
+  const statsQuery = useDnsStatsQuery(
+    statsPath,
+    autoRefresh ? REFRESH_INTERVAL_MS : false,
+    !windowError,
+  );
 
-  useEffect(() => {
-    void load();
-    return () => listController.current?.abort();
-  }, [load]);
+  const page = listQuery.data ?? null;
+  const loading = listQuery.isFetching;
+  const queryError = listQuery.error
+    ? describeFailure(listQuery.error, 'DNS 事件查询失败')
+    : null;
+  const error = windowError ?? (queryError && queryError !== dismissedError ? queryError : null);
+  const load = () => {
+    setDismissedError(null);
+    void listQuery.refetch();
+  };
 
-  useEffect(() => {
-    void loadStats();
-    return () => statsController.current?.abort();
-  }, [loadStats]);
+  const stats = statsQuery.data ?? null;
+  const statsLoading = statsQuery.isFetching;
+  const statsQueryError = statsQuery.error
+    ? describeFailure(statsQuery.error, 'DNS 统计查询失败')
+    : null;
+  const statsError = windowError ?? statsQueryError;
+  const loadStats = () => {
+    void statsQuery.refetch();
+  };
 
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const listTimer = window.setInterval(() => {
-      if (listInFlight.current) return;
-      void load();
-    }, REFRESH_INTERVAL_MS);
-    const statsTimer = window.setInterval(() => {
-      if (statsInFlight.current) return;
-      void loadStats();
-    }, REFRESH_INTERVAL_MS);
-    return () => {
-      window.clearInterval(listTimer);
-      window.clearInterval(statsTimer);
-    };
-  }, [autoRefresh, load, loadStats]);
-
-  useEffect(() => () => rawController.current?.abort(), []);
+  const rawQuery = useRawEventDetailQuery(
+    'dns',
+    detailRow?.event_id,
+    detailRow?.event_time,
+    detailOpen && detailView === 'source',
+  );
+  const rawEvent = rawQuery.data ?? null;
+  const rawLoading = rawQuery.isFetching;
+  const rawError =
+    rawMissingTimeError ??
+    (rawQuery.error ? describeFailure(rawQuery.error, '原始事件详情不可用') : null);
 
   const openDetail = (row: DnsEventRow) => {
-    rawController.current?.abort();
     setDetailOpen(true);
     setDetailView('dns');
     setDetailRow(row);
-    setRawEvent(null);
-    setRawError(null);
-    setRawLoading(false);
+    setRawMissingTimeError(null);
   };
 
-  const openRawEvent = async () => {
+  const openRawEvent = () => {
     if (!detailRow) return;
+    setDetailView('source');
     if (!detailRow.event_time) {
-      setDetailView('source');
-      setRawError('列表响应缺少 event_time，无法按复合主键读取原始事件');
+      setRawMissingTimeError('列表响应缺少 event_time，无法按复合主键读取原始事件');
       return;
     }
-    rawController.current?.abort();
-    const controller = new AbortController();
-    rawController.current = controller;
-    setDetailView('source');
-    setRawEvent(null);
-    setRawError(null);
-    setRawLoading(true);
-    try {
-      const result = await apiGetSignal<EventDetail>(
-        rawEventDetailPath(detailRow.event_id, detailRow.event_time),
-        controller.signal,
-      );
-      if (controller.signal.aborted) return;
-      setRawEvent(result);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setRawError(describeFailure(cause, '原始事件详情不可用'));
-    } finally {
-      if (!controller.signal.aborted) setRawLoading(false);
-    }
+    setRawMissingTimeError(null);
   };
 
   const closeDetail = () => {
-    rawController.current?.abort();
     setDetailOpen(false);
     setDetailView('dns');
     setDetailRow(null);
-    setRawEvent(null);
-    setRawError(null);
+    setRawMissingTimeError(null);
   };
 
   const columns: ColumnsType<DnsEventRow> = [
@@ -480,7 +410,7 @@ export default function DnsMonitor({ onInvestigate, initialQueryName }: DnsMonit
           message={page ? '刷新失败，列表为上一次成功查询的结果（部分数据可用）' : 'DNS 事件查询失败'}
           description={error}
           closable
-          onClose={() => setError(null)}
+          onClose={() => setDismissedError(queryError)}
           action={
             !page ? (
               <Button size="small" onClick={() => void load()}>
@@ -617,7 +547,7 @@ export default function DnsMonitor({ onInvestigate, initialQueryName }: DnsMonit
                 icon={<ArrowLeftOutlined />}
                 onClick={() => {
                   setDetailView('dns');
-                  rawController.current?.abort();
+                  setRawMissingTimeError(null);
                 }}
               >
                 返回

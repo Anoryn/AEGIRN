@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Button,
@@ -21,12 +21,11 @@ import type { ColumnsType } from 'antd/es/table';
 import { ReloadOutlined } from '@ant-design/icons';
 import { Ban } from 'lucide-react';
 import dayjs, { type Dayjs } from 'dayjs';
-import { ApiError, apiGetSignal } from '../../services/http';
-import { useProcessListQuery } from '../../services/queries';
+import { ApiError } from '../../services/http';
+import { useProcessDetailQuery, useProcessListQuery } from '../../services/queries';
 import { useBlockProcessNetworkMutation, useTerminateProcessMutation, useUnblockProcessNetworkMutation } from '../../services/mutations';
 import { defaultRuleName } from '../../services/response';
 import type {
-  ProcessDetail,
   ProcessPage,
   ProcessRuntimeStatus,
   ProcessSummary,
@@ -42,7 +41,6 @@ import {
   parentProcessName,
   parsePid,
   processActionLabel,
-  processDetailPath,
   processStatusMeta,
   validateWindow,
 } from './query';
@@ -89,12 +87,8 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailView, setDetailView] = useState<DetailView>('summary');
   const [detailRow, setDetailRow] = useState<ProcessSummary | null>(null);
-  const [detail, setDetail] = useState<ProcessDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailLocalError, setDetailLocalError] = useState<string | null>(null);
   const [rawEvent, setRawEvent] = useState<{ event_id: string; event_time: string } | null>(null);
-
-  const detailController = useRef<AbortController | null>(null);
 
   const cursor = cursors[pageNumber - 1];
   const windowError = useMemo(() => validateWindow(range[0], range[1]), [range]);
@@ -139,47 +133,36 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
     setPageNumber(1);
   }, []);
 
-  useEffect(() => () => detailController.current?.abort(), []);
+  const detailQuery = useProcessDetailQuery(
+    detailRow?.instance_id,
+    range[0].toISOString(),
+    range[1].toISOString(),
+    detailOpen && Boolean(detailRow) && !windowError,
+  );
+  const detail = detailQuery.data ?? null;
+  const detailLoading = detailQuery.isFetching;
+  const queryDetailError = detailQuery.error
+    ? describeFailure(detailQuery.error, '进程详情不可用')
+    : null;
+  const detailError = detailLocalError ?? queryDetailError;
 
-  const openDetail = useCallback(async (row: ProcessSummary) => {
-    detailController.current?.abort();
+  const openDetail = (row: ProcessSummary) => {
     setDetailOpen(true);
     setDetailView('summary');
     setDetailRow(row);
-    setDetail(null);
-    setDetailError(null);
     setRawEvent(null);
-
     if (windowError) {
-      setDetailError(`无法读取详情：${windowError}`);
+      setDetailLocalError(`无法读取详情：${windowError}`);
       return;
     }
-
-    const controller = new AbortController();
-    detailController.current = controller;
-    setDetailLoading(true);
-    try {
-      const result = await apiGetSignal<ProcessDetail>(
-        processDetailPath(row.instance_id, range[0].toISOString(), range[1].toISOString()),
-        controller.signal,
-      );
-      if (controller.signal.aborted) return;
-      setDetail(result);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setDetailError(describeFailure(cause, '进程详情不可用'));
-    } finally {
-      if (!controller.signal.aborted) setDetailLoading(false);
-    }
-  }, [range, windowError]);
+    setDetailLocalError(null);
+  };
 
   const closeDetail = () => {
-    detailController.current?.abort();
     setDetailOpen(false);
     setDetailView('summary');
     setDetailRow(null);
-    setDetail(null);
-    setDetailError(null);
+    setDetailLocalError(null);
     setRawEvent(null);
   };
 

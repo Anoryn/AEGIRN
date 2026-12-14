@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import dayjs, { type Dayjs } from 'dayjs';
-import { ApiError, apiGetSignal } from '../../../services/http';
-import type { EventDetail, EventPage, EventSummary } from '../../../types/api';
+import { ApiError } from '../../../services/http';
+import { useEventDetailQuery, useEventListQuery } from '../../../services/queries';
+import type { EventSummary } from '../../../types/api';
 import { describeError, formatClock, formatTime, severityMeta } from '../../../lib/format';
-import { eventDetailPath } from '../query';
 import {
   ACTIVITY_REFRESH_MS,
   ACTIVITY_STATE_LABELS,
@@ -24,8 +24,6 @@ export interface ActivityPanelProps {
   /** 跳转到主事件详情抽屉；详情路径复用 ../query.ts 的 eventDetailPath。 */
   onOpenRawDetail?: (row: EventSummary) => void;
 }
-
-type LoadPolicy = 'skip' | 'replace';
 
 const NO_FIELD = '列表接口未提供，请打开详情查看';
 const CELL: CSSProperties = {
@@ -97,25 +95,13 @@ export default function ActivityPanel({ enabled = true, onOpenRawDetail }: Activ
   const [action, setAction] = useState<string | undefined>();
   const [order, setOrder] = useState<'asc' | 'desc'>('desc');
   const [pageSize, setPageSize] = useState(25);
-  const [page, setPage] = useState<EventPage | null>(null);
+  const [autoRefresh, setAutoRefresh] = useState(true);
   const [cursors, setCursors] = useState<string[]>([]);
   const [pageNumber, setPageNumber] = useState(1);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [autoRefresh, setAutoRefresh] = useState(true);
   const [detailRow, setDetailRow] = useState<EventSummary | null>(null);
-  const [detail, setDetail] = useState<EventDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
-
-  const listController = useRef<AbortController | null>(null);
-  const detailController = useRef<AbortController | null>(null);
-  const inFlight = useRef(false);
-  const loadRef = useRef<(policy?: LoadPolicy) => void>(() => {});
 
   const cursor = cursors[pageNumber - 1];
   const windowError = useMemo(() => validateActivityWindow(range[0], range[1]), [range]);
-  const viewState = deriveViewState({ loading, error, page });
   const queryPath = useMemo(
     () =>
       buildActivityQuery({
@@ -131,68 +117,29 @@ export default function ActivityPanel({ enabled = true, onOpenRawDetail }: Activ
     [range, eventType, severity, action, order, pageSize, cursor],
   );
 
-  const load = useCallback(
-    (policy: LoadPolicy = 'replace') => {
-      if (!active) return;
-      if (windowError) {
-        setError(windowError);
-        setLoading(false);
-        return;
-      }
-      // 自动刷新遇到在途请求直接跳过；手动刷新/筛选变更才允许替换。
-      if (inFlight.current) {
-        if (policy === 'skip') return;
-        listController.current?.abort();
-      }
-      const controller = new AbortController();
-      listController.current = controller;
-      inFlight.current = true;
-      setError(null);
-      setLoading(true);
-      // 统一状态由 loading / error / page 派生，避免多份状态互相矛盾。
-      void apiGetSignal<EventPage>(queryPath, controller.signal)
-        .then((result) => {
-          if (controller.signal.aborted) return;
-          setPage(result);
-          setError(null);
-        })
-        .catch((cause: unknown) => {
-          if (controller.signal.aborted) return;
-          setError(describeFailure(cause));
-        })
-        .finally(() => {
-          if (controller.signal.aborted) return;
-          inFlight.current = false;
-          setLoading(false);
-        });
-    },
-    [active, windowError, queryPath],
+  const listQuery = useEventListQuery(
+    queryPath,
+    active && autoRefresh ? ACTIVITY_REFRESH_MS : false,
+    active && !windowError,
+  );
+  const detailQuery = useEventDetailQuery(
+    detailRow?.event_id,
+    detailRow?.event_time,
+    Boolean(detailRow),
   );
 
-  // 始终指向最新一次 load，避免定时器因筛选条件变化而重建。
-  loadRef.current = load;
+  const page = listQuery.data ?? null;
+  const loading = listQuery.isFetching;
+  const error = windowError ?? (listQuery.error ? describeFailure(listQuery.error) : null);
+  const viewState = deriveViewState({ loading, error, page });
 
-  useEffect(() => {
-    if (!active) return;
-    load('replace');
-    // load 的 identity 随 page 变化，这里只按查询串/激活状态驱动首次加载与筛选变更。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, queryPath]);
+  const detail = detailQuery.data ?? null;
+  const detailLoading = detailQuery.isFetching;
+  const detailError = detailQuery.error ? describeFailure(detailQuery.error) : null;
 
-  useEffect(() => {
-    if (!active || !autoRefresh) return;
-    const timer = window.setInterval(() => loadRef.current('skip'), ACTIVITY_REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, [active, autoRefresh]);
-
-  useEffect(
-    () => () => {
-      listController.current?.abort();
-      detailController.current?.abort();
-      inFlight.current = false;
-    },
-    [],
-  );
+  const load = () => {
+    void listQuery.refetch();
+  };
 
   const resetPaging = () => {
     setCursors([]);
@@ -200,34 +147,11 @@ export default function ActivityPanel({ enabled = true, onOpenRawDetail }: Activ
   };
 
   const openDetail = (row: EventSummary) => {
-    detailController.current?.abort();
-    const controller = new AbortController();
-    detailController.current = controller;
     setDetailRow(row);
-    setDetail(null);
-    setDetailError(null);
-    setDetailLoading(true);
-    void apiGetSignal<EventDetail>(eventDetailPath(row), controller.signal)
-      .then((result) => {
-        if (controller.signal.aborted) return;
-        setDetail(result);
-      })
-      .catch((cause: unknown) => {
-        if (controller.signal.aborted) return;
-        setDetailError(describeFailure(cause));
-      })
-      .finally(() => {
-        if (controller.signal.aborted) return;
-        setDetailLoading(false);
-      });
   };
 
   const closeDetail = () => {
-    detailController.current?.abort();
     setDetailRow(null);
-    setDetail(null);
-    setDetailError(null);
-    setDetailLoading(false);
   };
 
   const fields = useMemo(
@@ -252,7 +176,7 @@ export default function ActivityPanel({ enabled = true, onOpenRawDetail }: Activ
           <button type="button" style={BUTTON} onClick={() => setAutoRefresh((value) => !value)}>
             {autoRefresh ? '暂停动态刷新' : '恢复动态刷新'}
           </button>
-          <button type="button" style={BUTTON} onClick={() => load('replace')} disabled={!active}>
+          <button type="button" style={BUTTON} onClick={load} disabled={!active}>
             刷新动态
           </button>
         </div>
@@ -393,7 +317,7 @@ export default function ActivityPanel({ enabled = true, onOpenRawDetail }: Activ
             >
               <div>{page ? '动态刷新失败，展示上一次成功结果（Partial）' : '实时动态查询失败（Error）'}</div>
               <div>{error}</div>
-              <button type="button" style={BUTTON} onClick={() => load('replace')}>
+              <button type="button" style={BUTTON} onClick={load}>
                 重试动态查询
               </button>
             </div>

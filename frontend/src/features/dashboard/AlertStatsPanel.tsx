@@ -19,9 +19,12 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
+import { useQueryClient } from '@tanstack/react-query';
 import { RefreshCw, Shield } from 'lucide-react';
 import type { Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
+import { decodeRiskEventDetail } from '../../services/decoders';
+import { queryKeys } from '../../services/queryKeys';
 import { useRiskEventListQuery, useRiskStatsQuery } from '../../services/queries';
 import { useBlockProcessNetworkMutation, useUnblockProcessNetworkMutation } from '../../services/mutations';
 import { defaultRuleName } from '../../services/response';
@@ -94,6 +97,7 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
   const [blocking, setBlocking] = useState(false);
   const blockMutation = useBlockProcessNetworkMutation();
   const unblockMutation = useUnblockProcessNetworkMutation();
+  const queryClient = useQueryClient();
 
   /** 读取告警详情 → 提取进程路径 → 确认后调用防火墙阻断/解除接口。 */
   const onQuickBlockNetwork = useCallback(async (row: RiskEventSummary) => {
@@ -101,13 +105,17 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
       message.warning(MISSING_EVENT_TIME_HINT);
       return;
     }
+    const eventTime = row.event_time;
     setBlocking(true);
     let detail: RiskEventDetail;
     try {
-      detail = await apiGetSignal<RiskEventDetail>(
-        riskEventDetailPath(row.event_id, row.event_time),
-        new AbortController().signal,
-      );
+      detail = await queryClient.fetchQuery({
+        queryKey: queryKeys.riskEvents.detail(row.event_id, eventTime),
+        queryFn: async ({ signal }) =>
+          decodeRiskEventDetail(
+            await apiGetSignal<unknown>(riskEventDetailPath(row.event_id, eventTime), signal),
+          ),
+      });
     } catch (cause) {
       message.error(describeFailure(cause, '读取告警详情失败'));
       setBlocking(false);
@@ -165,7 +173,7 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
       },
     });
     setBlocking(false);
-  }, [blockedRules, blockMutation, unblockMutation]);
+  }, [blockedRules, blockMutation, queryClient, unblockMutation]);
 
   const from = range?.[0].toISOString();
   const to = range?.[1].toISOString();

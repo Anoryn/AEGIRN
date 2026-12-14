@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
   Button,
@@ -16,16 +16,16 @@ import {
 } from 'antd';
 import { ArrowLeftOutlined, ArrowRightOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { Dayjs } from 'dayjs';
-import { ApiError, apiGetSignal } from '../../services/http';
+import { ApiError } from '../../services/http';
 import {
   useDetectionRulesQuery,
+  useRiskEventDetailQuery,
   useRiskEventEvidenceQuery,
   useRiskEventListQuery,
 } from '../../services/queries';
 import type { InsightsContext } from '../insights/navigation';
 import { useQuarantineFileMutation } from '../../services/mutations';
 import type {
-  RiskEventDetail as RiskEventDetailModel,
   RiskEventPage,
   RiskEventSummary,
   RiskLevel,
@@ -43,8 +43,6 @@ import {
   RISK_LEVELS,
   buildRiskEventQuery,
   evidenceWindowSeconds,
-  normalizeRiskEventDetail,
-  riskEventDetailPath,
   riskLevelMeta,
 } from './query';
 
@@ -83,13 +81,9 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailView, setDetailView] = useState<DetailView>('risk');
   const [detailRow, setDetailRow] = useState<RiskEventSummary | null>(null);
-  const [detail, setDetail] = useState<RiskEventDetailModel | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailLocalError, setDetailLocalError] = useState<string | null>(null);
   const [linkedEventId, setLinkedEventId] = useState<string | null>(null);
   const [lastPage, setLastPage] = useState<RiskEventPage | null>(null);
-
-  const detailController = useRef<AbortController | null>(null);
 
   const cursor = cursors[pageNumber - 1];
   const listPath = buildRiskEventQuery({
@@ -113,6 +107,16 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
   const rulesLoading = rulesQuery.isPending;
   const rulesError = rulesQuery.error ? describeFailure(rulesQuery.error, '规则信息未加载') : null;
   const quarantineFile = useQuarantineFileMutation();
+  const detailQuery = useRiskEventDetailQuery(
+    detailRow?.event_id,
+    detailRow?.event_time,
+    detailOpen && Boolean(detailRow?.event_time),
+  );
+  const detail = detailQuery.data ?? null;
+  const detailLoading = detailQuery.isFetching;
+  const detailError =
+    detailLocalError ??
+    (detailQuery.error ? describeFailure(detailQuery.error, '详情不可用') : null);
   const evidenceQuery = useRiskEventEvidenceQuery(
     detail?.event_id ?? detailRow?.event_id,
     detail?.event_time ?? detailRow?.event_time,
@@ -124,8 +128,6 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
     setPageNumber(1);
   }, []);
 
-  useEffect(() => () => detailController.current?.abort(), []);
-
   // 从 Overview 统计卡片跳转时带入等级筛选；同步后重置分页，确保列表按该等级加载。
   useEffect(() => {
     if (initialLevel) {
@@ -134,54 +136,29 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
     }
   }, [initialLevel, resetPaging]);
 
-  const openDetail = useCallback(async (row: RiskEventSummary) => {
-    detailController.current?.abort();
+  const openDetail = useCallback((row: RiskEventSummary) => {
     setDetailOpen(true);
     setDetailView('risk');
     setLinkedEventId(null);
     setDetailRow(row);
-    setDetail(null);
-    setDetailError(null);
-    setDetailLoading(false);
+    setDetailLocalError(null);
 
     // 详情端点以 (event_id, event_time) 为复合主键；缺时间时明确提示，不猜测。
     if (!row.event_time) {
-      setDetailError('列表响应缺少 event_time（复合主键），无法读取详情；请刷新列表或与后端确认契约。');
-      return;
-    }
-
-    const controller = new AbortController();
-    detailController.current = controller;
-    setDetailLoading(true);
-    try {
-      const body = await apiGetSignal<unknown>(riskEventDetailPath(row.event_id, row.event_time), controller.signal);
-      if (controller.signal.aborted) return;
-      const normalized = normalizeRiskEventDetail(body);
-      if (!normalized) {
-        setDetailError('详情响应缺少必需字段（event_id / rule_id / risk_level / confidence），已拒绝渲染。');
-        return;
-      }
-      setDetail(normalized);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setDetailError(describeFailure(cause, '详情不可用'));
-    } finally {
-      if (!controller.signal.aborted) setDetailLoading(false);
+      setDetailLocalError('列表响应缺少 event_time（复合主键），无法读取详情；请刷新列表或与后端确认契约。');
     }
   }, []);
 
   useEffect(() => {
-    if (initialEvent) void openDetail(initialEvent);
+    if (initialEvent) openDetail(initialEvent);
   }, [initialEvent, openDetail]);
 
   const closeDetail = () => {
-    detailController.current?.abort();
     setDetailOpen(false);
     setDetailView('risk');
     setLinkedEventId(null);
     setDetailRow(null);
-    setDetail(null);
-    setDetailError(null);
+    setDetailLocalError(null);
   };
 
   function updateReview(status?: ReviewStatus) {
@@ -452,7 +429,7 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
                 {reviews.storageError && <Alert type="error" showIcon message="无法保存阅览状态，请重试。" />}
               </div>
             )}
-            {detailError && detailRow.event_time && <Button onClick={() => void openDetail(detailRow)}>重试详情</Button>}
+            {detailError && detailRow.event_time && <Button onClick={() => { setDetailLocalError(null); void detailQuery.refetch(); }}>重试详情</Button>}
             <RiskEventDetail
             row={detailRow}
             detail={detail}

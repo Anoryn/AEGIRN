@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '../../test/render';
 import LinkedEventView from './LinkedEventView';
 import { eventDetail, eventPage, eventSummary } from '../../test/fixtures';
 

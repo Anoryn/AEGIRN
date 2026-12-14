@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import dayjs from 'dayjs';
 import { createElement } from 'react';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '../../../test/render';
 import { eventDetail, eventPage, eventSummary } from '../../../test/fixtures';
 import {
   NOT_IMPLEMENTED_LABEL,

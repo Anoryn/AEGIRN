@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '../../test/render';
 import dayjs from 'dayjs';
 import NetworkMonitor from './NetworkMonitor';
 import type { NetworkEventPage, NetworkEventRow, NetworkStatsResponse } from '../../types/api';
@@ -112,7 +112,7 @@ describe('NetworkMonitor', () => {
     });
     const empty = render(<NetworkMonitor />);
     expect(await screen.findByText(/当前条件下没有网络事件/)).toBeInTheDocument();
-    expect(statText('网络事件总量')).toBe('120');
+    await waitFor(() => expect(statText('网络事件总量')).toBe('120'));
     empty.unmount();
 
     stubFetch((url) => {

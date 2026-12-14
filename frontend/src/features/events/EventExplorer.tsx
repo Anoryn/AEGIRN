@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Alert,
   Button,
@@ -16,10 +16,11 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import { PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined } from '@ant-design/icons';
 import dayjs, { type Dayjs } from 'dayjs';
-import { ApiError, apiGetSignal } from '../../services/http';
-import type { EventDetail, EventPage, EventSummary } from '../../types/api';
+import { ApiError } from '../../services/http';
+import { useEventDetailQuery, useEventListQuery } from '../../services/queries';
+import type { EventSummary } from '../../types/api';
 import { describeError, formatTime, severityMeta } from '../../lib/format';
-import { MAX_WINDOW_DAYS, buildEventQuery, eventDetailPath, validateWindow } from './query';
+import { MAX_WINDOW_DAYS, buildEventQuery, validateWindow } from './query';
 import { ActivitySection } from './activity/ActivityPanel';
 
 const REFRESH_INTERVAL_MS = 15000;
@@ -38,99 +39,61 @@ export default function EventExplorer({ filesOnly = false }: { filesOnly?: boole
   const [severity, setSeverity] = useState<number | undefined>();
   const [order, setOrder] = useState<'asc' | 'desc'>('desc');
   const [pageSize, setPageSize] = useState(25);
-  const [page, setPage] = useState<EventPage | null>(null);
   const [cursors, setCursors] = useState<string[]>([]);
   const [pageNumber, setPageNumber] = useState(1);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [detail, setDetail] = useState<EventDetail | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const [detailRow, setDetailRow] = useState<EventSummary | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
-  const listController = useRef<AbortController | null>(null);
-  const detailController = useRef<AbortController | null>(null);
 
   const cursor = cursors[pageNumber - 1];
-
   const windowError = useMemo(() => validateWindow(range[0], range[1]), [range]);
 
-  const load = useCallback(async () => {
-    if (windowError) {
-      setError(windowError);
-      return;
-    }
-    listController.current?.abort();
-    const controller = new AbortController();
-    listController.current = controller;
-    setLoading(true);
-    const path = buildEventQuery({
-      start: range[0],
-      end: range[1],
-      eventType,
-      severity,
-      order,
-      pageSize,
-      cursor,
-    });
-    try {
-      const result = await apiGetSignal<EventPage>(path, controller.signal);
-      if (controller.signal.aborted) return;
-      setPage(result);
-      setError(null);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setError(describeFailure(cause, '事件查询失败'));
-    } finally {
-      if (!controller.signal.aborted) setLoading(false);
-    }
-  }, [cursor, eventType, order, pageSize, range, severity, windowError]);
+  // 查询串即缓存键：筛选条件变化生成新 key，相同参数直接命中缓存。
+  const listPath = buildEventQuery({
+    start: range[0],
+    end: range[1],
+    eventType,
+    severity,
+    order,
+    pageSize,
+    cursor,
+  });
+  const listQuery = useEventListQuery(listPath, autoRefresh ? REFRESH_INTERVAL_MS : false, !windowError);
+  const detailQuery = useEventDetailQuery(
+    detailRow?.event_id,
+    detailRow?.event_time,
+    detailOpen && Boolean(detailRow),
+  );
 
-  useEffect(() => {
-    void load();
-    return () => listController.current?.abort();
-  }, [load]);
+  const page = listQuery.data ?? null;
+  const loading = listQuery.isFetching;
+  const queryError = listQuery.error ? describeFailure(listQuery.error, '事件查询失败') : null;
+  const error = windowError ?? (queryError && queryError !== dismissedError ? queryError : null);
+  const load = () => {
+    setDismissedError(null);
+    void listQuery.refetch();
+  };
 
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const timer = window.setInterval(() => void load(), REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, load]);
-
-  useEffect(() => () => {
-    detailController.current?.abort();
-  }, []);
+  const detail = detailQuery.data ?? null;
+  const detailLoading = detailQuery.isFetching;
+  const detailError = detailQuery.error
+    ? describeFailure(detailQuery.error, '事件详情不可用')
+    : null;
 
   const resetPaging = () => {
     setCursors([]);
     setPageNumber(1);
   };
 
-  const openDetail = async (row: EventSummary) => {
+  const openDetail = (row: EventSummary) => {
     setDetailOpen(true);
-    setDetail(null);
-    setDetailError(null);
-    detailController.current?.abort();
-    const controller = new AbortController();
-    detailController.current = controller;
-    setDetailLoading(true);
-    try {
-      const result = await apiGetSignal<EventDetail>(eventDetailPath(row), controller.signal);
-      if (controller.signal.aborted) return;
-      setDetail(result);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setDetailError(describeFailure(cause, '事件详情不可用'));
-    } finally {
-      if (!controller.signal.aborted) setDetailLoading(false);
-    }
+    setDetailRow(row);
   };
 
   const closeDetail = () => {
-    detailController.current?.abort();
     setDetailOpen(false);
-    setDetail(null);
-    setDetailError(null);
+    setDetailRow(null);
   };
 
   const columns: ColumnsType<EventSummary> = [
@@ -202,7 +165,7 @@ export default function EventExplorer({ filesOnly = false }: { filesOnly?: boole
           message={page ? '刷新失败，列表为上一次成功查询的结果' : '事件查询失败'}
           description={error}
           closable
-          onClose={() => setError(null)}
+          onClose={() => setDismissedError(queryError)}
           style={{ marginBottom: 16 }}
         />
       )}

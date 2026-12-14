@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo } from 'react';
 import { Alert, Button, Card, Descriptions, Space, Tag, Typography } from 'antd';
 import { ArrowLeftOutlined, ReloadOutlined } from '@ant-design/icons';
-import { ApiError, apiGetSignal } from '../../services/http';
-import type { EventDetail, EventPage } from '../../types/api';
+import { ApiError } from '../../services/http';
+import { useLinkedEventQuery } from '../../services/queries';
 import { describeError, formatTime, severityMeta } from '../../lib/format';
-import { eventDetailPath } from '../events/query';
-import { linkedEventQuery, sourceEventWindow } from './query';
+import { sourceEventWindow } from './query';
 
 const jsonBoxStyle = {
   background: '#1f1f1f',
@@ -16,12 +15,6 @@ const jsonBoxStyle = {
   maxHeight: 220,
   overflow: 'auto',
 } as const;
-
-type State =
-  | { status: 'loading' }
-  | { status: 'ready'; event: EventDetail }
-  | { status: 'not-found' }
-  | { status: 'error'; message: string };
 
 function describeFailure(cause: unknown, fallback: string): string {
   if (cause instanceof ApiError) {
@@ -50,47 +43,28 @@ export default function LinkedEventView({
   windowSeconds,
   onBack,
 }: LinkedEventViewProps) {
-  const [state, setState] = useState<State>({ status: 'loading' });
-  const controllerRef = useRef<AbortController | null>(null);
-  // 窗口对象必须稳定：否则每次渲染都会改变 load 的依赖并触发重复请求。
+  // 窗口对象必须稳定：否则每次渲染都会改变查询串并触发重复请求。
   const searchWindow = useMemo(
     () => sourceEventWindow(sourceEventTime, windowSeconds),
     [sourceEventTime, windowSeconds],
   );
 
-  const load = useCallback(async () => {
-    controllerRef.current?.abort();
-    const controller = new AbortController();
-    controllerRef.current = controller;
-    setState({ status: 'loading' });
-    if (!searchWindow) {
-      setState({ status: 'error', message: '缺少有效的 source_event_time，无法构造来源事件检索窗口。' });
-      return;
-    }
-    try {
-      const page = await apiGetSignal<EventPage>(
-        linkedEventQuery({ eventId, start: searchWindow.start, end: searchWindow.end }),
-        controller.signal,
-      );
-      if (controller.signal.aborted) return;
-      const found = (page.items ?? []).find((item) => item.event_id === eventId);
-      if (!found) {
-        setState({ status: 'not-found' });
-        return;
-      }
-      const detail = await apiGetSignal<EventDetail>(eventDetailPath(found), controller.signal);
-      if (controller.signal.aborted) return;
-      setState({ status: 'ready', event: detail });
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setState({ status: 'error', message: describeFailure(cause, '原始事件读取失败') });
-    }
-  }, [eventId, searchWindow]);
+  const query = useLinkedEventQuery(
+    eventId,
+    searchWindow?.start ?? '',
+    searchWindow?.end ?? '',
+    Boolean(searchWindow),
+  );
 
-  useEffect(() => {
-    void load();
-    return () => controllerRef.current?.abort();
-  }, [load]);
+  const event = query.data?.status === 'ready' ? query.data.event : null;
+  const notFound = query.data?.status === 'not-found';
+  const fetching = Boolean(searchWindow) && query.isFetching;
+  const loading = fetching && !query.data;
+  const error = !searchWindow
+    ? '缺少有效的 source_event_time，无法构造来源事件检索窗口。'
+    : query.error
+      ? describeFailure(query.error, '原始事件读取失败')
+      : null;
 
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }} data-testid="linked-event-view">
@@ -98,7 +72,7 @@ export default function LinkedEventView({
         <Button size="small" icon={<ArrowLeftOutlined />} onClick={onBack}>
           返回风险事件详情
         </Button>
-        <Button size="small" icon={<ReloadOutlined />} onClick={() => void load()} loading={state.status === 'loading'}>
+        <Button size="small" icon={<ReloadOutlined />} onClick={() => void query.refetch()} loading={fetching}>
           重新检索
         </Button>
       </Space>
@@ -118,9 +92,9 @@ export default function LinkedEventView({
         </Descriptions.Item>
       </Descriptions>
 
-      {state.status === 'loading' && <Card loading data-testid="linked-event-loading" />}
+      {loading && <Card loading data-testid="linked-event-loading" />}
 
-      {state.status === 'not-found' && (
+      {notFound && (
         <Alert
           type="warning"
           showIcon
@@ -129,27 +103,27 @@ export default function LinkedEventView({
         />
       )}
 
-      {state.status === 'error' && (
-        <Alert type="error" showIcon message="原始事件不可用" description={state.message} />
+      {error && (
+        <Alert type="error" showIcon message="原始事件不可用" description={error} />
       )}
 
-      {state.status === 'ready' && (
+      {event && (
         <>
           <Descriptions size="small" column={1} bordered>
-            <Descriptions.Item label="事件 ID">{state.event.event_id}</Descriptions.Item>
-            <Descriptions.Item label="事件时间">{formatTime(state.event.event_time)}</Descriptions.Item>
-            <Descriptions.Item label="接收时间">{formatTime(state.event.ingest_time)}</Descriptions.Item>
-            <Descriptions.Item label="事件类型">{state.event.event_type}</Descriptions.Item>
+            <Descriptions.Item label="事件 ID">{event.event_id}</Descriptions.Item>
+            <Descriptions.Item label="事件时间">{formatTime(event.event_time)}</Descriptions.Item>
+            <Descriptions.Item label="接收时间">{formatTime(event.ingest_time)}</Descriptions.Item>
+            <Descriptions.Item label="事件类型">{event.event_type}</Descriptions.Item>
             <Descriptions.Item label="严重程度">
-              <Tag color={severityMeta(state.event.severity).color}>
-                {severityMeta(state.event.severity).label}
+              <Tag color={severityMeta(event.severity).color}>
+                {severityMeta(event.severity).label}
               </Tag>
             </Descriptions.Item>
-            <Descriptions.Item label="来源设备">{state.event.device_id ?? '—'}</Descriptions.Item>
-            <Descriptions.Item label="进程实例">{state.event.process_instance_id ?? '无关联进程'}</Descriptions.Item>
-            <Descriptions.Item label="事件来源">{state.event.source}</Descriptions.Item>
+            <Descriptions.Item label="来源设备">{event.device_id ?? '—'}</Descriptions.Item>
+            <Descriptions.Item label="进程实例">{event.process_instance_id ?? '无关联进程'}</Descriptions.Item>
+            <Descriptions.Item label="事件来源">{event.source}</Descriptions.Item>
             <Descriptions.Item label="事件摘要">
-              {state.event.summary ?? '载荷无可用标识'}
+              {event.summary ?? '载荷无可用标识'}
             </Descriptions.Item>
           </Descriptions>
           <div>
@@ -157,8 +131,8 @@ export default function LinkedEventView({
               载荷经字段策略过滤后返回；命令行为敏感字段时不在此展示。
             </Typography.Text>
             <pre className="payload-view" style={jsonBoxStyle}>
-              {state.event.payload
-                ? JSON.stringify(state.event.payload, null, 2)
+              {event.payload
+                ? JSON.stringify(event.payload, null, 2)
                 : '载荷不可用或已按字段策略隐藏。'}
             </pre>
           </div>

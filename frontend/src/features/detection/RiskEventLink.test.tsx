@@ -52,7 +52,8 @@ describe('风险事件 → 原始事件关联跳转', () => {
 
     fireEvent.click(screen.getAllByRole('button', { name: '详情' })[0]);
     expect(await screen.findByTestId('risk-event-detail')).toBeInTheDocument();
-    expect(await screen.findByText(/connection_count/)).toBeInTheDocument();
+    // 详情证据块与折叠的证据端点载荷都会出现该字段
+    expect((await screen.findAllByText(/connection_count/)).length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getAllByRole('button', { name: '打开原始事件详情' })[0]);
 

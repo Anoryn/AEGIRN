@@ -1,7 +1,16 @@
 import { keepPreviousData, useQuery, type QueryKey } from '@tanstack/react-query';
 import { apiGetSignal } from './http';
 import {
+  decodeCorrelationBundle,
+  decodeDnsEventPage,
+  decodeDnsStats,
+  decodeEventDetail,
+  decodeEventPage,
   decodeHealth,
+  decodeNetworkEventPage,
+  decodeNetworkStats,
+  decodeProcessDetail,
+  decodeRiskEventDetail,
   decodeMonitoringSnapshot,
   decodePipelineStatus,
   decodeProcessPage,
@@ -13,8 +22,13 @@ import {
   decodeStorageBackend,
 } from './decoders';
 import { fetchBackendStatus } from './backendStatus';
-import { riskEventEvidencePath } from '../features/detection/query';
+import { linkedEventQuery, riskEventEvidencePath } from '../features/detection/query';
+import { eventDetailPath } from '../features/events/query';
+import { rawEventDetailPath as networkRawEventPath } from '../features/network/query';
+import { rawEventDetailPath as dnsRawEventPath } from '../features/dns/query';
+import { processDetailPath } from '../features/processes/query';
 import { queryKeys } from './queryKeys';
+import type { EventDetail } from '../types/api';
 
 export interface ApiQueryOptions {
   refetchInterval?: number | false;
@@ -136,5 +150,170 @@ export function useBackendStatusQuery(enabled: boolean) {
     enabled,
     staleTime: 10_000,
     retry: false,
+  });
+}
+
+export function useEventListQuery(
+  path: string,
+  refetchInterval: number | false = false,
+  enabled = true,
+) {
+  return useApiQuery(queryKeys.events.list(path), path, decodeEventPage, {
+    refetchInterval,
+    enabled,
+    keepPrevious: true,
+  });
+}
+
+export function useEventDetailQuery(
+  eventId: string | null | undefined,
+  eventTime: string | null | undefined,
+  enabled = true,
+) {
+  const ready = Boolean(eventId && eventTime);
+  const path = ready ? eventDetailPath({ event_id: eventId as string, event_time: eventTime as string }) : '';
+  return useApiQuery(
+    queryKeys.events.detail(eventId ?? '', eventTime ?? ''),
+    path,
+    decodeEventDetail,
+    { enabled: enabled && ready },
+  );
+}
+
+/** 网络 / DNS 详情抽屉里复用同一原始事件端点，路径与 key 共用 events.detail。 */
+export function useRawEventDetailQuery(
+  source: 'network' | 'dns',
+  eventId: string | null | undefined,
+  eventTime: string | null | undefined,
+  enabled = true,
+) {
+  const ready = Boolean(eventId && eventTime);
+  const path = ready
+    ? source === 'network'
+      ? networkRawEventPath(eventId as string, eventTime as string)
+      : dnsRawEventPath(eventId as string, eventTime as string)
+    : '';
+  return useApiQuery(
+    queryKeys.events.detail(eventId ?? '', eventTime ?? ''),
+    path,
+    decodeEventDetail,
+    { enabled: enabled && ready },
+  );
+}
+
+export type LinkedEventResult =
+  | { status: 'not-found' }
+  | { status: 'ready'; event: EventDetail };
+
+/**
+ * 原始事件检索：先在来源窗口内按 event_id 找到真实事件，再以真实 event_time 读取详情。
+ * 两步共用同一个 Query 缓存，重复打开同一事件不重复请求。
+ */
+export function useLinkedEventQuery(
+  eventId: string,
+  start: string,
+  end: string,
+  enabled = true,
+) {
+  const listPath = linkedEventQuery({ eventId, start, end });
+  return useQuery<LinkedEventResult>({
+    queryKey: queryKeys.events.linked(listPath, eventId),
+    queryFn: async ({ signal }) => {
+      const page = decodeEventPage(await apiGetSignal<unknown>(listPath, signal));
+      const found = page.items.find((item) => item.event_id === eventId);
+      if (!found) return { status: 'not-found' };
+      const event = decodeEventDetail(await apiGetSignal<unknown>(eventDetailPath(found), signal));
+      return { status: 'ready', event };
+    },
+    enabled,
+  });
+}
+
+export function useNetworkEventsQuery(
+  path: string,
+  refetchInterval: number | false = false,
+  enabled = true,
+) {
+  return useApiQuery(queryKeys.network.events(path), path, decodeNetworkEventPage, {
+    refetchInterval,
+    enabled,
+    keepPrevious: true,
+  });
+}
+
+export function useNetworkStatsQuery(
+  path: string,
+  refetchInterval: number | false = false,
+  enabled = true,
+) {
+  return useApiQuery(queryKeys.network.stats(path), path, decodeNetworkStats, {
+    refetchInterval,
+    enabled,
+    keepPrevious: true,
+  });
+}
+
+export function useDnsEventsQuery(
+  path: string,
+  refetchInterval: number | false = false,
+  enabled = true,
+) {
+  return useApiQuery(queryKeys.dns.events(path), path, decodeDnsEventPage, {
+    refetchInterval,
+    enabled,
+    keepPrevious: true,
+  });
+}
+
+export function useDnsStatsQuery(
+  path: string,
+  refetchInterval: number | false = false,
+  enabled = true,
+) {
+  return useApiQuery(queryKeys.dns.stats(path), path, decodeDnsStats, {
+    refetchInterval,
+    enabled,
+    keepPrevious: true,
+  });
+}
+
+export function useProcessDetailQuery(
+  instanceId: string | null | undefined,
+  start: string | null | undefined,
+  end: string | null | undefined,
+  enabled = true,
+) {
+  const ready = Boolean(instanceId && start && end);
+  const path = ready
+    ? processDetailPath(instanceId as string, start as string, end as string)
+    : '';
+  return useApiQuery(
+    queryKeys.processes.detail(instanceId ?? '', start ?? '', end ?? ''),
+    path,
+    decodeProcessDetail,
+    { enabled: enabled && ready },
+  );
+}
+
+export function useRiskEventDetailQuery(
+  eventId: string | null | undefined,
+  eventTime: string | null | undefined,
+  enabled = true,
+) {
+  const ready = Boolean(eventId && eventTime);
+  const path = ready
+    ? `/api/v1/risk-events/${encodeURIComponent(eventId as string)}?event_time=${encodeURIComponent(eventTime as string)}`
+    : '';
+  return useApiQuery(
+    queryKeys.riskEvents.detail(eventId ?? '', eventTime ?? ''),
+    path,
+    decodeRiskEventDetail,
+    { enabled: enabled && ready },
+  );
+}
+
+export function useCorrelationBundleQuery(path: string, enabled = true) {
+  return useApiQuery(queryKeys.correlation.bundle(path), path, decodeCorrelationBundle, {
+    enabled,
   });
 }

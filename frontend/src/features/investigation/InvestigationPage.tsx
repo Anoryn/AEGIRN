@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Card, DatePicker, Empty, Input, Segmented, Space, Typography } from 'antd';
 import dayjs, { type Dayjs } from 'dayjs';
-import { ApiError, apiGetSignal } from '../../services/http';
+import { ApiError } from '../../services/http';
+import { useCorrelationBundleQuery } from '../../services/queries';
 import { describeError } from '../../lib/format';
 import type {
   CorrelationAlertBundle,
@@ -223,11 +224,13 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
     target?.start && target?.end ? [dayjs(target.start), dayjs(target.end)] : defaultWindow(),
   );
   const [after, setAfter] = useState<string | undefined>(undefined);
-  const [bundle, setBundle] = useState<Bundle | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const controller = useRef<AbortController | null>(null);
+  const [submitted, setSubmitted] = useState<{
+    entity: CorrelationEntityType;
+    entityId: string;
+    start: string;
+    end: string;
+  } | null>(null);
+  const [pages, setPages] = useState<Array<{ cursor?: string; bundle: Bundle }>>([]);
 
   const windowError = validateWindow(range[0], range[1]);
   const trimmed = input.trim();
@@ -240,74 +243,81 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
     return isValidDomain(trimmed) ? null : '请输入合法域名';
   }, [entity, trimmed]);
 
-  const load = useCallback(
-    async (cursor: string | undefined, mode: 'initial' | 'refresh' | 'more') => {
-      if (windowError || inputError || !trimmed) return;
-      controller.current?.abort();
-      const next = new AbortController();
-      controller.current = next;
-      if (mode === 'initial') setLoading(true);
-      if (mode === 'refresh') setRefreshing(true);
-      setError(null);
-      try {
-        const path = buildPath(entity, trimmed, range[0].toISOString(), range[1].toISOString(), cursor);
-        const data = await apiGetSignal<CorrelationProcessBundle | CorrelationIpBundle | CorrelationDomainBundle | CorrelationAlertBundle>(
-          path,
-          next.signal,
-        );
-        if (next.signal.aborted) return;
-        const kind: Bundle['kind'] = entity === 'process' ? 'process' : entity === 'ip' ? 'ip' : entity === 'domain' ? 'domain' : 'alert';
-        const wrapped = { kind, data } as Bundle;
-        if (mode === 'more') {
-          setBundle((previous) => {
-            if (!previous) return wrapped;
-            const prevTimeline = viewModel(previous).timeline;
-            const nextTimeline = viewModel(wrapped).timeline;
-            const merged: Bundle = {
-              ...wrapped,
-              data: {
-                ...(wrapped.data as CorrelationProcessBundle),
-                timeline: {
-                  items: [...(prevTimeline?.items ?? []), ...(nextTimeline?.items ?? [])],
-                  limit: nextTimeline?.limit ?? PAGE_SIZE,
-                  next_cursor: nextTimeline?.next_cursor ?? null,
-                },
-              } as never,
-            };
-            return merged;
-          });
-        } else {
-          setBundle(wrapped);
-        }
-      } catch (cause) {
-        if (next.signal.aborted) return;
-        setError(describeFailure(cause, '无法读取关联数据'));
-      } finally {
-        if (controller.current === next) {
-          setLoading(false);
-          setRefreshing(false);
-        }
-      }
-    },
-    [entity, inputError, range, trimmed, windowError],
-  );
+  const queryPath = submitted
+    ? buildPath(submitted.entity, submitted.entityId, submitted.start, submitted.end, after)
+    : '';
+  const bundleQuery = useCorrelationBundleQuery(queryPath, Boolean(submitted));
 
+  // 分页结果按游标累积：首次/重试替换，加载更多追加，避免重复渲染同一页。
   useEffect(() => {
-    return () => controller.current?.abort();
-  }, []);
+    if (!bundleQuery.data || !submitted) return;
+    const kind: Bundle['kind'] =
+      submitted.entity === 'process'
+        ? 'process'
+        : submitted.entity === 'ip'
+          ? 'ip'
+          : submitted.entity === 'domain'
+            ? 'domain'
+            : 'alert';
+    const nextBundle = { kind, data: bundleQuery.data } as Bundle;
+    setPages((previous) => {
+      if (!after) return [{ cursor: undefined, bundle: nextBundle }];
+      if (previous.some((page) => page.cursor === after)) return previous;
+      return [...previous, { cursor: after, bundle: nextBundle }];
+    });
+  }, [after, bundleQuery.data, submitted]);
 
-  const initialLoad = useRef(load);
-  useEffect(() => {
-    if (target) void initialLoad.current(undefined, 'initial');
-  }, [target]);
+  const bundle = useMemo<Bundle | null>(() => {
+    if (pages.length === 0) return null;
+    const last = pages[pages.length - 1].bundle;
+    if (pages.length === 1) return last;
+    const timelineItems = pages.flatMap((page) => viewModel(page.bundle).timeline?.items ?? []);
+    const lastTimeline = viewModel(last).timeline;
+    return {
+      ...last,
+      data: {
+        ...(last.data as CorrelationProcessBundle),
+        timeline: {
+          items: timelineItems,
+          limit: lastTimeline?.limit ?? PAGE_SIZE,
+          next_cursor: lastTimeline?.next_cursor ?? null,
+        },
+      } as never,
+    };
+  }, [pages]);
+
+  const loading = bundleQuery.isFetching && pages.length === 0;
+  const refreshing = bundleQuery.isFetching && pages.length > 0;
+  const error = bundleQuery.error ? describeFailure(bundleQuery.error, '无法读取关联数据') : null;
+
+  const submit = () => {
+    if (windowError || inputError || !trimmed) return;
+    const next = {
+      entity,
+      entityId: trimmed,
+      start: range[0].toISOString(),
+      end: range[1].toISOString(),
+    };
+    setAfter(undefined);
+    // 参数未变时手动重查（不新建 key），避免相同查询重复缓存。
+    if (
+      submitted &&
+      submitted.entity === next.entity &&
+      submitted.entityId === next.entityId &&
+      submitted.start === next.start &&
+      submitted.end === next.end
+    ) {
+      void bundleQuery.refetch();
+      return;
+    }
+    setPages([]);
+    setSubmitted(next);
+  };
 
   function clearResult() {
-    controller.current?.abort();
-    setBundle(null);
-    setError(null);
+    setPages([]);
+    setSubmitted(null);
     setAfter(undefined);
-    setLoading(false);
-    setRefreshing(false);
   }
 
   const model = bundle ? viewModel(bundle) : null;
@@ -362,10 +372,7 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
           <Button
             type="primary"
             loading={loading}
-            onClick={() => {
-              setAfter(undefined);
-              void load(undefined, 'initial');
-            }}
+            onClick={submit}
             disabled={Boolean(windowError || inputError || !trimmed)}
           >
             调查
@@ -397,12 +404,11 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
           refreshing={refreshing}
           error={error}
           extra={model?.extra}
-          onRetry={() => void load(after, 'initial')}
+          onRetry={() => void bundleQuery.refetch()}
           onLoadMore={() => {
             const cursor = model?.timeline?.next_cursor ?? null;
             if (!cursor) return;
             setAfter(cursor);
-            void load(cursor, 'more');
           }}
         />
       )}

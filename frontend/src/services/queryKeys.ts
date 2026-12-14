@@ -36,6 +36,28 @@ export const queryKeys = {
     all: (): QueryKey => ['settings'],
     storageBackend: (): QueryKey => ['settings', 'storageBackend'],
   },
+  events: {
+    all: (): QueryKey => ['events'],
+    list: (path: string): QueryKey => ['events', 'list', path],
+    detail: (eventId: string, eventTime: string): QueryKey =>
+      ['events', 'detail', eventId, eventTime],
+    linked: (listPath: string, eventId: string): QueryKey =>
+      ['events', 'linked', eventId, listPath],
+  },
+  network: {
+    all: (): QueryKey => ['network'],
+    events: (path: string): QueryKey => ['network', 'events', path],
+    stats: (path: string): QueryKey => ['network', 'stats', path],
+  },
+  dns: {
+    all: (): QueryKey => ['dns'],
+    events: (path: string): QueryKey => ['dns', 'events', path],
+    stats: (path: string): QueryKey => ['dns', 'stats', path],
+  },
+  correlation: {
+    all: (): QueryKey => ['correlation'],
+    bundle: (path: string): QueryKey => ['correlation', 'bundle', path],
+  },
   diagnostics: {
     all: (): QueryKey => ['diagnostics'],
     backendStatus: (): QueryKey => ['diagnostics', 'backendStatus'],
