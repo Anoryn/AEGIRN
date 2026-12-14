@@ -8,6 +8,17 @@ src-tauri/gen/
 # Local runtime data
 var/
 *.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+storage-backend.json
+backend/config/*-verify.json
+
+# 本地备份/临时产物（含未提交文件快照）
+.workbuddy/backup/
+*.tmp
 
 # Secrets - never commit
 .dev-db-password
