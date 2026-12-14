@@ -21,7 +21,12 @@ import type { ColumnsType } from 'antd/es/table';
 import { ReloadOutlined } from '@ant-design/icons';
 import dayjs, { type Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
-import { blockProcessNetwork, defaultRuleName, unblockProcessNetwork } from '../../services/response';
+import {
+  blockProcessNetwork,
+  defaultRuleName,
+  terminateProcess,
+  unblockProcessNetwork,
+} from '../../services/response';
 import type {
   ProcessDetail,
   ProcessPage,
@@ -210,6 +215,48 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
   };
 
   // 响应处置：确认后调用防火墙阻断/解除接口。规则名由镜像路径派生。
+  const [killing, setKilling] = useState(false);
+
+  /** 高危确认后强制终止进程（PID 复用窗口极小但存在，确认框中明示）。 */
+  const confirmTerminateProcess = useCallback(
+    (row: ProcessSummary) => {
+      Modal.confirm({
+        title: '确认要强制终止该进程吗？',
+        content: (
+          <Space direction="vertical" size={4}>
+            <Typography.Text code>
+              {row.image_path ?? row.process_name} (PID {row.pid})
+            </Typography.Text>
+            <Typography.Text type="secondary">
+              这可能导致未保存的数据丢失。强制终止不可恢复；PID 存在被复用的极小可能，终止前请确认仍指向同一进程实例。
+            </Typography.Text>
+          </Space>
+        ),
+        okText: '强制终止',
+        okButtonProps: { danger: true },
+        cancelText: '取消',
+        onOk: async () => {
+          setKilling(true);
+          try {
+            await terminateProcess(row.pid);
+            message.success('进程已终止');
+            void load();
+          } catch (cause) {
+            const text =
+              cause instanceof ApiError
+                ? describeFailure(cause, '终止进程失败')
+                : '终止进程失败：请求被中断或本地服务未启动';
+            message.error(text);
+            throw cause;
+          } finally {
+            setKilling(false);
+          }
+        },
+      });
+    },
+    [load],
+  );
+
   const confirmBlockNetwork = useCallback((row: ProcessSummary) => {
     const path = row.image_path;
     if (!path) return;
@@ -373,7 +420,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
     {
       title: '操作',
       key: 'action',
-      width: 150,
+      width: 210,
       render: (_value: unknown, row: ProcessSummary) => {
         const ruleName = row.image_path ? defaultRuleName(row.image_path) : null;
         const blocked = ruleName !== null && blockedRules.has(ruleName);
@@ -422,11 +469,25 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
                 路径不可用
               </Typography.Text>
             )}
+            {row.status === 'running' && (
+              <Button
+                type="link"
+                size="small"
+                danger
+                loading={killing}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  confirmTerminateProcess(row);
+                }}
+              >
+                ❌ 终止进程
+              </Button>
+            )}
           </Space>
         );
       },
     },
-  ], [openDetail, confirmBlockNetwork, confirmUnblockNetwork, blocking, blockedRules]);
+  ], [openDetail, confirmBlockNetwork, confirmUnblockNetwork, confirmTerminateProcess, blocking, killing, blockedRules]);
 
   const rowProps = useCallback(
     (record: ProcessSummary) => ({ onClick: () => void openDetail(record), style: { cursor: 'pointer' } }),
@@ -564,7 +625,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
                 emptyText: <Empty description="当前条件下没有进程实例" image={Empty.PRESENTED_IMAGE_SIMPLE} />,
               }}
               onRow={rowProps}
-              scroll={{ x: 1750 }}
+              scroll={{ x: 1810 }}
             />
             <div className="pager">
               <Typography.Text type="secondary">

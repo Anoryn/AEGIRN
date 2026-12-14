@@ -60,6 +60,8 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
             "POST",
             "/api/v1/response/block" | "/api/v1/response/unblock",
         ) => Some(Permission::ModifyNetworkAccess),
+        // 响应处置：进程终止为最高风险写操作，需 KillProcess。
+        ("POST", "/api/v1/response/terminate") => Some(Permission::KillProcess),
         ("GET", "/api/v1/events" | "/api/v1/events/{event_id}") => Some(Permission::ReadEvents),
         (
             "GET",
@@ -149,6 +151,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/response/unblock",
             post(crate::firewall::unblock_handler),
+        )
+        .route(
+            "/api/v1/response/terminate",
+            post(crate::process_kill::terminate_handler),
         )
         .route("/api/v1/metrics", get(metrics_handler))
         .route("/api/v1/pipeline/status", get(pipeline_status))

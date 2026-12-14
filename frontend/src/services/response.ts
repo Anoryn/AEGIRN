@@ -38,3 +38,17 @@ export function unblockProcessNetwork(ruleName: string): Promise<ResponseActionR
     rule_name: ruleName,
   });
 }
+
+/** 进程终止结果。 */
+export interface TerminateResult {
+  ok: boolean;
+  pid: number;
+}
+
+/**
+ * 按 PID 强制终止进程（高风险能力，需 KillProcess 权限）。
+ * 后端拒绝 PID<=4 / AEGIRN 自身 / System32 核心系统进程。
+ */
+export function terminateProcess(pid: number): Promise<TerminateResult> {
+  return apiPost<TerminateResult>('/api/v1/response/terminate', { pid });
+}
