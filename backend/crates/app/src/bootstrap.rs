@@ -327,6 +327,8 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     // 启动失败默认降级：网络采集不可用不应让整个服务不可用。
     let mut network_collector: Option<Arc<Mutex<WindowsNetworkCollector>>> = None;
     let mut network_collector_health: Option<JoinHandle<()>> = None;
+    // 网络内核 ETW 被占用（0x5）时置位：强制启用用户态 DNS 采集器作为降级监控。
+    let mut dns_fallback_required = false;
     if config.network_collector.enabled {
         match monitor.intake(CollectorLane::Network) {
             Some(intake) => {
@@ -350,17 +352,37 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                         info!("network collector started by the service lifecycle");
                     }
                     Err(error) => {
-                        warn!(
-                            code = error.code(),
-                            "network collector failed to start; service continues degraded"
-                        );
-                        health.update(
-                            ModuleHealth::new("collector-network", HealthStatus::Unhealthy)
-                                .with_message(format!("start failed: {}: {}", error.code(), error)),
-                        )?;
-                        if config.network_collector.required {
-                            monitor.shutdown().await;
-                            return Err(error);
+                        // ETW 内核提供程序（Kernel-Network）在 Windows 上是独占资源：
+                        // 其他安全软件（杀软/EDR）占用内核会话时，StartTraceW /
+                        // EnableTraceEx2 返回 0x5 ERROR_ACCESS_DENIED。这不是致命
+                        // 错误：上报降级健康状态给 UI，并回退到用户态 DNS 监控。
+                        if matches!(error, AEGIRNError::PermissionDenied(_)) {
+                            warn!(
+                                code = error.code(),
+                                "network ETW kernel provider occupied by another security product; degrading to DNS-only monitoring"
+                            );
+                            health.update(
+                                ModuleHealth::new("collector-network", HealthStatus::Degraded)
+                                    .with_message("网络监控被其他安全软件占用"),
+                            )?;
+                            dns_fallback_required = true;
+                        } else {
+                            warn!(
+                                code = error.code(),
+                                "network collector failed to start; service continues degraded"
+                            );
+                            health.update(
+                                ModuleHealth::new("collector-network", HealthStatus::Unhealthy)
+                                    .with_message(format!(
+                                        "start failed: {}: {}",
+                                        error.code(),
+                                        error
+                                    )),
+                            )?;
+                            if config.network_collector.required {
+                                monitor.shutdown().await;
+                                return Err(error);
+                            }
                         }
                     }
                 }
@@ -388,9 +410,19 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     }
 
     // DNS 查询采集器（阶段 3 / M3-B）。与网络采集器生命周期完全独立。
+    // 降级回退：网络内核 ETW 被其他安全软件占用时，即使配置未启用 DNS
+    // 采集器也强制启用，保证用户态 DNS 监控始终可用。
+    let dns_config = if dns_fallback_required && !config.dns_collector.enabled {
+        info!("network kernel ETW unavailable; enabling DNS collector as user-mode fallback");
+        let mut fallback = config.dns_collector.clone();
+        fallback.enabled = true;
+        fallback
+    } else {
+        config.dns_collector.clone()
+    };
     let mut dns_collector: Option<Arc<Mutex<WindowsDnsCollector>>> = None;
     let mut dns_collector_health: Option<JoinHandle<()>> = None;
-    if config.dns_collector.enabled {
+    if dns_config.enabled {
         match monitor.intake(CollectorLane::Dns) {
             Some(intake) => {
                 let sink = Arc::new(DnsPipelineEventSink::with_intake(
@@ -398,8 +430,8 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                     DnsEventNormalizer::new(device_id),
                 ));
                 let tracker = shared_tracker(&collector, "dns").await;
-                let mut instance = WindowsDnsCollector::new(config.dns_collector.clone(), sink)
-                    .with_tracker(tracker);
+                let mut instance =
+                    WindowsDnsCollector::new(dns_config.clone(), sink).with_tracker(tracker);
                 health.update(ModuleHealth::new("collector-dns", HealthStatus::Starting))?;
                 match instance.start_with_device(device_id).await {
                     Ok(()) => {
