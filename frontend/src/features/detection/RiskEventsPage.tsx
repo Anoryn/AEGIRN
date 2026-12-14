@@ -11,13 +11,20 @@ import {
   Skeleton,
   Space,
   Tag,
+  Tooltip,
   Typography,
 } from 'antd';
 import { ArrowLeftOutlined, ArrowRightOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
+import {
+  useDetectionRulesQuery,
+  useRiskEventEvidenceQuery,
+  useRiskEventListQuery,
+} from '../../services/queries';
+import type { InsightsContext } from '../insights/navigation';
+import { useQuarantineFileMutation } from '../../services/mutations';
 import type {
-  DetectionRule,
   RiskEventDetail as RiskEventDetailModel,
   RiskEventPage,
   RiskEventSummary,
@@ -29,15 +36,14 @@ import LinkedEventView from './LinkedEventView';
 import type { ReviewPreferences } from './Alerts';
 import { reviewId, reviewLabel } from './review';
 import type { ReviewStatus } from './review';
+import { fileDropDisplay, fileDropKind, requestFileDropQuarantine } from './dropAlerts';
 import './alerts.css';
 import {
-  DETECTION_RULES_PATH,
   RISK_LEVEL_META,
   RISK_LEVELS,
   buildRiskEventQuery,
   evidenceWindowSeconds,
   normalizeRiskEventDetail,
-  normalizeRules,
   riskEventDetailPath,
   riskLevelMeta,
 } from './query';
@@ -60,24 +66,19 @@ export interface RiskEventsPageProps {
   initialEvent?: RiskEventSummary;
   reviews?: ReviewPreferences;
   onInvestigate?: (event: RiskEventSummary) => void;
+  /** 跳转到安全洞察的已交付页面（进程 / 网络 / DNS）。 */
+  onOpenContext?: (target: InsightsContext) => void;
 }
 
-export default function RiskEventsPage({ initialLevel, initialEvent, reviews, onInvestigate }: RiskEventsPageProps) {
+export default function RiskEventsPage({ initialLevel, initialEvent, reviews, onInvestigate, onOpenContext }: RiskEventsPageProps) {
   const [level, setLevel] = useState<RiskLevel | undefined>(initialLevel);
   const [ruleFilter, setRuleFilter] = useState('');
   const [ipFilter, setIpFilter] = useState('');
   const [domainFilter, setDomainFilter] = useState('');
   const [range, setRange] = useState<[Dayjs, Dayjs] | null>(null);
   const [pageSize, setPageSize] = useState(25);
-  const [page, setPage] = useState<RiskEventPage | null>(null);
   const [cursors, setCursors] = useState<string[]>([]);
   const [pageNumber, setPageNumber] = useState(1);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const [rules, setRules] = useState<DetectionRule[]>([]);
-  const [rulesLoading, setRulesLoading] = useState(true);
-  const [rulesError, setRulesError] = useState<string | null>(null);
 
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailView, setDetailView] = useState<DetailView>('risk');
@@ -86,73 +87,42 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [linkedEventId, setLinkedEventId] = useState<string | null>(null);
+  const [lastPage, setLastPage] = useState<RiskEventPage | null>(null);
 
-  const listController = useRef<AbortController | null>(null);
-  const rulesController = useRef<AbortController | null>(null);
   const detailController = useRef<AbortController | null>(null);
 
   const cursor = cursors[pageNumber - 1];
+  const listPath = buildRiskEventQuery({
+    level,
+    ruleId: ruleFilter || undefined,
+    ip: ipFilter || undefined,
+    domain: domainFilter || undefined,
+    from: range?.[0].toISOString(),
+    to: range?.[1].toISOString(),
+    limit: pageSize,
+    after: cursor,
+  });
+  const listQuery = useRiskEventListQuery(listPath);
+  const page = listQuery.data ?? lastPage;
+  useEffect(() => { if (listQuery.data) setLastPage(listQuery.data); }, [listQuery.data]);
+  const loading = listQuery.isFetching;
+  const error = listQuery.error ? describeFailure(listQuery.error, '风险事件查询失败') : null;
+
+  const rulesQuery = useDetectionRulesQuery();
+  const rules = rulesQuery.data ?? [];
+  const rulesLoading = rulesQuery.isPending;
+  const rulesError = rulesQuery.error ? describeFailure(rulesQuery.error, '规则信息未加载') : null;
+  const quarantineFile = useQuarantineFileMutation();
+  const evidenceQuery = useRiskEventEvidenceQuery(
+    detail?.event_id ?? detailRow?.event_id,
+    detail?.event_time ?? detailRow?.event_time,
+    detailOpen && Boolean(detailRow),
+  );
 
   const resetPaging = useCallback(() => {
     setCursors([]);
     setPageNumber(1);
   }, []);
-
-  const load = useCallback(async () => {
-    listController.current?.abort();
-    const controller = new AbortController();
-    listController.current = controller;
-    setLoading(true);
-    const path = buildRiskEventQuery({
-      level,
-      ruleId: ruleFilter || undefined,
-      ip: ipFilter || undefined,
-      domain: domainFilter || undefined,
-      from: range?.[0].toISOString(),
-      to: range?.[1].toISOString(),
-      limit: pageSize,
-      after: cursor,
-    });
-    try {
-      const result = await apiGetSignal<RiskEventPage>(path, controller.signal);
-      if (controller.signal.aborted) return;
-      setPage(result);
-      setError(null);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setError(describeFailure(cause, '风险事件查询失败'));
-    } finally {
-      if (!controller.signal.aborted) setLoading(false);
-    }
-  }, [cursor, domainFilter, ipFilter, level, pageSize, range, ruleFilter]);
-
-  const loadRules = useCallback(async () => {
-    rulesController.current?.abort();
-    const controller = new AbortController();
-    rulesController.current = controller;
-    setRulesLoading(true);
-    try {
-      const body = await apiGetSignal<unknown>(DETECTION_RULES_PATH, controller.signal);
-      if (controller.signal.aborted) return;
-      setRules(normalizeRules(body));
-      setRulesError(null);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setRulesError(describeFailure(cause, '规则信息未加载'));
-    } finally {
-      if (!controller.signal.aborted) setRulesLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    return () => listController.current?.abort();
-  }, [load]);
-
-  useEffect(() => {
-    void loadRules();
-    return () => rulesController.current?.abort();
-  }, [loadRules]);
 
   useEffect(() => () => detailController.current?.abort(), []);
 
@@ -237,7 +207,7 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
           </Typography.Text>
         </div>
         <Space>
-          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
+          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void listQuery.refetch()}>
             立即刷新
           </Button>
         </Space>
@@ -249,7 +219,7 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
           showIcon
           message={page ? '刷新失败，列表为上一次成功查询的结果' : '风险事件查询失败'}
           description={error}
-          action={<Button size="small" onClick={() => void load()}>重试</Button>}
+          action={<Button size="small" onClick={() => void listQuery.refetch()}>重试</Button>}
           style={{ marginBottom: 16 }}
         />
       )}
@@ -341,13 +311,21 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
                   {page.items.map((row) => {
                     const risk = riskLevelMeta(row.risk_level);
                     const status = reviews?.value[reviewId(row)];
+                    const dropKind = fileDropKind(row.rule_id);
+                    const drop = dropKind ? fileDropDisplay(row.reason, dropKind) : null;
                     return (
-                      <li key={reviewId(row)} data-priority={!status && ['high', 'critical'].includes(row.risk_level)}>
-                        <Tag color={risk.color}>{risk.label}</Tag>
+                      <li key={reviewId(row)} data-priority={!status && ['high', 'critical'].includes(row.risk_level)} data-drop={dropKind ?? undefined}>
+                        {drop
+                          ? <Tag color={drop.tagColor}>{drop.tagLabel}</Tag>
+                          : <Tag color={risk.color}>{risk.label}</Tag>}
                         <div className="reminder-copy">
-                          <strong>{row.reason || '检测到风险事件'}</strong>
+                          <Tooltip title={drop ? drop.tooltip : undefined} placement="topLeft">
+                            <strong>{drop ? drop.text : (row.reason || '检测到风险事件')}</strong>
+                          </Tooltip>
                           <span><time dateTime={row.detected_at}>{formatTime(row.detected_at)}</time> · <span>{row.rule_id}</span></span>
                         </div>
+                        {drop && <Button size="small" danger={drop.kind === 'malicious'}
+                          onClick={() => void requestFileDropQuarantine(row, (input) => quarantineFile.mutateAsync(input), () => void listQuery.refetch())}>移至隔离区</Button>}
                         {reviews && <Tag>{reviewLabel(status)}</Tag>}
                         <Button type="link" aria-label="详情" icon={<ArrowRightOutlined />} onClick={() => void openDetail(row)}>详情</Button>
                       </li>
@@ -397,7 +375,7 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
         style={{ marginBottom: 16 }}
         loading={rulesLoading && rules.length === 0 && !rulesError}
         extra={
-          <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadRules()}>
+          <Button size="small" icon={<ReloadOutlined />} onClick={() => void rulesQuery.refetch()}>
             刷新规则
           </Button>
         }
@@ -482,6 +460,15 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
             error={detailError}
             rules={rules}
             rulesError={rulesError}
+            onOpenContext={onOpenContext}
+            evidenceView={{
+              data: evidenceQuery.data ?? null,
+              loading: evidenceQuery.isFetching,
+              error: evidenceQuery.error
+                ? describeFailure(evidenceQuery.error, '证据端点不可用')
+                : null,
+              onRetry: () => void evidenceQuery.refetch(),
+            }}
             onOpenSourceEvent={(eventId) => {
               setLinkedEventId(eventId);
               setDetailView('source');

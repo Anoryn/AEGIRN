@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '../../test/render';
 import type { HealthResponse } from '../../types/api';
 import SystemHealth from './SystemHealth';
 import type { HealthSnapshotWithCollectors } from './types';
@@ -80,7 +80,7 @@ describe('SystemHealth', () => {
     stubFetch(okResponses);
     render(<SystemHealth />);
     await screen.findByText('系统健康监控');
-    expect(screen.getAllByText('未接入/暂不可用')).toHaveLength(3);
+    await waitFor(() => expect(screen.getAllByText('未接入/暂不可用')).toHaveLength(3));
     expect(screen.getByText(/不使用浏览器性能 API 或固定值替代/)).toBeInTheDocument();
   });
 
@@ -155,7 +155,7 @@ describe('SystemHealth', () => {
     const mock = stubFetch(okResponses);
     render(<SystemHealth />);
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(1);
     });
     expect(mock).toHaveBeenCalledTimes(3);
 
@@ -203,8 +203,8 @@ describe('SystemHealth', () => {
 
     await act(async () => {
       gateRef.release?.();
-      await Promise.resolve();
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(1);
     });
     expect(screen.getAllByText('未接入/暂不可用')).toHaveLength(3);
     expect(mock).toHaveBeenCalledTimes(3);

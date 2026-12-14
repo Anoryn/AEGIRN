@@ -15,3 +15,8 @@
   .reminder-list li { grid-template-columns: max-content minmax(0, 1fr); }
   .reminder-list .ant-btn { justify-self: end; }
 }
+/* 文件落地告警卡片：隔离按钮占位 + 恶意落地醒目标识 */
+.reminder-list li[data-drop] { grid-template-columns: max-content minmax(0, 1fr) max-content max-content max-content; }
+.reminder-list li[data-drop='suspicious'] { background: rgba(250, 173, 20, 0.08); border-radius: 7px; }
+.reminder-list li[data-drop='malicious'] { background: rgba(139, 0, 0, 0.07); border-radius: 7px; box-shadow: inset 3px 0 0 #8b0000; }
+.reminder-list li[data-drop='malicious'] .reminder-copy > strong { color: #8b0000; }

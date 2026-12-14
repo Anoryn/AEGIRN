@@ -15,7 +15,6 @@ import type {
 import CorrelationPanel from './CorrelationPanel';
 import {
   alertBundlePath,
-  advanceCursor,
   defaultWindow,
   domainBundlePath,
   entityTypeLabel,
@@ -411,5 +410,3 @@ export default function InvestigationPage({ target }: { target?: InvestigationTa
   );
 }
 
-export { defaultWindow as investigationDefaultWindow };
-export const investigationAdvanceCursor = advanceCursor;

@@ -1,0 +1,16 @@
+.quarantine-panel {
+  padding: 20px 24px;
+}
+
+.quarantine-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.quarantine-error {
+  display: block;
+  margin-bottom: 12px;
+}

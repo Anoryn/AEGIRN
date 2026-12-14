@@ -15,7 +15,7 @@
 .priority-banner > div { flex: 1 1 230px; min-width: 0; }
 .priority-banner p { margin: 3px 0 0; overflow-wrap: anywhere; }
 .security-feed { padding: 0; margin: 0; list-style: none; }
-.security-feed li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; border-top: 1px solid var(--line); padding: 10px 0; }
+.security-feed li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; border-top: 1px solid var(--line); padding: 10px 8px; }
 .security-feed button { padding: 2px 0; border: 0; background: transparent; color: var(--text); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
 .security-feed button:hover:not(:disabled) { color: var(--accent); }
 .security-feed button span, .security-feed li > .anticon { color: var(--muted); }
@@ -31,3 +31,13 @@
   .hero-symbol { flex-basis: 47px; height: 47px; font-size: 23px; border-radius: 12px; }
   .overview-hero { gap: 13px; align-items: flex-start; }
 }
+/* 文件落地告警（detect.suspicious_file_drop / detect.malicious_file_drop）专属展示 */
+.security-feed li[data-drop] { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.security-feed li[data-drop='suspicious'] { background: rgba(250, 173, 20, 0.08); border-radius: 8px; }
+.security-feed li[data-drop='malicious'] { background: rgba(139, 0, 0, 0.07); border-radius: 8px; box-shadow: inset 3px 0 0 #8b0000; }
+.security-feed li[data-drop='malicious'] button strong { color: #8b0000; font-weight: 650; }
+/* 概览数字焦点：有风险 红/橙 加粗，正常 绿色 */
+.overview-metrics dd.metric-bad { color: var(--danger); }
+.overview-metrics dd.metric-warn { color: var(--warning); }
+.overview-metrics dd.metric-ok { color: var(--success); }
+.overview-metrics dd.metric-bad, .overview-metrics dd.metric-warn, .overview-metrics dd.metric-ok { font-weight: 700; }

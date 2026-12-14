@@ -75,8 +75,9 @@ describe('RiskEventDetail', () => {
     expect(screen.getByText('规则名称未加载')).toBeInTheDocument();
   });
 
-  it('四类关联：进程/网络/DNS 标记未实现且按钮禁用，原始事件可跳转', () => {
+  it('四类关联均可跳转：进程进关联调查，IP/域名进网络与 DNS，原始事件可打开', () => {
     const onOpen = vi.fn();
+    const onOpenContext = vi.fn();
     render(
       <RiskEventDetail
         row={riskEventSummary()}
@@ -86,6 +87,7 @@ describe('RiskEventDetail', () => {
         rules={detectionRules()}
         rulesError={null}
         onOpenSourceEvent={onOpen}
+        onOpenContext={onOpenContext}
       />,
     );
 
@@ -93,22 +95,64 @@ describe('RiskEventDetail', () => {
     const networkLink = screen.getByTestId('context-link-network');
     const dnsLink = screen.getByTestId('context-link-dns');
     for (const panel of [processLink, networkLink, dnsLink]) {
-      expect(panel).toHaveTextContent('未实现');
+      expect(panel).toHaveTextContent('可跳转');
+      expect(panel).not.toHaveTextContent('未实现');
     }
     expect(processLink).toHaveTextContent('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb');
     expect(networkLink).toHaveTextContent('203.0.113.7');
     expect(dnsLink).toHaveTextContent('example.com');
 
-    expect(screen.getByRole('button', { name: /打开进程详情/ })).toBeDisabled();
-    expect(screen.getByRole('button', { name: /打开网络连接详情/ })).toBeDisabled();
-    expect(screen.getByRole('button', { name: /打开 DNS 查询详情/ })).toBeDisabled();
-    expect(screen.getByText('可跳转')).toBeInTheDocument();
+    const processButton = screen.getByRole('button', { name: /打开关联调查/ });
+    const networkButton = screen.getByRole('button', { name: /打开网络连接/ });
+    const dnsButton = screen.getByRole('button', { name: /打开 DNS 查询/ });
+    expect(processButton).toBeEnabled();
+    expect(networkButton).toBeEnabled();
+    expect(dnsButton).toBeEnabled();
+
+    fireEvent.click(processButton);
+    expect(onOpenContext).toHaveBeenCalledWith({
+      view: 'investigation',
+      processInstanceId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+    });
+    fireEvent.click(networkButton);
+    expect(onOpenContext).toHaveBeenCalledWith({
+      view: 'network',
+      ip: '203.0.113.7',
+      ipDirection: 'target',
+    });
+    fireEvent.click(dnsButton);
+    expect(onOpenContext).toHaveBeenCalledWith({ view: 'dns', domain: 'example.com' });
+    expect(onOpenContext).toHaveBeenCalledTimes(3);
 
     const sourceButtons = screen.getAllByRole('button', { name: '打开原始事件详情' });
     expect(sourceButtons).toHaveLength(2);
     fireEvent.click(sourceButtons[0]);
     expect(onOpen).toHaveBeenCalledWith('cccccccc-cccc-cccc-cccc-cccccccccccc');
     expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it('提供证据查询状态时展示证据核对面板与引用列表', () => {
+    render(
+      <RiskEventDetail
+        row={riskEventSummary()}
+        detail={riskEventDetailFixture()}
+        loading={false}
+        error={null}
+        rules={[]}
+        rulesError={null}
+        onOpenSourceEvent={vi.fn()}
+        evidenceView={{
+          data: { event_id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', rule_id: 'r', evidence: { a: 1 } },
+          loading: false,
+          error: null,
+          onRetry: vi.fn(),
+        }}
+      />,
+    );
+    expect(screen.getByTestId('evidence-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('evidence-integrity-status')).toHaveTextContent('引用完整');
+    expect(screen.getByTestId('evidence-payload')).toHaveTextContent('1 个字段');
+    expect(screen.getByText('证据引用列表（2）')).toBeInTheDocument();
   });
 
   it('无 source_event_ids 时标记无关联目标且仍不产生跳转', () => {

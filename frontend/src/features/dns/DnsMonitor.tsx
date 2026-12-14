@@ -93,11 +93,13 @@ type DetailView = 'dns' | 'source';
 export interface DnsMonitorProps {
   /** 跳转到统一关联调查页（携带真实域名）。 */
   onInvestigate?: (target: { entity: 'domain'; entityId: string; start?: string; end?: string }) => void;
+  /** 由其他页面跳转带入的域名定位条件（仅作为初始筛选值）。 */
+  initialQueryName?: string;
 }
 
-export default function DnsMonitor({ onInvestigate }: DnsMonitorProps = {}) {
+export default function DnsMonitor({ onInvestigate, initialQueryName }: DnsMonitorProps = {}) {
   const [range, setRange] = useState<[Dayjs, Dayjs]>([dayjs().subtract(1, 'day'), dayjs()]);
-  const [queryName, setQueryName] = useState('');
+  const [queryName, setQueryName] = useState(initialQueryName ?? '');
   const [queryType, setQueryType] = useState<string | undefined>();
   const [queryStatus, setQueryStatus] = useState<string | undefined>();
   const [pageSize, setPageSize] = useState(25);

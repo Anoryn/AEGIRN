@@ -13,7 +13,7 @@ export interface ResponseActionResult {
 }
 
 /** 后端缺省规则名前缀：`AEGIRN block <文件名>`（见 app-api/src/firewall.rs）。 */
-export const RULE_NAME_PREFIX = 'AEGIRN block';
+const RULE_NAME_PREFIX = 'AEGIRN block';
 
 /** 与后端 default_rule_name 逻辑一致的本地派生，用于按钮状态判断。 */
 export function defaultRuleName(processPath: string): string {

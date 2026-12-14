@@ -1,5 +1,11 @@
 import dayjs from 'dayjs';
-import type { DetectionRule, RiskEventDetail, RiskLevel } from '../../types/api';
+import type {
+  DetectionRule,
+  EvidenceIntegrity,
+  RiskEventDetail,
+  RiskEventEvidence,
+  RiskLevel,
+} from '../../types/api';
 
 /** 风险等级顺序，与后端 RiskLevel 枚举一致。 */
 export const RISK_LEVELS: RiskLevel[] = ['low', 'medium', 'high', 'critical'];
@@ -59,8 +65,11 @@ export function riskEventDetailPath(eventId: string, eventTime: string): string 
   return `/api/v1/risk-events/${encodeURIComponent(eventId)}?${params.toString()}`;
 }
 
-/** GET /api/v1/risk-events/:event_id/evidence 路径（同样要求 event_time）。 */
-export function evidencePath(eventId: string, eventTime: string): string {
+/**
+ * GET /api/v1/risk-events/:event_id/evidence 路径。
+ * 与详情接口同用复合主键，`event_time` 必填。
+ */
+export function riskEventEvidencePath(eventId: string, eventTime: string): string {
   const params = new URLSearchParams({ event_time: eventTime });
   return `/api/v1/risk-events/${encodeURIComponent(eventId)}/evidence?${params.toString()}`;
 }
@@ -92,22 +101,40 @@ function asStringArray(value: unknown): string[] {
 }
 
 /**
- * 归一化证据端点响应，兼容直接返回证据对象或包裹在 payload 中的两种形态。
- * 缺失字段一律返回空值，交由组件展示“未实现/为空”，不使用占位假数据。
+ * 归一化证据端点响应（`{ event_id, rule_id, evidence }`）。
+ * 缺少 event_id 或 evidence 对象时返回 null，由调用方提示“响应不完整”，不伪造证据。
  */
-export function normalizeEvidence(body: unknown): {
-  evidence: Record<string, unknown>;
-  sourceEventIds: string[];
-  processContext: Record<string, unknown> | null;
-  networkContext: Record<string, unknown> | null;
-} {
-  const root = asObject(body) ?? {};
-  const nested = asObject(root.payload) ?? root;
+export function normalizeEvidence(body: unknown): RiskEventEvidence | null {
+  const root = asObject(body);
+  if (!root) return null;
+  const flat = asObject(root.payload) ?? root;
+  const eventId = typeof flat.event_id === 'string' ? flat.event_id : null;
+  const evidence = asObject(flat.evidence);
+  if (!eventId || !evidence) return null;
   return {
-    evidence: asObject(nested.evidence) ?? {},
-    sourceEventIds: asStringArray(nested.source_event_ids),
-    processContext: asObject(nested.process_context),
-    networkContext: asObject(nested.network_context),
+    event_id: eventId,
+    rule_id: typeof flat.rule_id === 'string' ? flat.rule_id : '',
+    evidence,
+  };
+}
+
+/** 证据完整性响应归一化：只接受契约枚举，其余视为未核对。 */
+export function normalizeEvidenceIntegrity(value: unknown): EvidenceIntegrity | null {
+  const raw = asObject(value);
+  if (!raw) return null;
+  const status = raw.status;
+  if (status !== 'complete' && status !== 'partial' && status !== 'missing' && status !== 'unknown') {
+    return null;
+  }
+  const count = (input: unknown) =>
+    typeof input === 'number' && Number.isFinite(input) && input >= 0 ? Math.trunc(input) : 0;
+  return {
+    status,
+    referenced: count(raw.referenced),
+    found: count(raw.found),
+    missing: count(raw.missing),
+    declared: count(raw.declared),
+    references_truncated: raw.references_truncated === true,
   };
 }
 
@@ -150,6 +177,7 @@ export function normalizeRiskEventDetail(body: unknown): RiskEventDetail | null 
     severity: typeof flat.severity === 'number' && Number.isFinite(flat.severity) ? flat.severity : undefined,
     evidence: asObject(flat.evidence) ?? {},
     source_event_ids: asStringArray(flat.source_event_ids),
+    evidence_integrity: normalizeEvidenceIntegrity(flat.evidence_integrity),
   };
 }
 

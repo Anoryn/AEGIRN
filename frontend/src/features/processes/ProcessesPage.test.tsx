@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '../../test/render';
 import dayjs from 'dayjs';
 import ProcessesPage from './ProcessesPage';
 import { json, processPage, processSummary } from './fixtures';

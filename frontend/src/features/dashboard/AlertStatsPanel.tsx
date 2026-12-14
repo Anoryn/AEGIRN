@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   Alert,
   Button,
@@ -19,19 +19,16 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
+import { RefreshCw, Shield } from 'lucide-react';
 import type { Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
-import {
-  blockProcessNetwork,
-  defaultRuleName,
-  unblockProcessNetwork,
-} from '../../services/response';
+import { useRiskEventListQuery, useRiskStatsQuery } from '../../services/queries';
+import { useBlockProcessNetworkMutation, useUnblockProcessNetworkMutation } from '../../services/mutations';
+import { defaultRuleName } from '../../services/response';
 import type {
   RiskEventDetail,
-  RiskEventPage,
   RiskEventSummary,
   RiskLevel,
-  RiskStatsResponse,
 } from '../../types/api';
 import { describeError, formatCount, formatTime } from '../../lib/format';
 import {
@@ -48,8 +45,6 @@ import {
   buildAlertStatsPath,
   isUnhandledImplemented,
   levelCounts,
-  normalizeRiskEventPage,
-  normalizeRiskStats,
   resolveLevelAction,
   validateAlertRange,
 } from './alertStats';
@@ -93,16 +88,12 @@ export interface AlertStatsPanelProps {
 export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelProps) {
   const [range, setRange] = useState<[Dayjs, Dayjs] | null>(null);
   const [pendingStart, setPendingStart] = useState<Dayjs | null>(null);
-  const [stats, setStats] = useState<RiskStatsResponse | null>(null);
-  const [recent, setRecent] = useState<RiskEventPage | null>(null);
-  const [statsError, setStatsError] = useState<string | null>(null);
-  const [recentError, setRecentError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [loadedOnce, setLoadedOnce] = useState(false);
   const [detailRow, setDetailRow] = useState<RiskEventSummary | null>(null);
   // 响应处置：本会话内已添加的防火墙阻断规则（规则名集合）。
   const [blockedRules, setBlockedRules] = useState<Set<string>>(new Set());
   const [blocking, setBlocking] = useState(false);
+  const blockMutation = useBlockProcessNetworkMutation();
+  const unblockMutation = useUnblockProcessNetworkMutation();
 
   /** 读取告警详情 → 提取进程路径 → 确认后调用防火墙阻断/解除接口。 */
   const onQuickBlockNetwork = useCallback(async (row: RiskEventSummary) => {
@@ -133,7 +124,7 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
     const isBlocked = blockedRules.has(ruleName);
 
     Modal.confirm({
-      title: isBlocked ? '确认解除该进程的网络阻断？' : '🛡️ 一键断网：阻断该进程的网络访问？',
+      title: isBlocked ? '确认解除该进程的网络阻断？' : '一键断网：阻断该进程的网络访问？',
       content: (
         <Space direction="vertical" size={4}>
           <Typography.Text code>{path}</Typography.Text>
@@ -150,7 +141,7 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
       onOk: async () => {
         try {
           if (isBlocked) {
-            await unblockProcessNetwork(ruleName);
+            await unblockMutation.mutateAsync(ruleName);
             setBlockedRules((current) => {
               const next = new Set(current);
               next.delete(ruleName);
@@ -158,7 +149,7 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
             });
             message.success('已解除该进程网络阻断');
           } else {
-            await blockProcessNetwork(path, ruleName);
+            await blockMutation.mutateAsync({ path, ruleName });
             setBlockedRules((current) => new Set(current).add(ruleName));
             message.success('已阻断该进程网络');
           }
@@ -174,84 +165,26 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
       },
     });
     setBlocking(false);
-  }, [blockedRules]);
-
-  const controllerRef = useRef<AbortController | null>(null);
-  const inFlightRef = useRef(false);
+  }, [blockedRules, blockMutation, unblockMutation]);
 
   const from = range?.[0].toISOString();
   const to = range?.[1].toISOString();
-
-  const load = useCallback(async () => {
-    // 自动刷新 / 手动刷新 / 首次加载共用守卫：同一时刻只有一个在途请求。
-    if (inFlightRef.current) return;
-    const controller = new AbortController();
-    controllerRef.current = controller;
-    inFlightRef.current = true;
-    setLoading(true);
-
-    const statsPath = buildAlertStatsPath(from, to);
-    const listPath = buildRiskEventQuery({ limit: RECENT_ALERT_LIMIT, from, to });
-
-    try {
-      const [statsResult, listResult] = await Promise.allSettled([
-        apiGetSignal<RiskStatsResponse>(statsPath, controller.signal),
-        apiGetSignal<RiskEventPage>(listPath, controller.signal),
-      ]);
-      if (controller.signal.aborted) return;
-
-      if (statsResult.status === 'fulfilled') {
-        const normalized = normalizeRiskStats(statsResult.value);
-        if (normalized) {
-          setStats(normalized);
-          setStatsError(null);
-        } else {
-          setStats(null);
-          setStatsError('统计响应字段不完整（total / today_new / by_level），已拒绝渲染。');
-        }
-      } else {
-        setStatsError(describeFailure(statsResult.reason, '告警统计查询失败'));
-      }
-
-      if (listResult.status === 'fulfilled') {
-        const normalized = normalizeRiskEventPage(listResult.value);
-        if (normalized) {
-          setRecent(normalized);
-          setRecentError(null);
-        } else {
-          setRecent(null);
-          setRecentError('最近告警响应字段不完整，已拒绝渲染。');
-        }
-      } else {
-        setRecentError(describeFailure(listResult.reason, '最近告警查询失败'));
-      }
-    } finally {
-      if (controllerRef.current === controller) {
-        controllerRef.current = null;
-        inFlightRef.current = false;
-        setLoadedOnce(true);
-        setLoading(false);
-      }
-    }
-  }, [from, to]);
-
-  useEffect(() => {
-    // 时间窗变化：中断旧请求并以新参数重新加载。
-    controllerRef.current?.abort();
-    controllerRef.current = null;
-    inFlightRef.current = false;
-    void load();
-    const timer = window.setInterval(() => void load(), REFRESH_INTERVAL_MS);
-    return () => {
-      window.clearInterval(timer);
-      controllerRef.current?.abort();
-      controllerRef.current = null;
-      inFlightRef.current = false;
-    };
-  }, [load]);
+  const statsPath = buildAlertStatsPath(from, to);
+  const listPath = buildRiskEventQuery({ limit: RECENT_ALERT_LIMIT, from, to });
+  const statsQuery = useRiskStatsQuery(statsPath, REFRESH_INTERVAL_MS);
+  const recentQuery = useRiskEventListQuery(listPath, REFRESH_INTERVAL_MS);
+  const stats = statsQuery.data ?? null;
+  const recent = recentQuery.data ?? null;
+  const statsError = statsQuery.error ? describeFailure(statsQuery.error, '告警统计查询失败') : null;
+  const recentError = recentQuery.error ? describeFailure(recentQuery.error, '最近告警查询失败') : null;
+  const loading = statsQuery.isFetching || recentQuery.isFetching;
+  const initialLoading = (statsQuery.isPending || recentQuery.isPending) && loading;
+  const load = () => {
+    void statsQuery.refetch();
+    void recentQuery.refetch();
+  };
 
   const counts = useMemo(() => levelCounts(stats), [stats]);
-  const initialLoading = !loadedOnce && loading;
   const hasStatsFailure = statsError !== null;
   const hasRecentFailure = recentError !== null;
   const statsValue = (value: number | null | undefined): string | number =>
@@ -354,10 +287,11 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
                 size="small"
                 danger
                 loading={blocking}
+                icon={<Shield size={16} />}
                 disabled={!row.event_time}
                 onClick={() => void onQuickBlockNetwork(row)}
               >
-                🛡️ 断网
+                断网
               </Button>
             </span>
           </Tooltip>
@@ -376,7 +310,7 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
         extra={
           <Space>
             {loading && <Typography.Text type="secondary">刷新中…</Typography.Text>}
-            <Button size="small" icon={<span>↻</span>} loading={loading} onClick={() => void load()}>
+            <Button size="small" icon={<RefreshCw size={16} />} loading={loading} onClick={() => void load()}>
               刷新告警
             </Button>
           </Space>

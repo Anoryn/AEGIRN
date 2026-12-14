@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '../test/render';
 import App from './App';
 
 // ECharts 在 jsdom 下无 canvas，桩掉以避免渲染细节（不改变页面逻辑）。
@@ -97,10 +97,10 @@ describe('App 集成冒烟', () => {
     expect(localStorage.getItem('usp.priority-reminders')).toBeNull();
   });
 
-  it('五个入口可进入，文件活动请求使用已有文件类型筛选', async () => {
+  it('六个入口可进入，文件活动请求使用已有文件类型筛选', async () => {
     render(<App />);
     const nav = within(screen.getByRole('navigation', { name: '主导航' }));
-    expect(nav.getAllByRole('button')).toHaveLength(5);
+    expect(nav.getAllByRole('button')).toHaveLength(6);
     expect(screen.getByText('AEGIRN 安全中枢')).toBeInTheDocument();
     expect(await screen.findByText('安全服务运行正常')).toBeInTheDocument();
     fireEvent.click(nav.getByRole('button', { name: /安全提醒/ }));

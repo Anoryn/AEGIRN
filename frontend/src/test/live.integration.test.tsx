@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from './render';
 import PipelineDashboard from '../features/pipeline/PipelineDashboard';
 import EventExplorer from '../features/events/EventExplorer';
 

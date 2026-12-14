@@ -258,15 +258,25 @@ export interface DetectionRule {
 }
 
 /**
- * GET /api/v1/risk-events/:event_id/evidence 的证据载荷。
- * process_context / network_context 为可选：接口未返回时前端明确标注未实现，不伪造。
+ * GET /api/v1/risk-events/:event_id/evidence?event_time=… 的响应。
+ * 契约见 `backend/crates/app-api/src/risk_events.rs` 的 `EvidenceResponse`。
  */
 export interface RiskEventEvidence {
-  event_id?: string;
+  event_id: string;
+  rule_id: string;
   evidence: Record<string, unknown>;
-  source_event_ids?: string[];
-  process_context?: Record<string, unknown> | null;
-  network_context?: Record<string, unknown> | null;
+}
+
+/** 证据完整性：引用事件当前是否仍可查询（后端 `EvidenceIntegrityResponse`）。 */
+export type EvidenceIntegrityStatus = 'complete' | 'partial' | 'missing' | 'unknown';
+
+export interface EvidenceIntegrity {
+  status: EvidenceIntegrityStatus;
+  referenced: number;
+  found: number;
+  missing: number;
+  declared: number;
+  references_truncated: boolean;
 }
 
 /**
@@ -280,6 +290,8 @@ export interface RiskEventDetail extends RiskEventSummary {
   severity?: number;
   evidence: Record<string, unknown>;
   source_event_ids: string[];
+  /** 证据完整性核对结果；`null` 表示本次核对不可用（数据库错误时后端如实缺省）。 */
+  evidence_integrity?: EvidenceIntegrity | null;
 }
 
 // ---- M5-FE 阶段 4：告警统计 / 进程 / 网络 / DNS 只读展示 ----
@@ -647,4 +659,15 @@ export interface CorrelationUnifiedTimeline {
   timeline: CorrelationTimelinePage;
   gaps: CorrelationGap[];
   generated_at: string;
+}
+
+export type StorageBackend = 'sqlite' | 'mysql';
+
+export interface StorageBackendResponse {
+  active_backend: StorageBackend | null;
+  configured_backend: StorageBackend;
+  connected: boolean;
+  mysql_configured: boolean;
+  restart_required: boolean;
+  sqlite_path_hint: string;
 }

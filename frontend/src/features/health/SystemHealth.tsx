@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Alert,
   Badge,
@@ -14,8 +14,8 @@ import {
   Typography,
 } from 'antd';
 import { PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined } from '@ant-design/icons';
-import { ApiError, apiGetSignal } from '../../services/http';
-import type { HealthResponse, MonitoringSnapshot, PipelineStatusResponse } from '../../types/api';
+import { ApiError } from '../../services/http';
+import { useHealthQuery, useMonitoringMetricsQuery, usePipelineStatusQuery } from '../../services/queries';
 import { describeError, formatCount, formatPercent, formatTime } from '../../lib/format';
 import {
   classifyLoadState,
@@ -34,8 +34,6 @@ import type { HealthData } from './types';
 const REFRESH_INTERVAL_MS = 5000;
 
 type EndpointErrors = { health: string | null; metrics: string | null; status: string | null };
-
-const EMPTY_ERRORS: EndpointErrors = { health: null, metrics: null, status: null };
 
 function describeFailure(cause: unknown): string {
   if (cause instanceof ApiError) {
@@ -71,60 +69,28 @@ function StatusCard({
 }
 
 export default function SystemHealth() {
-  const [data, setData] = useState<HealthData>({ health: null, metrics: null, status: null });
-  const [errors, setErrors] = useState<EndpointErrors>(EMPTY_ERRORS);
-  const [loading, setLoading] = useState(true);
-  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const controllerRef = useRef<AbortController | null>(null);
-  /** 自动刷新与手动刷新共用：同一时刻只允许一个在途采样。 */
-  const inFlightRef = useRef(false);
-
-  const load = useCallback(async () => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
-    controllerRef.current?.abort();
-    const controller = new AbortController();
-    controllerRef.current = controller;
-    setLoading(true);
-
-    try {
-      // 三接口独立错误处理：一个失败不抹掉其他接口的真实数据。
-      const [healthResult, metricsResult, statusResult] = await Promise.allSettled([
-        apiGetSignal<HealthResponse>('/api/v1/health', controller.signal),
-        apiGetSignal<MonitoringSnapshot>('/api/v1/pipeline/metrics', controller.signal),
-        apiGetSignal<PipelineStatusResponse>('/api/v1/pipeline/status', controller.signal),
-      ]);
-      if (controller.signal.aborted) return;
-
-      setData({
-        health: healthResult.status === 'fulfilled' ? healthResult.value : null,
-        metrics: metricsResult.status === 'fulfilled' ? metricsResult.value : null,
-        status: statusResult.status === 'fulfilled' ? statusResult.value : null,
-      });
-      setErrors({
-        health: healthResult.status === 'rejected' ? describeFailure(healthResult.reason) : null,
-        metrics: metricsResult.status === 'rejected' ? describeFailure(metricsResult.reason) : null,
-        status: statusResult.status === 'rejected' ? describeFailure(statusResult.reason) : null,
-      });
-      setHasLoadedOnce(true);
-    } finally {
-      // aborted 后不触发任何 setState。
-      if (!controller.signal.aborted) setLoading(false);
-      inFlightRef.current = false;
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    return () => controllerRef.current?.abort();
-  }, [load]);
-
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const timer = window.setInterval(() => void load(), REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, load]);
+  const interval = autoRefresh ? REFRESH_INTERVAL_MS : false;
+  const healthQuery = useHealthQuery(interval);
+  const metricsQuery = useMonitoringMetricsQuery(interval);
+  const statusQuery = usePipelineStatusQuery(interval);
+  const data: HealthData = {
+    health: healthQuery.data ?? null,
+    metrics: metricsQuery.data ?? null,
+    status: statusQuery.data ?? null,
+  };
+  const errors: EndpointErrors = {
+    health: healthQuery.error ? describeFailure(healthQuery.error) : null,
+    metrics: metricsQuery.error ? describeFailure(metricsQuery.error) : null,
+    status: statusQuery.error ? describeFailure(statusQuery.error) : null,
+  };
+  const loading = healthQuery.isFetching || metricsQuery.isFetching || statusQuery.isFetching;
+  const hasLoadedOnce = !healthQuery.isPending && !metricsQuery.isPending && !statusQuery.isPending;
+  const load = () => {
+    void healthQuery.refetch();
+    void metricsQuery.refetch();
+    void statusQuery.refetch();
+  };
 
   const snapshot = useMemo(() => healthSnapshotOf(data), [data]);
   const collectors = useMemo(() => collectorView(snapshot), [snapshot]);
@@ -178,7 +144,7 @@ export default function SystemHealth() {
           >
             {autoRefresh ? '暂停自动刷新' : '恢复自动刷新'}
           </Button>
-          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
+          <Button icon={<ReloadOutlined />} loading={loading} onClick={load}>
             手动刷新
           </Button>
         </Space>
@@ -201,7 +167,7 @@ export default function SystemHealth() {
             }
             style={{ marginBottom: 16 }}
           />
-          <Button onClick={() => void load()} style={{ marginBottom: 16 }}>
+          <Button onClick={load} style={{ marginBottom: 16 }}>
             重试
           </Button>
         </>

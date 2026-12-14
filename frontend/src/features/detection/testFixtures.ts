@@ -24,6 +24,14 @@ export function riskEventDetailFixture(overrides: Partial<RiskEventDetail> = {})
       'cccccccc-cccc-cccc-cccc-cccccccccccc',
       'dddddddd-dddd-dddd-dddd-dddddddddddd',
     ],
+    evidence_integrity: {
+      status: 'complete',
+      referenced: 2,
+      found: 2,
+      missing: 0,
+      declared: 2,
+      references_truncated: false,
+    },
     ...overrides,
   };
 }

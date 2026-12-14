@@ -3,6 +3,8 @@ import { Alert, Card, Descriptions, Space, Tag, Typography } from 'antd';
 import type { DetectionRule, RiskEventDetail as RiskEventDetailModel, RiskEventSummary } from '../../types/api';
 import { formatTime, severityMeta } from '../../lib/format';
 import ContextLinks from './ContextLinks';
+import EvidencePanel, { type EvidenceViewState } from './EvidencePanel';
+import type { InsightsContext } from '../insights/navigation';
 import {
   formatConfidence,
   hasAddresses,
@@ -77,6 +79,10 @@ export interface RiskEventDetailProps {
   rules: DetectionRule[];
   rulesError: string | null;
   onOpenSourceEvent: (eventId: string) => void;
+  /** 跳转到安全洞察的已交付页面（进程 / 网络 / DNS）。 */
+  onOpenContext?: ((target: InsightsContext) => void) | null;
+  /** 证据端点查询状态（由页面层用 TanStack Query 提供）。 */
+  evidenceView?: EvidenceViewState | null;
 }
 
 /**
@@ -91,6 +97,8 @@ export default function RiskEventDetail({
   rules,
   rulesError,
   onOpenSourceEvent,
+  onOpenContext = null,
+  evidenceView = null,
 }: RiskEventDetailProps) {
   const level = riskLevelMeta(row.risk_level);
   const matchedRule = rules.find((rule) => rule.id === row.rule_id);
@@ -172,6 +180,15 @@ export default function RiskEventDetail({
         <>
           <AddressBlock evidence={detail.evidence} />
 
+          {evidenceView && (
+            <EvidencePanel
+              integrity={detail.evidence_integrity ?? null}
+              sourceEventIds={sourceEventIds}
+              state={evidenceView}
+              onOpenSourceEvent={onOpenSourceEvent}
+            />
+          )}
+
           <div>
             <Typography.Text strong>证据字段（evidence 结构化）</Typography.Text>
             {Object.keys(detail.evidence).length > 0 ? (
@@ -205,6 +222,7 @@ export default function RiskEventDetail({
             domains={addresses.domains}
             sourceEventIds={sourceEventIds}
             onOpenSourceEvent={onOpenSourceEvent}
+            onOpenContext={onOpenContext}
             sourceEventBlockedReason={
               sourceEventIds.length > 0 && !sourceEventTime
                 ? '缺少 source_event_time，无法确定来源事件检索窗口。'
@@ -231,6 +249,7 @@ export default function RiskEventDetail({
           domains={[]}
           sourceEventIds={[]}
           onOpenSourceEvent={onOpenSourceEvent}
+          onOpenContext={onOpenContext}
         />
       )}
 

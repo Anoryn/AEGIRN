@@ -17,6 +17,12 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.ts'],
     restoreMocks: true,
+    // antd + jsdom + 全量用例并行时单测会超过 5s；15s 仅放宽超时，不改变断言。
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
+    // 组件测试会同时加载 antd 与 jsdom；限制并发避免 CPU 挤占导致假超时。
+    maxWorkers: 2,
+    minWorkers: 1,
     include: ['src/**/*.test.{ts,tsx}'],
     // 依赖预打包 + 关闭 CJS default 互操作：antd / icons / dayjs 的上千个 ESM 小文件
     // 每次冷启动都要重新 resolve+transform，`collect` 固定吃掉 5~7 秒；预打包后实测

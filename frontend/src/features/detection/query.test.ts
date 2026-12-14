@@ -4,7 +4,6 @@ import {
   DETECTION_RULES_PATH,
   RISK_LEVEL_META,
   buildRiskEventQuery,
-  evidencePath,
   evidenceWindowSeconds,
   formatConfidence,
   formatDomain,
@@ -15,7 +14,9 @@ import {
   normalizeEvidence,
   normalizeRiskEventDetail,
   normalizeRules,
+  normalizeEvidenceIntegrity,
   riskEventDetailPath,
+  riskEventEvidencePath,
   riskLevelMeta,
   sourceEventWindow,
   summarizeEvidenceAddresses,
@@ -60,9 +61,6 @@ describe('risk event query helpers', () => {
     expect(riskEventDetailPath('a/b', '2026-12-10T11:30:00.000Z')).toBe(
       '/api/v1/risk-events/a%2Fb?event_time=2026-12-10T11%3A30%3A00.000Z',
     );
-    expect(evidencePath('id-1', '2026-12-10T11:30:00.000Z')).toBe(
-      '/api/v1/risk-events/id-1/evidence?event_time=2026-12-10T11%3A30%3A00.000Z',
-    );
     expect(DETECTION_RULES_PATH).toBe('/api/v1/detection/rules');
   });
 
@@ -73,30 +71,45 @@ describe('risk event query helpers', () => {
     expect(normalizeRules({})).toEqual([]);
   });
 
-  it('证据归一化兼容 payload 包裹并过滤非字符串 ID', () => {
+  it('证据端点按契约归一化，并构造带复合主键的路径', () => {
+    expect(riskEventEvidencePath('a/b', '2026-12-10T11:30:00.000Z')).toBe(
+      '/api/v1/risk-events/a%2Fb/evidence?event_time=2026-12-10T11%3A30%3A00.000Z',
+    );
     const body = {
-      payload: {
-        evidence: { count: 3 },
-        source_event_ids: ['abc', 42, null],
-        process_context: { pid: 1 },
-        network_context: null,
-      },
-    };
-    expect(normalizeEvidence(body)).toEqual({
+      event_id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      rule_id: 'net.high_conn_rate.v1',
       evidence: { count: 3 },
-      sourceEventIds: ['abc'],
-      processContext: { pid: 1 },
-      networkContext: null,
-    });
+    };
+    expect(normalizeEvidence(body)).toEqual(body);
+    expect(normalizeEvidence({ payload: body })).toEqual(body);
   });
 
-  it('证据缺失时返回空值而非伪造数据', () => {
-    expect(normalizeEvidence({})).toEqual({
-      evidence: {},
-      sourceEventIds: [],
-      processContext: null,
-      networkContext: null,
+  it('证据缺失时返回 null，不伪造载荷', () => {
+    expect(normalizeEvidence({})).toBeNull();
+    expect(normalizeEvidence({ event_id: 'a' })).toBeNull();
+    expect(normalizeEvidence({ evidence: {} })).toBeNull();
+  });
+
+  it('证据完整性只接受契约枚举，其余视为未核对', () => {
+    expect(
+      normalizeEvidenceIntegrity({
+        status: 'partial',
+        referenced: 7,
+        found: 5,
+        missing: 2,
+        declared: 7,
+        references_truncated: false,
+      }),
+    ).toEqual({
+      status: 'partial',
+      referenced: 7,
+      found: 5,
+      missing: 2,
+      declared: 7,
+      references_truncated: false,
     });
+    expect(normalizeEvidenceIntegrity({ status: 'excellent' })).toBeNull();
+    expect(normalizeEvidenceIntegrity(null)).toBeNull();
   });
 
   it('详情归一化读取扁平结构并保留全部展示字段', () => {
@@ -116,6 +129,14 @@ describe('risk event query helpers', () => {
       severity: 3,
       evidence: { connection_count: 321, sample_remote_addrs: ['203.0.113.7'] },
       source_event_ids: ['cccccccc-cccc-cccc-cccc-cccccccccccc', 7],
+      evidence_integrity: {
+        status: 'partial',
+        referenced: 2,
+        found: 1,
+        missing: 1,
+        declared: 2,
+        references_truncated: false,
+      },
     });
     expect(detail).not.toBeNull();
     expect(detail?.event_time).toBe('2026-12-10T11:30:00.000000Z');
@@ -124,6 +145,8 @@ describe('risk event query helpers', () => {
     expect(detail?.severity).toBe(3);
     expect(detail?.evidence).toEqual({ connection_count: 321, sample_remote_addrs: ['203.0.113.7'] });
     expect(detail?.source_event_ids).toEqual(['cccccccc-cccc-cccc-cccc-cccccccccccc']);
+    expect(detail?.evidence_integrity?.status).toBe('partial');
+    expect(detail?.evidence_integrity?.missing).toBe(1);
   });
 
   it('详情缺少必需字段时返回 null，不填充默认值', () => {

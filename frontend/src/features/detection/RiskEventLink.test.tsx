@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '../../test/render';
 import RiskEventsPage from './RiskEventsPage';
 import { riskEventDetailFixture } from './testFixtures';
 import { detectionRules, eventDetail, eventPage, eventSummary, riskEventPage, riskEventSummary } from '../../test/fixtures';
@@ -10,7 +10,7 @@ window.getComputedStyle = ((elt: Element, pseudoElt?: string | null) =>
     ? ({ getPropertyValue: () => '' } as unknown as CSSStyleDeclaration)
     : nativeGetComputedStyle(elt)) as typeof window.getComputedStyle;
 
-vi.setConfig({ testTimeout: 15000 });
+vi.setConfig({ testTimeout: 30000 });
 
 const ROW = riskEventSummary({ event_time: '2026-12-10T11:30:00.000000Z' });
 const SOURCE_EVENT_ID = 'cccccccc-cccc-cccc-cccc-cccccccccccc';

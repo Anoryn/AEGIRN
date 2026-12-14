@@ -19,14 +19,12 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { ReloadOutlined } from '@ant-design/icons';
+import { Ban } from 'lucide-react';
 import dayjs, { type Dayjs } from 'dayjs';
 import { ApiError, apiGetSignal } from '../../services/http';
-import {
-  blockProcessNetwork,
-  defaultRuleName,
-  terminateProcess,
-  unblockProcessNetwork,
-} from '../../services/response';
+import { useProcessListQuery } from '../../services/queries';
+import { useBlockProcessNetworkMutation, useTerminateProcessMutation, useUnblockProcessNetworkMutation } from '../../services/mutations';
+import { defaultRuleName } from '../../services/response';
 import type {
   ProcessDetail,
   ProcessPage,
@@ -78,12 +76,11 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
   const [nameInput, setNameInput] = useState('');
   const [status, setStatus] = useState<ProcessRuntimeStatus | undefined>();
   const [limit, setLimit] = useState(25);
-  const [page, setPage] = useState<ProcessPage | null>(null);
   const [cursors, setCursors] = useState<string[]>([]);
   const [pageNumber, setPageNumber] = useState(1);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(false);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+  const [lastPage, setLastPage] = useState<ProcessPage | null>(null);
 
   // 响应处置：本会话内已添加的防火墙阻断规则（规则名集合）。
   const [blocking, setBlocking] = useState(false);
@@ -97,78 +94,50 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
   const [detailError, setDetailError] = useState<string | null>(null);
   const [rawEvent, setRawEvent] = useState<{ event_id: string; event_time: string } | null>(null);
 
-  const listController = useRef<AbortController | null>(null);
-  const listInFlight = useRef(false);
   const detailController = useRef<AbortController | null>(null);
 
   const cursor = cursors[pageNumber - 1];
   const windowError = useMemo(() => validateWindow(range[0], range[1]), [range]);
   const parsedPid = useMemo(() => parsePid(pidInput), [pidInput]);
   const pidInvalid = pidInput.trim() !== '' && parsedPid === null;
+  const validationError = windowError
+    ? `查询条件无效：${windowError}`
+    : pidInvalid
+      ? '查询条件无效：PID 必须为 0–4294967295 的整数'
+      : null;
+  const listPath = buildProcessQuery({
+    start: range[0],
+    end: range[1],
+    pid: parsedPid ?? undefined,
+    processName: nameInput || undefined,
+    status,
+    limit,
+    after: cursor,
+  });
+  const listQuery = useProcessListQuery(
+    listPath,
+    autoRefresh ? REFRESH_INTERVAL_MS : false,
+    validationError === null,
+  );
+  const page = listQuery.data ?? lastPage;
+  useEffect(() => { if (listQuery.data) setLastPage(listQuery.data); }, [listQuery.data]);
+  const loading = listQuery.isFetching;
+  const queryError = listQuery.error ? describeFailure(listQuery.error, '进程查询失败') : null;
+  const error = validationError ?? (queryError && dismissedError !== queryError ? queryError : null);
+  const load = useCallback(() => {
+    setDismissedError(null);
+    void listQuery.refetch();
+  }, [listQuery]);
   const completenessFields = useMemo(() => collectCompleteness(page?.items ?? []), [page]);
   const hasNext = Boolean(page?.next_cursor);
+  const terminateMutation = useTerminateProcessMutation();
+  const blockMutation = useBlockProcessNetworkMutation();
+  const unblockMutation = useUnblockProcessNetworkMutation();
 
   const resetPaging = useCallback(() => {
     setCursors([]);
     setPageNumber(1);
   }, []);
-
-  const load = useCallback(async () => {
-    if (windowError) {
-      setError(`查询条件无效：${windowError}`);
-      return;
-    }
-    if (pidInvalid) {
-      setError('查询条件无效：PID 必须为 0–4294967295 的整数');
-      return;
-    }
-
-    listController.current?.abort();
-    const controller = new AbortController();
-    listController.current = controller;
-    listInFlight.current = true;
-    setLoading(true);
-
-    const path = buildProcessQuery({
-      start: range[0],
-      end: range[1],
-      pid: parsedPid ?? undefined,
-      processName: nameInput || undefined,
-      status,
-      limit,
-      after: cursor,
-    });
-
-    try {
-      const result = await apiGetSignal<ProcessPage>(path, controller.signal);
-      if (controller.signal.aborted) return;
-      setPage(result);
-      setError(null);
-    } catch (cause) {
-      if (controller.signal.aborted) return;
-      setError(describeFailure(cause, '进程查询失败'));
-    } finally {
-      // 被后续请求取代时，不要错误地把新请求标记为“不在途”。
-      if (listController.current === controller) {
-        listInFlight.current = false;
-        if (!controller.signal.aborted) setLoading(false);
-      }
-    }
-  }, [cursor, limit, nameInput, parsedPid, pidInvalid, range, status, windowError]);
-
-  useEffect(() => {
-    void load();
-    return () => listController.current?.abort();
-  }, [load]);
-
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const timer = window.setInterval(() => {
-      if (listInFlight.current) return; // 防重叠：在途时不叠加轮询
-      void load();
-    }, REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, load]);
 
   useEffect(() => () => detailController.current?.abort(), []);
 
@@ -238,9 +207,8 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
         onOk: async () => {
           setKilling(true);
           try {
-            await terminateProcess(row.pid);
+            await terminateMutation.mutateAsync(row.pid);
             message.success('进程已终止');
-            void load();
           } catch (cause) {
             const text =
               cause instanceof ApiError
@@ -254,7 +222,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
         },
       });
     },
-    [load],
+    [terminateMutation],
   );
 
   const confirmBlockNetwork = useCallback((row: ProcessSummary) => {
@@ -277,7 +245,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
       onOk: async () => {
         setBlocking(true);
         try {
-          await blockProcessNetwork(path, ruleName);
+          await blockMutation.mutateAsync({ path, ruleName });
           setBlockedRules((current) => new Set(current).add(ruleName));
           message.success('已阻断该进程网络');
         } catch (cause) {
@@ -292,7 +260,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
         }
       },
     });
-  }, []);
+  }, [blockMutation]);
 
   const confirmUnblockNetwork = useCallback((row: ProcessSummary) => {
     const path = row.image_path;
@@ -311,7 +279,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
       onOk: async () => {
         setBlocking(true);
         try {
-          await unblockProcessNetwork(ruleName);
+          await unblockMutation.mutateAsync(ruleName);
           setBlockedRules((current) => {
             const next = new Set(current);
             next.delete(ruleName);
@@ -330,7 +298,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
         }
       },
     });
-  }, []);
+  }, [unblockMutation]);
 
   const columns = useMemo<ColumnsType<ProcessSummary>>(() => [
     {
@@ -475,12 +443,13 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
                 size="small"
                 danger
                 loading={killing}
+                icon={<Ban size={16} />}
                 onClick={(event) => {
                   event.stopPropagation();
                   confirmTerminateProcess(row);
                 }}
               >
-                ❌ 终止进程
+                终止进程
               </Button>
             )}
           </Space>
@@ -525,7 +494,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
             </Button>
           }
           closable
-          onClose={() => setError(null)}
+          onClose={() => setDismissedError(queryError)}
           style={{ marginBottom: 16 }}
         />
       )}

@@ -100,15 +100,21 @@ function NamedCountList({
 export interface NetworkMonitorProps {
   /** 跳转到统一关联调查页（携带真实实体标识）。 */
   onInvestigate?: (target: { entity: 'ip'; entityId: string; start?: string; end?: string }) => void;
+  /** 由其他页面跳转带入的 IP 定位条件（仅作为初始筛选值，不覆盖用户后续输入）。 */
+  initialIp?: { value: string; direction: 'source' | 'target' };
 }
 
-export default function NetworkMonitor({ onInvestigate }: NetworkMonitorProps = {}) {
+export default function NetworkMonitor({ onInvestigate, initialIp }: NetworkMonitorProps = {}) {
   // 默认最近 1 小时：网络事件量大，24h 的 JSON 聚合在真实库上可达数秒；
   // 实时监控默认短窗口可即时呈现，用户可手动扩展到 ≤7 天（契约上限）。
   const [range, setRange] = useState<[Dayjs, Dayjs]>([dayjs().subtract(1, 'hour'), dayjs()]);
   const [protocol, setProtocol] = useState<string | undefined>();
-  const [remoteAddress, setRemoteAddress] = useState('');
-  const [localAddress, setLocalAddress] = useState('');
+  const [remoteAddress, setRemoteAddress] = useState(
+    initialIp?.direction === 'target' ? initialIp.value : '',
+  );
+  const [localAddress, setLocalAddress] = useState(
+    initialIp?.direction === 'source' ? initialIp.value : '',
+  );
   const [remotePort, setRemotePort] = useState('');
   const [pageSize, setPageSize] = useState(25);
 

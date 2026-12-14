@@ -222,28 +222,16 @@ export function riskEventPage(items: RiskEventSummary[], nextCursor: string | nu
   return { items, next_cursor: nextCursor, limit: 25 };
 }
 
-/** 测试 fixture：证据详情，含结构化证据、原始事件 ID 与上下文。 */
+/** 测试 fixture：证据端点响应（`{ event_id, rule_id, evidence }`）。 */
 export function riskEvidence(overrides: Partial<RiskEventEvidence> = {}): RiskEventEvidence {
   return {
     event_id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    rule_id: 'net.high_conn_rate.v1',
     evidence: {
       window_seconds: 60,
       connection_count: 321,
       threshold: 200,
       distinct_dst_ports: 18,
-    },
-    source_event_ids: [
-      'cccccccc-cccc-cccc-cccc-cccccccccccc',
-      'dddddddd-dddd-dddd-dddd-dddddddddddd',
-    ],
-    process_context: {
-      process_path: 'C:\\Windows\\System32\\svchost.exe',
-      pid: 2180,
-    },
-    network_context: {
-      dst_ip: '203.0.113.7',
-      dst_port: 443,
-      protocol: 'tcp',
     },
     ...overrides,
   };

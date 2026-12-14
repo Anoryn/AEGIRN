@@ -37,12 +37,18 @@ pub enum BackendState {
 }
 
 /// `get_backend_status` 命令返回的快照。
+///
+/// 所有字段都是**已脱敏**的诊断信息：不含令牌、请求头或响应体原文。
 #[derive(Debug, Clone, Serialize)]
 pub struct BackendStatus {
     pub state: BackendState,
     pub running: bool,
     pub port: u16,
     pub message: String,
+    /// 最近一次探测失败的原因；正常运行时为 `None`。
+    pub last_error: Option<String>,
+    /// 后台服务进程退出码。桌面端不托管服务进程，无法获取时为 `None`。
+    pub exit_code: Option<i32>,
 }
 
 pub struct BackendManager {
@@ -72,26 +78,43 @@ impl BackendManager {
                 running: true,
                 port: self.port,
                 message: "后台服务运行中".to_string(),
+                last_error: None,
+                exit_code: None,
             },
-            Some(401) | Some(403) => BackendStatus {
-                state: BackendState::Unauthorized,
-                running: true,
-                port: self.port,
-                message: "后台服务已启动，但 API 令牌缺失或不匹配（检查 AEGIRN_API_TOKEN）"
-                    .to_string(),
-            },
-            Some(code) => BackendStatus {
-                state: BackendState::Offline,
-                running: false,
-                port: self.port,
-                message: format!("后台服务响应异常（HTTP {code}），请检查服务状态"),
-            },
-            None => BackendStatus {
-                state: BackendState::Offline,
-                running: false,
-                port: self.port,
-                message: format!("{OFFLINE_MESSAGE}（127.0.0.1:{}）", self.port),
-            },
+            Some(401) | Some(403) => {
+                let message =
+                    "后台服务已启动，但 API 令牌缺失或不匹配（检查 AEGIRN_API_TOKEN）".to_string();
+                BackendStatus {
+                    state: BackendState::Unauthorized,
+                    running: true,
+                    port: self.port,
+                    last_error: Some(message.clone()),
+                    message,
+                    exit_code: None,
+                }
+            }
+            Some(code) => {
+                let message = format!("后台服务响应异常（HTTP {code}），请检查服务状态");
+                BackendStatus {
+                    state: BackendState::Offline,
+                    running: false,
+                    port: self.port,
+                    last_error: Some(message.clone()),
+                    message,
+                    exit_code: None,
+                }
+            }
+            None => {
+                let message = format!("{OFFLINE_MESSAGE}（127.0.0.1:{}）", self.port);
+                BackendStatus {
+                    state: BackendState::Offline,
+                    running: false,
+                    port: self.port,
+                    last_error: Some(message.clone()),
+                    message,
+                    exit_code: None,
+                }
+            }
         }
     }
 }
@@ -347,5 +370,23 @@ mod tests {
     fn backend_state_serializes_snake_case() {
         let json = serde_json::to_string(&BackendState::Offline).unwrap();
         assert_eq!(json, "\"offline\"");
+    }
+
+    /// 状态快照必须带脱敏的 last_error / exit_code 字段，且不含令牌。
+    #[test]
+    fn backend_status_exposes_diagnostic_fields() {
+        let status = BackendStatus {
+            state: BackendState::Offline,
+            running: false,
+            port: DEFAULT_API_PORT,
+            message: OFFLINE_MESSAGE.to_string(),
+            last_error: Some(OFFLINE_MESSAGE.to_string()),
+            exit_code: None,
+        };
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["state"], "offline");
+        assert_eq!(json["last_error"], OFFLINE_MESSAGE);
+        assert!(json["exit_code"].is_null());
+        assert!(!json.to_string().contains("token"));
     }
 }

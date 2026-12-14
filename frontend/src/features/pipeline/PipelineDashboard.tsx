@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Alert, Badge, Button, Card, Col, Progress, Row, Space, Statistic, Tag, Typography } from 'antd';
 import { PauseCircleOutlined, PlayCircleOutlined, ReloadOutlined } from '@ant-design/icons';
-import { ApiError, apiGetSignal } from '../../services/http';
-import type { MonitoringSnapshot, PipelineStatusResponse } from '../../types/api';
+import { ApiError } from '../../services/http';
+import { useMonitoringMetricsQuery, usePipelineStatusQuery } from '../../services/queries';
+import type { MonitoringSnapshot } from '../../types/api';
 import TrendChart from '../../components/TrendChart';
 import {
   describeError,
@@ -37,49 +38,19 @@ function persistedRate(snapshot: MonitoringSnapshot | null): number | null {
 }
 
 export default function PipelineDashboard() {
-  const [snapshot, setSnapshot] = useState<MonitoringSnapshot | null>(null);
-  const [status, setStatus] = useState<PipelineStatusResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [statusError, setStatusError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const controllerRef = useRef<AbortController | null>(null);
-
-  const load = useCallback(async () => {
-    controllerRef.current?.abort();
-    const controller = new AbortController();
-    controllerRef.current = controller;
-    setLoading(true);
-    const [metricsResult, statusResult] = await Promise.allSettled([
-      apiGetSignal<MonitoringSnapshot>('/api/v1/pipeline/metrics', controller.signal),
-      apiGetSignal<PipelineStatusResponse>('/api/v1/pipeline/status', controller.signal),
-    ]);
-    if (controller.signal.aborted) return;
-    if (metricsResult.status === 'fulfilled') {
-      setSnapshot(metricsResult.value);
-      setError(null);
-    } else {
-      setError(describeFailure(metricsResult.reason));
-    }
-    if (statusResult.status === 'fulfilled') {
-      setStatus(statusResult.value);
-      setStatusError(null);
-    } else {
-      setStatusError(describeFailure(statusResult.reason));
-    }
-    setLoading(false);
-  }, []);
-
-  useEffect(() => {
-    void load();
-    return () => controllerRef.current?.abort();
-  }, [load]);
-
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const timer = window.setInterval(() => void load(), REFRESH_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [autoRefresh, load]);
+  const interval = autoRefresh ? REFRESH_INTERVAL_MS : false;
+  const metricsQuery = useMonitoringMetricsQuery(interval);
+  const statusQuery = usePipelineStatusQuery(interval);
+  const snapshot = metricsQuery.data ?? null;
+  const status = statusQuery.data ?? null;
+  const error = metricsQuery.error ? describeFailure(metricsQuery.error) : null;
+  const statusError = statusQuery.error ? describeFailure(statusQuery.error) : null;
+  const loading = metricsQuery.isFetching || statusQuery.isFetching;
+  const load = () => {
+    void metricsQuery.refetch();
+    void statusQuery.refetch();
+  };
 
   const health = snapshot?.health ?? status?.health ?? null;
   const metrics = snapshot?.metrics;
@@ -127,7 +98,7 @@ export default function PipelineDashboard() {
           >
             {autoRefresh ? '暂停自动刷新' : '恢复自动刷新'}
           </Button>
-          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>
+          <Button icon={<ReloadOutlined />} loading={loading} onClick={load}>
             立即刷新
           </Button>
         </Space>
