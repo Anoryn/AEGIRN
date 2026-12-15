@@ -1,4 +1,4 @@
-//! 真实文件事件端到端（ETW Kernel-File → 流水线 → WAL → MySQL）集成测试。
+//! 真实文件事件端到端（ETW Kernel-File → 流水线 → WAL → SQLite）集成测试。
 //!
 //! 拆分自 `src/monitoring.rs`，原因见 `tests/real_process_events.rs`。
 
@@ -38,13 +38,13 @@ use aegirn_storage::{
 static HOT_PATH_TEST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 阶段 3 / M2：真实文件事件端到端验收——Kernel-File ETW → 采集器（路径关联 +
-/// 进程归因）→ 标准化 → 流水线 → WAL → MySQL，并验证重命名前后路径、重复投递幂等、
+/// 进程归因）→ 标准化 → 流水线 → WAL → SQLite，并验证重命名前后路径、重复投递幂等、
 /// 重启恢复采集与停止后无遗留 ETW 会话。
 ///
-/// 需要：管理员/`LocalSystem`（ETW）+ `AEGIRN_DATABASE_URL`。缺任一条件时打印 SKIP 并返回，
+/// 需要：管理员/`LocalSystem`（ETW）。权限不足时打印 SKIP 并返回，
 /// 由 test-report 记录为"未执行"，不视为通过。
 #[tokio::test]
-async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
+async fn real_file_events_reach_wal_sqlite_and_recover_after_restart() {
     // 与其他真实采集用例串行：单机会话会复制整机事件洪峰。
     let _gate = HOT_PATH_TEST_GATE.lock().await;
     use std::process::{Command, Stdio};
@@ -56,10 +56,6 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     use aegirn_event_model::FilePayload;
     use aegirn_storage::repositories::{EventOrder, EventWindow, FileEventFilter};
 
-    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-        return;
-    };
 
     /// 通过既有仓储查询到的文件事件（摘要 + 详情载荷）。
     #[derive(Debug)]
@@ -189,7 +185,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     config.file_collector.session_name = format!("AEGIRN-FileIntegration-{}", std::process::id());
     config.file_collector.enabled = true;
 
-    let db = Database::connect(&url, 4, Duration::from_secs(5))
+    let db = Database::connect_sqlite(&temp.path().join("events.db"), 5_000)
         .await
         .unwrap();
     aegirn_storage::run_migrations(&db).await.expect("schema");
@@ -277,7 +273,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     assert!(!ops_dir.join("b.txt").exists(), "删除操作必须真实生效");
     assert!(ops_dir.join("aegirn-m2-ops.bat").exists(), "脚本自身不得被删");
 
-    // 2) 五类事件必须全部进入 MySQL（默认配置下 read/write 被解码层跳过）。
+    // 2) 五类事件必须全部进入 SQLite（默认配置下 read/write 被解码层跳过）。
     //    按操作类型分别查询：`del`/`ren` 在时间序上最后，不按操作过滤会被
     //    目录内噪声（打开/关闭）挤出 limit 窗口。
     let mut observed: Vec<&str> = Vec::new();
@@ -519,7 +515,7 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
             .batch_writer
             .as_ref()
             .is_some_and(|writer| writer.event_persisted >= 1),
-        "MySQL 批量写入应已提交事件"
+        "SQLite 批量写入应已提交事件"
     );
     let wal_files = std::fs::read_dir(&paths.wal_dir)
         .unwrap()
@@ -632,8 +628,8 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
     assert!(aegirn_collector_windows::session_exists_named(
         &config.file_collector.session_name
     ));
-    // 重启恢复：并行测试下整机背压极重，MySQL 侧可能丢弃稀疏事件造成假阴性。
-    // 采用直接证据：新会话活动 + 新采集器指标前进（均不受 MySQL 背压影响）。
+    // 重启恢复：并行测试下整机背压极重，SQLite 侧可能丢弃稀疏事件造成假阴性。
+    // 采用直接证据：新会话活动 + 新采集器指标前进（均不受 SQLite 背压影响）。
     let restart_deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut recovered = false;
     loop {
@@ -665,10 +661,10 @@ async fn real_file_events_reach_wal_mysql_and_recover_after_restart() {
         "重启后未能恢复采集: {:?}",
         restarted.status()
     );
-    // MySQL 侧可见性作为软证据记录（背压下可能延迟，不作为硬断言）。
+    // SQLite 侧可见性作为软证据记录（背压下可能延迟，不作为硬断言）。
     let restart_rows = load_rows(&db, device, &prefix, Some("create")).await;
     eprintln!(
-        "M2 重启恢复: session_active={} decoded={} submitted={} mysql_visible={}",
+        "M2 重启恢复: session_active={} decoded={} submitted={} sqlite_visible={}",
         aegirn_collector_windows::session_exists_named(&config.file_collector.session_name),
         restarted.status().metrics.decoded,
         restarted.status().metrics.submitted,

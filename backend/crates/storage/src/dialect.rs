@@ -16,14 +16,12 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Sqlite,
-    MySql,
 }
 
 impl Backend {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sqlite => "sqlite",
-            Self::MySql => "mysql",
         }
     }
 }
@@ -38,12 +36,9 @@ impl Dialect {
     pub const SQLITE: Self = Self {
         backend: Backend::Sqlite,
     };
-    pub const MYSQL: Self = Self {
-        backend: Backend::MySql,
-    };
 }
 
-/// 两个后端共同支持的类型约束。实现只对 MySQL / SQLite 提供，
+/// SQLite 支持的类型约束。
 /// 因此仓储里的泛型函数只需要 `DB: SqlBackend` 即可得到全部 Encode/Decode 能力。
 pub trait SqlBackend: Database
 where
@@ -67,14 +62,10 @@ where
 {
 }
 
-impl SqlBackend for sqlx::MySql {}
 impl SqlBackend for sqlx::Sqlite {}
 
-/// 把 MySQL 方言 SQL 翻译为当前方言。MySQL 原样返回。
-pub fn translate_sql<'a>(sql: &'a str, dialect: Dialect) -> Cow<'a, str> {
-    if dialect.backend == Backend::MySql {
-        return Cow::Borrowed(sql);
-    }
+/// 把 MySQL 方言 SQL 翻译为 SQLite。
+pub fn translate_sql<'a>(sql: &'a str, _dialect: Dialect) -> Cow<'a, str> {
     let chars: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len() + 64);
     let mut i = 0usize;
@@ -444,8 +435,11 @@ fn strip_case_insensitive(input: &str, needle: &str) -> String {
 
 /// 绑定参数的拥有值表示。构造时即转为拥有类型，-build 时可编码到任意
 /// 生命周期的 `Arguments`，避免把 builder 的 borrow 生命周期和绑定值生命周期耦合。
+///
+/// 可见性需与公开 API `push_bind<T: Into<Arg>>` 一致，否则触发
+/// `private_bounds`。构造入口是下面的 `From` 实现。
 #[derive(Debug, Clone)]
-enum Arg {
+pub enum Arg {
     Text(String),
     Uuid(Uuid),
     Time(DateTime<Utc>),
@@ -600,7 +594,7 @@ where
         self
     }
 
-    pub fn push_values<'a, I, T, F>(&'a mut self, values: I, mut make: F) -> &mut Self
+    pub fn push_values<'a, I, T, F>(&'a mut self, values: I, mut make: F) -> &'a mut Self
     where
         I: IntoIterator<Item = T>,
         F: FnMut(Separated<'_, DB>, T),
@@ -706,16 +700,11 @@ where
     }
 }
 
-/// 根据运行时后端把泛型实现分派到具体的连接池。
+/// 将 SQLite 连接池和方言传给查询实现。
 #[macro_export]
 macro_rules! with_db {
     ($db:expr, |$pool:ident, $dialect:ident| $body:expr) => {{
         match $db.inner() {
-            $crate::dialect::DbInner::MySql(pool) => {
-                let $pool = pool;
-                let $dialect = $crate::dialect::Dialect::MYSQL;
-                $body
-            }
             $crate::dialect::DbInner::Sqlite(pool) => {
                 let $pool = pool;
                 let $dialect = $crate::dialect::Dialect::SQLITE;
@@ -728,19 +717,12 @@ macro_rules! with_db {
 /// `with_db` 使用的池枚举；对 storage 外部不可见。
 #[derive(Debug)]
 pub enum DbInner<'a> {
-    MySql(&'a sqlx::MySqlPool),
     Sqlite(&'a sqlx::SqlitePool),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mysql_sql_is_untouched() {
-        let sql = "SELECT /*+ MAX_EXECUTION_TIME(750) */ JSON_EXTRACT(payload, '$.x') FROM security_event";
-        assert_eq!(translate_sql(sql, Dialect::MYSQL), sql);
-    }
 
     #[test]
     fn sqlite_translates_hints_json_and_cast() {

@@ -9,9 +9,7 @@
 //! "崩溃"用 `drop` 模拟：不调用 `shutdown()`，不执行任何优雅收尾，
 //! 由操作系统关闭句柄。刷盘策略为 `EveryRecord`，因此已 append 的记录必须可恢复。
 //!
-//! MySQL 侧的幂等（重启后重复写入不产生重复行）由
-//! `wal_sink::tests::full_chain_mysql_commit_then_ack_then_replay_idempotent` 覆盖，
-//! 该用例需要 `AEGIRN_DATABASE_URL`，此处不重复。
+//! SQLite 重放幂等由 wal_sink 的数据库集成用例覆盖。
 
 use std::sync::Arc;
 
@@ -123,7 +121,7 @@ async fn acknowledged_prefix_is_not_replayed_but_later_batches_are() {
     let (wal, _) = open(&cfg);
     let sink = WalOnlyBatchSink::new(wal.clone());
 
-    // 第一批：stage 后立刻 ack（等价于"MySQL 已提交、确认已落盘"）。
+    // 第一批：stage 后立刻 ack（等价于"SQLite 已提交、确认已落盘"）。
     let first = batch(0, 4);
     let staged_first = sink.stage(&first).await.unwrap();
     wal.ack_prefix(staged_first.last_sequence).await.unwrap();

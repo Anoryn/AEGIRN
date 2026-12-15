@@ -141,41 +141,38 @@ fn confirm_and_recover(criterion: &mut Criterion) {
     });
     group.finish();
 
-    if let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") {
-        let db = Arc::new(
-            rt.block_on(Database::connect(&url, 4, Duration::from_secs(5)))
-                .unwrap(),
+    let db = Arc::new(
+        rt.block_on(Database::connect_sqlite(&dir.path().join("events.db"), 5_000))
+            .unwrap(),
+    );
+    rt.block_on(aegirn_storage::run_migrations(&db)).unwrap();
+    let writer = Arc::new(BatchWriter::new(Default::default()).unwrap());
+    let mut group = criterion.benchmark_group("wal/sqlite");
+    group.throughput(Throughput::Elements(events.len() as u64));
+    group.bench_function("replay_idempotent", |bench| {
+        bench.iter_batched(
+            || {
+                let replay_dir = tempfile::tempdir().unwrap();
+                std::fs::copy(&segment, replay_dir.path().join(cfg.segment_file_name(1)))
+                    .unwrap();
+                let (wal, report) = WalManager::open(config(&replay_dir)).unwrap();
+                let batch = BatchSink::new(db.clone(), writer.clone(), Arc::new(wal));
+                (batch, report, replay_dir)
+            },
+            |(batch, report, dir)| {
+                rt.block_on(batch.replay(&report)).unwrap();
+                (batch, dir)
+            },
+            BatchSize::PerIteration,
         );
-        let writer = Arc::new(BatchWriter::new(Default::default()).unwrap());
-        let mut group = criterion.benchmark_group("wal/mysql");
-        group.throughput(Throughput::Elements(events.len() as u64));
-        group.bench_function("replay_idempotent", |bench| {
-            bench.iter_batched(
-                || {
-                    let replay_dir = tempfile::tempdir().unwrap();
-                    std::fs::copy(&segment, replay_dir.path().join(cfg.segment_file_name(1)))
-                        .unwrap();
-                    let (wal, report) = WalManager::open(config(&replay_dir)).unwrap();
-                    let batch = BatchSink::new(db.clone(), writer.clone(), Arc::new(wal));
-                    (batch, report, replay_dir)
-                },
-                |(batch, report, dir)| {
-                    rt.block_on(batch.replay(&report)).unwrap();
-                    (batch, dir)
-                },
-                BatchSize::PerIteration,
-            );
-        });
-        group.finish();
-        let metrics = writer.metrics();
-        eprintln!(
-            "MySQL fixture totals: {} inserted, {} idempotent duplicates",
-            metrics.event_persisted, metrics.duplicate_rows
-        );
-        rt.block_on(db.close());
-    } else {
-        eprintln!("MySQL replay omitted because AEGIRN_DATABASE_URL is unavailable");
-    }
+    });
+    group.finish();
+    let metrics = writer.metrics();
+    eprintln!(
+        "SQLite fixture totals: {} inserted, {} idempotent duplicates",
+        metrics.event_persisted, metrics.duplicate_rows
+    );
+    rt.block_on(db.close());
 }
 
 criterion_group! {

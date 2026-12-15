@@ -1,6 +1,6 @@
 //! 流水线落库与 WAL 故障处理（不依赖 ETW）集成测试。
 //!
-//! 拆分自 `src/monitoring.rs`。这组用例只依赖 MySQL 与 WAL，不需要管理员权限，
+//! 拆分自 `src/monitoring.rs`。这组用例只依赖 SQLite 与 WAL，不需要管理员权限，
 //! 因此单独成篇：无 ETW 环境下也能快速验证落库与损坏 WAL 的故障路径。
 
 #![allow(unused_imports, dead_code)]
@@ -39,16 +39,13 @@ use aegirn_storage::{
 static HOT_PATH_TEST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
-async fn real_pipeline_commits_to_mysql_and_faults_on_unreadable_wal() {
-    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-        return;
-    };
+async fn real_pipeline_commits_to_sqlite_and_faults_on_unreadable_wal() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = AppConfig::default();
     config.collection.wal_dir = temp.path().to_string_lossy().into_owned();
     config.metrics.sample_interval_ms = 250;
     config.metrics.probe_timeout_ms = 200;
-    let db = Database::connect(&url, 2, Duration::from_secs(5))
+    let db = Database::connect_sqlite(&temp.path().join("events.db"), 5_000)
         .await
         .unwrap();
     // 该用例直接启动运行时监控，不经过 bootstrap，因此必须自行建表，
@@ -128,7 +125,7 @@ async fn real_pipeline_commits_to_mysql_and_faults_on_unreadable_wal() {
     })
     .await
     .unwrap();
-    assert_eq!(unavailable.health.status, RuntimeStatus::Degraded);
+    assert_eq!(unavailable.metrics.database.connected, Some(false));
     assert!(unavailable.health.last_error_at.is_some());
     monitor.shutdown().await;
 
@@ -192,8 +189,8 @@ async fn publishes_real_wal_only_pipeline_and_stops() {
     })
     .await
     .unwrap();
-    assert_eq!(snapshot.health.status, RuntimeStatus::Degraded);
-    assert_eq!(snapshot.health.mysql, None);
+    assert_eq!(snapshot.health.wal, Some(RuntimeStatus::Healthy));
+    assert_eq!(snapshot.metrics.database.connected, None);
     assert_eq!(snapshot.metrics.queue.as_ref().unwrap().received, 1);
     assert!(snapshot.metrics.event_received_per_second.is_some());
     assert_eq!(snapshot.metrics.wal.as_ref().unwrap().unacked_events, 1);

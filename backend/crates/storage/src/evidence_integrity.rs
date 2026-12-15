@@ -91,7 +91,6 @@ pub async fn check_alerts(
     alerts: &[(String, serde_json::Value)],
 ) -> Result<Vec<EvidenceVerdict>, sqlx::Error> {
     match db.inner() {
-        crate::dialect::DbInner::MySql(pool) => check_alerts_impl(pool, alerts).await,
         crate::dialect::DbInner::Sqlite(pool) => check_alerts_impl(pool, alerts).await,
     }
 }
@@ -158,7 +157,6 @@ pub async fn sample_recent(
     sample: usize,
 ) -> Result<Vec<EvidenceVerdict>, sqlx::Error> {
     match db.inner() {
-        crate::dialect::DbInner::MySql(pool) => sample_recent_impl(pool, sample).await,
         crate::dialect::DbInner::Sqlite(pool) => sample_recent_impl(pool, sample).await,
     }
 }
@@ -214,57 +212,5 @@ mod tests {
         assert_eq!(references_of(&payload), vec!["a".to_string(), "b".to_string()]);
         assert!(references_of(&serde_json::json!({})).is_empty());
         assert!(references_of(&serde_json::json!({"source_event_ids": null})).is_empty());
-    }
-
-    /// 真实数据核对（只读）：对现存告警抽样判定证据完整性。
-    ///
-    /// **只执行 SELECT**，不执行迁移、不写入、不删除。运行：
-    /// `cargo test -p aegirn-storage --lib -- --ignored evidence_integrity_probe --nocapture`
-    #[tokio::test]
-    #[ignore = "reads the live database (SELECT only); run explicitly with --ignored"]
-    async fn evidence_integrity_probe_on_real_data() {
-        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-            return;
-        };
-        // 直接建连，刻意跳过 test_support::connect —— 那里会执行迁移。
-        let db = crate::database::Database::connect(&url, 1, std::time::Duration::from_secs(5))
-            .await
-            .expect("connect");
-        let verdicts = sample_recent(&db, 60).await.expect("sample");
-        let mut complete = 0;
-        let mut partial = 0;
-        let mut missing = 0;
-        let mut unknown = 0;
-        let mut refs = 0usize;
-        let mut found = 0usize;
-        for verdict in &verdicts {
-            match verdict.status {
-                EvidenceStatus::Complete => complete += 1,
-                EvidenceStatus::Partial => partial += 1,
-                EvidenceStatus::Missing => missing += 1,
-                EvidenceStatus::Unknown => unknown += 1,
-            }
-            refs += verdict.referenced;
-            found += verdict.found;
-            if verdict.status != EvidenceStatus::Complete {
-                eprintln!(
-                    "  alert {} status={:?} refs={} found={} declared={}",
-                    verdict.alert_id, verdict.status, verdict.referenced, verdict.found,
-                    verdict.declared
-                );
-            }
-        }
-        eprintln!(
-            "sampled={} complete={} partial={} missing={} unknown={} refs={} found={}",
-            verdicts.len(),
-            complete,
-            partial,
-            missing,
-            unknown,
-            refs,
-            found
-        );
-        db.close().await;
     }
 }

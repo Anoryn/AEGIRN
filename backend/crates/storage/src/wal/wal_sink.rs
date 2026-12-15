@@ -1,7 +1,7 @@
 //! WAL 与事件流水线集成（M7-9 / M7-10）。
 //!
-//! 事件处理链：WalSink（先落 WAL）→ BatchSink（MySQL 提交）→ wal.ack(真实 sequence)。
-//! 协议保证：MySQL 事务提交成功后才写 Ack 记录；提交失败/断开时不确认，
+//! 事件处理链：WalSink（先落 WAL）→ BatchSink（SQLite 提交）→ wal.ack(真实 sequence)。
+//! 协议保证：SQLite 事务提交成功后才写 Ack 记录；提交失败/断开时不确认，
 //! 事件保留在 WAL，重启后重放（数据库级幂等，由 M5 INSERT IGNORE 保证）。
 //! 不可重试的字段级错误不会无限阻塞：事件先写入死信目录再确认序号。
 //!
@@ -79,7 +79,7 @@ impl EventSink for WalSink {
             .map_err(|e| AEGIRNError::Database(format!("wal append failed: {e}")))?;
         self.last_seq.store(seq, Ordering::Relaxed);
 
-        // 2. 交给下游（BatchSink → MySQL）
+        // 2. 交给下游（BatchSink → SQLite）
         if let Some(next) = &self.next {
             return next.commit_received(event, seq, received_at).await;
         }
@@ -91,7 +91,7 @@ impl EventSink for WalSink {
     }
 }
 
-/// MySQL writer that confirms the sequence supplied with the committed event.
+/// SQLite writer that confirms the sequence supplied with the committed event.
 pub struct BatchSink {
     db: Arc<Database>,
     writer: Arc<BatchWriter>,
@@ -157,7 +157,7 @@ impl BatchSink {
         };
         self.processing_latency.record(received_at.elapsed());
         if let Err(e) = self.wal.ack(sequence).await {
-            error!(error = %e, "wal ack failed after mysql commit; replay will dedupe");
+            error!(error = %e, "wal ack failed after sqlite commit; replay will dedupe");
         }
 
         info!(
@@ -257,7 +257,7 @@ impl BatchSink {
     }
 }
 
-/// 构建标准事件处理链：WAL → MySQL 批量写入 → WAL 确认。
+/// 构建标准事件处理链：WAL → SQLite 批量写入 → WAL 确认。
 /// 返回 (sink, last_seq 句柄)。
 pub fn build_pipeline_sink(
     db: Arc<Database>,
@@ -276,7 +276,7 @@ pub fn build_pipeline_sink(
 /// 避免两条链路的计数器互相污染。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct BatchSinkMetrics {
-    /// 实际写入 MySQL 的新行数。
+    /// 实际写入 SQLite 的新行数。
     pub persisted: u64,
     /// 因幂等（重复 event_id）被忽略的行数。
     pub duplicates: u64,
@@ -350,7 +350,7 @@ fn check_staged(staged: &StagedBatch, events: &[UnifiedEvent]) -> AEGIRNResult<(
 
 /// 有数据库的批量持久化适配器（M4-C）。
 ///
-/// `stage` 只写 WAL（一次 append），`commit` 只做 MySQL 事务 + 前缀 Ack。
+/// `stage` 只写 WAL（一次 append），`commit` 只做 SQLite 事务 + 前缀 Ack。
 /// `commit` 绝不重新 append：重试路径会重复调用它，重复 append 会污染 WAL sequence。
 pub struct WalBatchSink {
     wal: Arc<WalManager>,
@@ -412,7 +412,7 @@ impl WalBatchSink {
                 error!(
                     code = error.code(),
                     last_sequence = staged.last_sequence,
-                    "wal batch acknowledgement failed after mysql commit; events remain replayable"
+                    "wal batch acknowledgement failed after sqlite commit; events remain replayable"
                 );
                 Err(error)
             }
@@ -601,22 +601,17 @@ mod tests {
         wal2.shutdown().await.unwrap();
     }
 
-    /// 数据库集成测试：WAL → MySQL → ack → 重启无重放；重复重放幂等。
-    /// 未设置 AEGIRN_DATABASE_URL 时跳过。
+    /// 数据库集成测试：WAL → SQLite → ack → 重启无重放；重复重放幂等。
     #[tokio::test]
-    async fn full_chain_mysql_commit_then_ack_then_replay_idempotent() {
-        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-            return;
-        };
+    async fn full_chain_sqlite_commit_then_ack_then_replay_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = wal_config(dir.path());
-        let db = Arc::new(crate::test_support::connect(&url, 5).await);
+        let db = Arc::new(crate::test_support::connect_sqlite(&dir.path().join("events.db")).await);
         let (wal, _) = open(&cfg);
         let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
         let (sink, last_seq) = build_pipeline_sink(db.clone(), writer, wal.clone());
 
-        // 第一轮：3 条事件 → WAL → MySQL → ack（真实 sequence）
+        // 第一轮：3 条事件 → WAL → SQLite → ack（真实 sequence）
         let round1: Vec<UnifiedEvent> = (0..3).map(sample_event).collect();
         for e in &round1 {
             sink.consume(e.clone()).await.unwrap();
@@ -625,19 +620,19 @@ mod tests {
         assert_eq!(
             wal.acked_sequence(),
             last_seq.load(Ordering::Relaxed),
-            "acked after mysql commit"
+            "acked after sqlite commit"
         );
         let expected_acked = wal.acked_sequence();
         wal.shutdown().await.unwrap();
         db.close().await;
 
         // 第二轮（模拟重启）：确认高水位保留，无重放
-        let db2 = Arc::new(crate::test_support::connect(&url, 5).await);
+        let db2 = Arc::new(crate::test_support::connect_sqlite(&dir.path().join("events.db")).await);
         let (wal2, report) = open(&cfg);
         assert_eq!(report.acked_sequence, expected_acked);
         assert_eq!(report.replay_events.len(), 0, "acked events not replayed");
 
-        // 模拟"MySQL 已提交但 WAL 确认丢失"的崩溃窗口：
+        // 模拟"SQLite 已提交但 WAL 确认丢失"的崩溃窗口：
         // 相同 event_id 再次写入 → INSERT IGNORE 幂等去重，不产生重复业务记录
         let writer2 = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
         let result = writer2.write_batch(&db2, &round1).await.unwrap();
@@ -654,9 +649,6 @@ mod tests {
     /// 数据库不可用：WalSink 单独使用时事件保留 WAL、无确认。
     #[tokio::test]
     async fn recovery_replay_counts_real_commits_and_live_end_to_end() {
-        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-            return;
-        };
         let dir = tempfile::tempdir().unwrap();
         let cfg = wal_config(dir.path());
         let (wal, _) = open(&cfg);
@@ -665,7 +657,7 @@ mod tests {
             .unwrap();
         wal.shutdown().await.unwrap();
         let (wal, report) = open(&cfg);
-        let db = Arc::new(crate::test_support::connect(&url, 2).await);
+        let db = Arc::new(crate::test_support::connect_sqlite(&dir.path().join("events.db")).await);
         let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
         let batch = Arc::new(BatchSink::new(db.clone(), writer.clone(), wal.clone()));
         batch.replay(&report).await.unwrap();
@@ -703,17 +695,13 @@ mod tests {
         assert_eq!(report.replay_events.len(), 2, "events preserved for replay");
     }
 
-    /// 字段越界的事件无法写入 MySQL，但必须被隔离并确认，不能阻塞确认前缀。
+    /// 字段越界的事件无法写入 SQLite，但必须被隔离并确认，不能阻塞确认前缀。
     #[tokio::test]
     async fn poison_event_is_quarantined_and_prefix_advances() {
-        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-            return;
-        };
         let dir = tempfile::tempdir().unwrap();
         let cfg = wal_config(dir.path());
         let (wal, _) = open(&cfg);
-        let db = Arc::new(crate::test_support::connect(&url, 5).await);
+        let db = Arc::new(crate::test_support::connect_sqlite(&dir.path().join("events.db")).await);
         let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
         let batch = Arc::new(BatchSink::new(db.clone(), writer.clone(), wal.clone()));
         let sink = WalSink::with_next(wal.clone(), Arc::new(AtomicU64::new(0)), batch.clone());
@@ -750,10 +738,6 @@ mod tests {
     /// 重放遇到永久非法事件时逐条降级，隔离后仍推进前缀，不得无限重试同一批。
     #[tokio::test]
     async fn replay_quarantines_unwritable_events() {
-        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-            return;
-        };
         let dir = tempfile::tempdir().unwrap();
         let cfg = wal_config(dir.path());
         let (wal, _) = open(&cfg);
@@ -766,7 +750,7 @@ mod tests {
 
         let (wal, report) = open(&cfg);
         assert_eq!(report.replay_events.len(), 2);
-        let db = Arc::new(crate::test_support::connect(&url, 2).await);
+        let db = Arc::new(crate::test_support::connect_sqlite(&dir.path().join("events.db")).await);
         let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
         let batch = Arc::new(BatchSink::new(db.clone(), writer.clone(), wal.clone()));
 
@@ -831,13 +815,9 @@ mod tests {
     /// M4-C：stage 不确认；commit 提交后推进前缀；重试 commit 不得再次 append。
     #[tokio::test]
     async fn wal_batch_sink_commits_then_acks_prefix() {
-        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-            return;
-        };
         let dir = tempfile::tempdir().unwrap();
         let cfg = wal_config(dir.path());
-        let db = Arc::new(crate::test_support::connect(&url, 5).await);
+        let db = Arc::new(crate::test_support::connect_sqlite(&dir.path().join("events.db")).await);
         let (wal, _) = open(&cfg);
         let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
         let sink = WalBatchSink::new(db.clone(), writer.clone(), wal.clone());
@@ -892,23 +872,20 @@ mod tests {
         assert!(wal_only.commit(&staged, &three).await.is_err());
         assert_eq!(wal.acked_sequence(), 0);
 
-        if let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") {
-            let db = Arc::new(crate::test_support::connect(&url, 2).await);
-            let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
-            let sink = WalBatchSink::new(db.clone(), writer, wal.clone());
-            let staged = sink.stage(&four).await.unwrap();
-            let appended = wal.metrics().unwrap().appended_events;
-            assert!(sink.commit(&staged, &three).await.is_err());
-            assert_eq!(wal.acked_sequence(), 0, "rejected batch must not ack");
-            assert_eq!(
-                wal.metrics().unwrap().appended_events,
-                appended,
-                "rejected batch must not append"
-            );
-            db.close().await;
-        } else {
-            eprintln!("SKIP (db part): AEGIRN_DATABASE_URL not set");
-        }
+        let db = Arc::new(crate::test_support::connect_sqlite(&dir.path().join("events.db")).await);
+        let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
+        let sink = WalBatchSink::new(db.clone(), writer, wal.clone());
+        let staged = sink.stage(&four).await.unwrap();
+        let appended = wal.metrics().unwrap().appended_events;
+        assert!(sink.commit(&staged, &three).await.is_err());
+        assert_eq!(wal.acked_sequence(), 0, "rejected batch must not ack");
+        assert_eq!(
+            wal.metrics().unwrap().appended_events,
+            appended,
+            "rejected batch must not append"
+        );
+        db.close().await;
+
 
         wal.shutdown().await.unwrap();
     }

@@ -9,9 +9,11 @@
 //! 只使用 `security_event` 既有结构与索引（`idx_type_time` 等），不新增索引、不改 schema，
 //! 也不依赖 `event-pipeline` 等上层 crate。
 
+#![allow(non_snake_case)]
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{FromRow, MySql, QueryBuilder, Sqlite};
+use sqlx::{FromRow, Sqlite};
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 use aegirn_event_model::{EventType, Severity};
 use uuid::Uuid;
@@ -155,34 +157,14 @@ impl RiskEventRepository {
     pub async fn page(db: &Database, filter: &RiskEventFilter) -> AEGIRNResult<Vec<RiskEventRow>>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => Self::page__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, filter).await,
             crate::dialect::DbInner::Sqlite(pool) => Self::page__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, filter).await,
         }
     }
 
-    async fn page__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        filter: &RiskEventFilter,
-    ) -> AEGIRNResult<Vec<RiskEventRow>>
-    
-    {
-        filter
-            .validate()
-            .map_err(|reason| AEGIRNError::InvalidInput(reason.to_string()))?;
-        let mut query = build_query(filter);
-        query
-            .build_query_as()
-            .fetch_all(pool)
-            .await
-            .map_err(|error| AEGIRNError::Database(format!("risk event query failed: {error}")))
-    }
-
     async fn page__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
-        dialect: crate::dialect::Dialect,
+        _dialect: crate::dialect::Dialect,
         filter: &RiskEventFilter,
     ) -> AEGIRNResult<Vec<RiskEventRow>>
     
@@ -197,25 +179,6 @@ impl RiskEventRepository {
             .await
             .map_err(|error| AEGIRNError::Database(format!("risk event query failed: {error}")))
     }
-}
-
-/// 构造参数化查询。最简单形式：单表 + event_type + 时间窗 + 排序 + 分页。
-fn build_query(filter: &RiskEventFilter) -> crate::dialect::DialectQueryBuilder<MySql> {
-    let mut query = crate::dialect::DialectQueryBuilder::<MySql>::new(crate::dialect::Dialect::MYSQL, "SELECT ");
-    query
-        .push(RISK_EVENT_COLUMNS)
-        .push(" FROM security_event WHERE event_type = ")
-        .push_bind(EventType::Alert.as_str())
-        .push(" AND event_time >= ")
-        .push_bind(filter.start)
-        .push(" AND event_time < ")
-        .push_bind(filter.end);
-    let order = match filter.order {
-        EventOrder::Asc => " ORDER BY event_time ASC, event_id ASC LIMIT ",
-        EventOrder::Desc => " ORDER BY event_time DESC, event_id DESC LIMIT ",
-    };
-    query.push(order).push_bind(u32::from(filter.limit) + 1);
-    query
 }
 
 fn build_query_sqlite(filter: &RiskEventFilter) -> crate::dialect::DialectQueryBuilder<Sqlite> {
@@ -311,7 +274,7 @@ mod tests {
         let mut input = filter();
         input.severity = Some(Severity::High);
 
-        let query = build_query(&input);
+        let query = build_query_sqlite(&input);
         let sql = query.sql();
         assert!(sql.contains("event_type = ?"));
         assert!(!sql.contains("JSON_EXTRACT"), "no JSON extraction in WHERE: {sql}");
@@ -320,35 +283,4 @@ mod tests {
         assert!(sql.matches('?').count() >= 3, "{sql}");
     }
 
-    /// JSON_SEARCH 大小写与末尾点语义探针（真实 MySQL；未配置时 SKIP）。
-    /// 证明 `LOWER(CAST(payload AS CHAR))` + 包含匹配覆盖旧 `json_contains` 的匹配集合。
-    #[tokio::test]
-    async fn mysql_json_search_lowercased_contains_covers_old_semantics() {
-        let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
-            eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
-            return;
-        };
-        let db = crate::test_support::connect(&url, 1).await;
-        let row = sqlx::query(
-            "SELECT \
-             CAST(JSON_UNQUOTE(JSON_SEARCH('[\"ABC.Example.COM.\"]', 'one', '%abc.example.com%')) AS CHAR CHARACTER SET utf8mb4) AS raw_hit, \
-             CAST(JSON_UNQUOTE(JSON_SEARCH(LOWER('[\"ABC.Example.COM.\"]'), 'one', '%abc.example.com%')) AS CHAR CHARACTER SET utf8mb4) AS lower_hit, \
-             CAST(JSON_UNQUOTE(JSON_SEARCH(LOWER('[\"ABC.Example.COM.\"]'), 'one', '%zzz%')) AS CHAR CHARACTER SET utf8mb4) AS miss",
-        )
-        .fetch_one(db.pool())
-        .await
-        .expect("json_search probe");
-        use sqlx::Row;
-        let raw_hit: Option<String> = row.try_get("raw_hit").unwrap();
-        let lower_hit: Option<String> = row.try_get("lower_hit").unwrap();
-        let miss: Option<String> = row.try_get("miss").unwrap();
-        assert!(
-            lower_hit.is_some(),
-            "lowercased contains must match case/trailing dot"
-        );
-        assert!(miss.is_none());
-        // 不同 MySQL 版本对 JSON_SEARCH 大小写处理不同；报告实际行为，不用断言绑死。
-        eprintln!("json_search raw_hit={raw_hit:?} lower_hit={lower_hit:?}");
-        db.close().await;
-    }
 }

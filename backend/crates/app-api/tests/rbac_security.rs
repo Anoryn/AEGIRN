@@ -3,8 +3,7 @@
 //! 设计要点：
 //! - 全部用例默认 `database: None`：这样一旦中间件放行，处理器必然返回 503 `E_DATABASE`，
 //!   因此断言 401 / 403 就同时证明了"认证与权限判定发生在任何数据库访问之前"；
-//! - 只读查询成功用例（真实 MySQL）通过 `AEGIRN_M9_DATABASE_URL` 启用，未设置时如实 SKIP；
-//! - 每个用例都是纯内存 oneshot（真实 MySQL 用例仅做 1 次写入 + 3 次短查询），远小于 15 秒。
+//! - 每个用例通过内存中的 Router oneshot 请求验证。
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +11,7 @@ use std::time::Duration;
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::Router;
-use serde_json::{json, Value};
+use serde_json::Value;
 use tower::ServiceExt;
 use aegirn_app_api::routes::{build_router, required_permission};
 use aegirn_app_api::state::AppState;
@@ -419,124 +418,4 @@ fn permission_mapping_is_deny_by_default() {
         required_permission(&Method::GET, "/api/v1/unknown-endpoint"),
         None
     );
-}
-
-/// 真实 MySQL：Observer（含 ReadAlerts）能完成只读查询。
-/// 超时限制说明：连接 5 秒超时 + 1 次批量写入 + 3 次短查询，单项 < 15 秒；
-/// 未设置 AEGIRN_M9_DATABASE_URL 时立即 SKIP。
-#[tokio::test]
-async fn mysql_observer_can_complete_readonly_queries() {
-    use chrono::{Timelike, Utc};
-    use aegirn_app_common::{DeviceId, InstanceId};
-    use aegirn_event_model::{EventType, RiskEventPayload, Severity, UnifiedEvent};
-    use aegirn_storage::{run_migrations, BatchWriter, Database};
-
-    let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
-        eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
-        return;
-    };
-    let db = Database::connect(&url, 2, Duration::from_secs(5))
-        .await
-        .expect("database connection");
-    run_migrations(&db).await.expect("migrations");
-
-    let now = Utc::now().with_nanosecond(Utc::now().nanosecond() / 1000 * 1000).unwrap();
-    let process = InstanceId::new();
-    let payload = RiskEventPayload {
-        rule_id: "rbac.observer.readonly.v1".to_string(),
-        rule_version: "1.0.0".to_string(),
-        risk_level: "low".to_string(),
-        reason: "RBAC 只读验证".to_string(),
-        confidence: 0.5,
-        evidence: json!({"window_secs": 60, "observed_count": 1}),
-        source_event_ids: vec![],
-        detected_at: now,
-        source_event_time: now,
-    };
-    let mut event = UnifiedEvent::new(
-        DeviceId::new(),
-        EventType::Alert,
-        now,
-        "detection.engine",
-        Severity::Low,
-        serde_json::to_value(&payload).unwrap(),
-    );
-    event.process_instance_id = Some(process);
-    let event_id = event.event_id.to_string();
-    let event_time = event.event_time;
-
-    BatchWriter::new(Default::default())
-        .unwrap()
-        .write_batch(&db, &[event])
-        .await
-        .expect("write fixture");
-
-    let state = AppState::new(
-        TokenVerifier::from_token(TOKEN),
-        Arc::new(HealthAggregator::new()),
-        Some(db.clone()),
-        Role::Observer,
-        Duration::from_secs(5),
-    );
-    let router = build_router(state);
-    let auth = format!("Bearer {TOKEN}");
-
-    let (status, body, _, _) = call(
-        &router,
-        Method::GET,
-        &format!("/api/v1/risk-events?process_instance_id={process}&limit=5"),
-        Some(&auth),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let items = body["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["event_id"], event_id);
-
-    let time = event_time.to_rfc3339().bytes().map(|b| format!("%{b:02X}")).collect::<String>();
-    let (status, body, _, _) = call(
-        &router,
-        Method::GET,
-        &format!("/api/v1/risk-events/{event_id}/evidence?event_time={time}"),
-        Some(&auth),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["event_id"], event_id);
-
-    // 同一数据对受限角色仍返回 403（真实数据库在场时也不会被读取）。
-    let restricted = build_router(AppState::new(
-        TokenVerifier::from_token(TOKEN),
-        Arc::new(HealthAggregator::new()),
-        Some(db.clone()),
-        Role::Auditor,
-        Duration::from_secs(5),
-    ));
-    let (status, body, _, _) = call(
-        &restricted,
-        Method::GET,
-        "/api/v1/risk-events",
-        Some(&auth),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "E_FORBIDDEN");
-
-    // 精确删除本用例写入的 fixture，不触碰其他数据。
-    let cleanup = sqlx::mysql::MySqlPool::connect(&url)
-        .await
-        .expect("cleanup connection");
-    sqlx::query("DELETE FROM security_event WHERE event_id = ?")
-        .bind(&event_id)
-        .execute(&cleanup)
-        .await
-        .expect("cleanup fixture");
-    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
-        .bind(&event_id)
-        .fetch_one(&cleanup)
-        .await
-        .expect("verify cleanup");
-    assert_eq!(remaining, 0);
-    cleanup.close().await;
-    db.close().await;
 }

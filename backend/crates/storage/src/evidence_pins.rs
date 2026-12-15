@@ -13,6 +13,8 @@
 //!   `(严重级别, 固定时间)` 取前 N 条，而不是简单地取最旧的 N 条。
 //! - **不做外部 I/O**：只被写入路径与清理路径同步查询，临界区极短，不跨 `await`。
 
+#![allow(non_snake_case)]
+
 use crate::database::Database;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -317,74 +319,14 @@ pub async fn hydrate_with(
 ) -> Result<HydrationReport, sqlx::Error>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => hydrate_with__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, pins, window, max_alerts).await,
             crate::dialect::DbInner::Sqlite(pool) => hydrate_with__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, pins, window, max_alerts).await,
         }
     }
 
-    async fn hydrate_with__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        pins: &EvidencePinSet,
-        window: Duration,
-        max_alerts: usize,
-    ) -> Result<HydrationReport, sqlx::Error>
-    
-    {
-    let max_alerts = max_alerts.clamp(1, 10_000);
-    let since = (Utc::now() - TimeDelta::from_std(window).unwrap_or_default()).naive_utc();
-    // 多取一行用于判定「是否还有未覆盖的告警」，不伪装成完整覆盖。
-    let fetch = (max_alerts as u32).saturating_add(1);
-    let rows: Vec<(i8, serde_json::Value)> = sqlx::query_as(
-        "SELECT severity, payload FROM security_event \
-         WHERE event_type = 'alert' AND event_time >= ? \
-         ORDER BY event_time DESC LIMIT ?",
-    )
-    .bind(since)
-    .bind(fetch)
-    .fetch_all(pool)
-    .await?;
-
-    let truncated = rows.len() > max_alerts;
-    let mut grouped: Vec<(u8, Vec<Uuid>)> = Vec::new();
-    let mut scanned = 0u64;
-    for (severity, payload) in rows.into_iter().take(max_alerts) {
-        scanned += 1;
-        let ids: Vec<Uuid> = payload
-            .get("source_event_ids")
-            .and_then(|value| value.as_array())
-            .map(|list| {
-                list.iter()
-                    .take(MAX_HYDRATE_REFS_PER_ALERT)
-                    .filter_map(|item| item.as_str())
-                    .filter_map(|text| Uuid::parse_str(text).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !ids.is_empty() {
-            grouped.push((severity_weight_of(severity), ids));
-        }
-    }
-    let mut report = HydrationReport {
-        alerts_scanned: scanned,
-        references_pinned: 0,
-        truncated,
-    };
-    if grouped.is_empty() {
-        return Ok(report);
-    }
-    grouped.sort_by(|a, b| b.0.cmp(&a.0));
-    for (weight, ids) in grouped {
-        report.references_pinned += pins.pin_many_weighted(ids, weight) as u64;
-    }
-    Ok(report)
-}
-
     async fn hydrate_with__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
-        dialect: crate::dialect::Dialect,
+        _dialect: crate::dialect::Dialect,
         pins: &EvidencePinSet,
         window: Duration,
         max_alerts: usize,
@@ -513,41 +455,6 @@ mod tests {
         set.pin_many_weighted([low], 4);
         set.pin_many_weighted([high], 0);
         assert_eq!(set.snapshot_ids(2).len(), 2);
-    }
-
-    /// 真实数据补种（只读）：验证「重启后证据不再为空」这一缺口修复在真实告警上成立。
-    ///
-    /// **只执行 SELECT**，不写入、不删除。运行：
-    /// `cargo test -p aegirn-storage --lib -- --ignored hydration_restores_pins --nocapture`
-    #[tokio::test]
-    #[ignore = "reads the live database (SELECT only); run explicitly with --ignored"]
-    async fn hydration_restores_pins_from_stored_alerts() {
-        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-            return;
-        };
-        // 刻意跳过 test_support（那里会跑迁移）：本用例只读。
-        let db = crate::database::Database::connect(&url, 1, Duration::from_secs(5))
-            .await
-            .expect("connect");
-        let pins = EvidencePinSet::default();
-        let report = hydrate_with(&db, &pins, Duration::from_secs(48 * 3600), 500)
-            .await
-            .expect("hydrate");
-        eprintln!(
-            "hydration: alerts_scanned={} references_pinned={} truncated={} pinned_now={}",
-            report.alerts_scanned,
-            report.references_pinned,
-            report.truncated,
-            pins.len()
-        );
-        assert!(report.alerts_scanned > 0, "真实库应存在近期告警");
-        assert_eq!(
-            pins.len(),
-            report.references_pinned as usize,
-            "固定条目数必须等于新增数（无重复、无虚报）"
-        );
-        db.close().await;
     }
 
     #[test]

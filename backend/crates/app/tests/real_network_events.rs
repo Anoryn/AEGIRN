@@ -110,7 +110,7 @@ async fn loopback_three_rounds() -> (u16, u16) {
 }
 
 /// 阶段 3 / M3-A：真实网络连接端到端验收——`Kernel-Network` ETW → 采集器（connid 归并、
-/// 进程归因）→ 标准化 → 流水线 → WAL → MySQL。
+/// 进程归因）→ 标准化 → 流水线 → WAL → SQLite。
 ///
 /// 覆盖：真实 TCP 回环连接（固定源端口 + 固定监听端口，三次连接共享同一五元组）；
 /// 同五元组多次连接不得合并（各自独立 `event_id`）；`protocol=tcp`、`connid` 落库；
@@ -121,7 +121,7 @@ async fn loopback_three_rounds() -> (u16, u16) {
 /// 远端端口必须是真实监听端口。
 
 /// 阶段 3 / M3-A：真实网络连接端到端验收——`Kernel-Network` ETW → 采集器（connid 归并、
-/// 进程归因）→ 标准化 → 流水线 → WAL → MySQL。
+/// 进程归因）→ 标准化 → 流水线 → WAL → SQLite。
 ///
 /// 覆盖：真实 TCP 回环连接（固定源端口 + 固定监听端口，三次连接共享同一五元组）；
 /// 同五元组多次连接不得合并（各自独立 `event_id`）；`protocol=tcp`、`connid` 落库；
@@ -131,7 +131,7 @@ async fn loopback_three_rounds() -> (u16, u16) {
 /// 末尾固定了**地址/端口字节序**验收：回环连接的地址必须是 `127.0.0.1`、
 /// 远端端口必须是真实监听端口。
 #[tokio::test]
-async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
+async fn real_network_connections_reach_wal_sqlite_with_distinct_event_ids() {
     let _gate = HOT_PATH_TEST_GATE.lock().await;
     use aegirn_collector_core::{
         NetworkEventNormalizer, NetworkPipelineEventSink, PipelineEventSink,
@@ -141,10 +141,6 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
     use aegirn_event_model::NetworkPayload;
     use aegirn_storage::repositories::{EventOrder, EventWindow, NetworkEventFilter};
 
-    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-        return;
-    };
     /// 通过既有仓储查询到的网络事件（摘要 + 详情载荷 + 原始 JSON）。
     #[derive(Debug)]
     struct Captured {
@@ -259,7 +255,7 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
     // 保持默认：不订阅高频 TCP SEND/RECV（占事件量 ~88%）。
     config.network_collector.include_send_recv = false;
 
-    let db = Database::connect(&url, 4, Duration::from_secs(5))
+    let db = Database::connect_sqlite(&temp.path().join("events.db"), 5_000)
         .await
         .unwrap();
     aegirn_storage::run_migrations(&db).await.expect("schema");
@@ -505,7 +501,7 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
             .batch_writer
             .as_ref()
             .is_some_and(|writer| writer.event_persisted >= 1),
-        "MySQL 批量写入应已提交事件"
+        "SQLite 批量写入应已提交事件"
     );
 
     // 6) 采集指标：用审计恒等式核对，不断言"丢弃为零"。
@@ -579,9 +575,9 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
 /// 3 条 `connect` 事件且 `event_id` 互不相同；`protocol=tcp`、方向为出方向；
 /// 开启 SEND/RECV 后 `completeness` 不再声称 `bytes` 缺失（字节数可得）。
 ///
-/// 说明：本用例用**真实 ETW + 真实解码/标准化**，但下游接到计数 sink 而不是 MySQL，
+/// 说明：本用例用**真实 ETW + 真实解码/标准化**，但下游接到计数 sink 而不是 SQLite，
 /// 原因有二：① 它验证的是"连接建立是否被解码"，持久化链路由
-/// `real_network_connections_reach_wal_mysql_with_distinct_event_ids` 覆盖；
+/// `real_network_connections_reach_wal_sqlite_with_distinct_event_ids` 覆盖；
 /// ② 开启 SEND/RECV 会把整机 ~88% 的 TCP 事件灌进全局流水线，与并行的 M2 文件用例
 /// 抢容量（实测可致其 `pipeline_dropped` 暴涨而假失败）。采集链路没有任何 mock。
 
@@ -591,9 +587,9 @@ async fn real_network_connections_reach_wal_mysql_with_distinct_event_ids() {
 /// 3 条 `connect` 事件且 `event_id` 互不相同；`protocol=tcp`、方向为出方向；
 /// 开启 SEND/RECV 后 `completeness` 不再声称 `bytes` 缺失（字节数可得）。
 ///
-/// 说明：本用例用**真实 ETW + 真实解码/标准化**，但下游接到计数 sink 而不是 MySQL，
+/// 说明：本用例用**真实 ETW + 真实解码/标准化**，但下游接到计数 sink 而不是 SQLite，
 /// 原因有二：① 它验证的是"连接建立是否被解码"，持久化链路由
-/// `real_network_connections_reach_wal_mysql_with_distinct_event_ids` 覆盖；
+/// `real_network_connections_reach_wal_sqlite_with_distinct_event_ids` 覆盖；
 /// ② 开启 SEND/RECV 会把整机 ~88% 的 TCP 事件灌进全局流水线，与并行的 M2 文件用例
 /// 抢容量（实测可致其 `pipeline_dropped` 暴涨而假失败）。采集链路没有任何 mock。
 #[tokio::test]
@@ -775,10 +771,6 @@ async fn real_network_default_config_must_capture_connect_events() {
     use aegirn_event_model::NetworkPayload;
     use aegirn_storage::repositories::{EventOrder, EventWindow, NetworkEventFilter};
 
-    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-        return;
-    };
     async fn connect_count(
         db: &Database,
         device: DeviceId,
@@ -844,7 +836,7 @@ async fn real_network_default_config_must_capture_connect_events() {
     config.network_collector.enabled = true;
     config.network_collector.include_send_recv = false;
 
-    let db = Database::connect(&url, 4, Duration::from_secs(5))
+    let db = Database::connect_sqlite(&temp.path().join("events.db"), 5_000)
         .await
         .unwrap();
     aegirn_storage::run_migrations(&db).await.expect("schema");

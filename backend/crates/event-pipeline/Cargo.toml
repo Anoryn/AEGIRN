@@ -22,8 +22,6 @@ sha2.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
-# P3 真实数据回放探针（只读 SELECT）：需要直连数据库读取历史告警行。
-sqlx.workspace = true
 
 # M4-F 探针需要读取自身 CPU 时间与峰值工作集，用于场景间资源占用对比。
 [target.'cfg(windows)'.dev-dependencies]

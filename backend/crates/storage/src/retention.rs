@@ -14,6 +14,8 @@
 //! 三态；Protect 态下批量写入只保留重要数据行。技术限制：MySQL 无库级硬配额，
 //! 此处上限是**应用层写入保护**（可验证），不等同数据库层硬上限（binlog/undo 不受控）。
 
+#![allow(non_snake_case)]
+
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -753,47 +755,14 @@ async fn delete_one_batch(
 ) -> Result<u64, String>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => delete_one_batch__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, table, filter_sql, cutoff, limit, exemptions).await,
             crate::dialect::DbInner::Sqlite(pool) => delete_one_batch__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, table, filter_sql, cutoff, limit, exemptions).await,
         }
     }
 
-    async fn delete_one_batch__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        table: &str,
-        filter_sql: &str,
-        cutoff: DateTime<Utc>,
-        limit: u32,
-        exemptions: &[Uuid],
-    ) -> Result<u64, String>
-    
-    {
-    let time_col = time_column(table);
-    // 单表 DELETE + LIMIT；filter_sql 与表名均为内部常量，不接受外部输入。
-    let mut sql = format!("DELETE FROM {table} WHERE {time_col} < ? AND {filter_sql}");
-    if !exemptions.is_empty() {
-        // 证据豁免：占位符数量由 `exemptions.len()` 控制（有硬上限），值始终绑定。
-        let placeholders = vec!["?"; exemptions.len()].join(",");
-        sql.push_str(&format!(" AND event_id NOT IN ({placeholders})"));
-    }
-    sql.push_str(&format!(" LIMIT {limit}"));
-    let mut query = sqlx::query(&sql).bind(cutoff);
-    for id in exemptions {
-        query = query.bind(id.to_string());
-    }
-    let result = query
-        .execute(pool)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(result.rows_affected())
-}
-
     async fn delete_one_batch__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
-        dialect: crate::dialect::Dialect,
+        _dialect: crate::dialect::Dialect,
         table: &str,
         filter_sql: &str,
         cutoff: DateTime<Utc>,

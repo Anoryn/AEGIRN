@@ -53,10 +53,6 @@ async fn real_file_read_write_events_resolve_paths_by_association() {
     use aegirn_event_model::FilePayload;
     use aegirn_storage::repositories::{EventOrder, EventWindow, FileEventFilter};
 
-    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-        return;
-    };
 
     #[derive(Debug)]
     struct Captured {
@@ -152,7 +148,7 @@ async fn real_file_read_write_events_resolve_paths_by_association() {
     config.file_collector.enabled = true;
     config.file_collector.include_read_write = true;
 
-    let db = Database::connect(&url, 4, Duration::from_secs(5))
+    let db = Database::connect_sqlite(&temp.path().join("events.db"), 5_000)
         .await
         .unwrap();
     aegirn_storage::run_migrations(&db).await.expect("schema");

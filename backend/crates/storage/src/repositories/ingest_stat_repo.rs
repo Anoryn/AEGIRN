@@ -1,3 +1,5 @@
+#![allow(non_snake_case)]
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use aegirn_app_common::{DeviceId, AEGIRNResult};
@@ -23,41 +25,14 @@ impl IngestStatRepository {
     pub async fn record(db: &Database, stat: &IngestStat) -> AEGIRNResult<()>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => Self::record__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, stat).await,
             crate::dialect::DbInner::Sqlite(pool) => Self::record__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, stat).await,
         }
     }
 
-    async fn record__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        stat: &IngestStat,
-    ) -> AEGIRNResult<()>
-    
-    {
-        sqlx::query(
-            "INSERT INTO system_ingest_stat \
-             (bucket_start, device_id, received, filtered, deduped, dropped, persisted) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(stat.bucket_start)
-        .bind(stat.device_id.as_uuid())
-        .bind(stat.received as i64)
-        .bind(stat.filtered as i64)
-        .bind(stat.deduped as i64)
-        .bind(stat.dropped as i64)
-        .bind(stat.persisted as i64)
-        .execute(pool)
-        .await
-        .map_err(|e| aegirn_app_common::AEGIRNError::Database(format!("ingest stat failed: {}", e)))?;
-        Ok(())
-    }
-
     async fn record__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
-        dialect: crate::dialect::Dialect,
+        _dialect: crate::dialect::Dialect,
         stat: &IngestStat,
     ) -> AEGIRNResult<()>
     
@@ -87,38 +62,14 @@ impl IngestStatRepository {
     ) -> AEGIRNResult<Vec<IngestRow>>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => Self::recent__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, device_id, limit).await,
             crate::dialect::DbInner::Sqlite(pool) => Self::recent__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, device_id, limit).await,
         }
     }
 
-    async fn recent__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        device_id: DeviceId,
-        limit: i64,
-    ) -> AEGIRNResult<Vec<IngestRow>>
-    
-    {
-        let rows = sqlx::query_as::<_, IngestRow>(
-            "SELECT stat_id, bucket_start, received, filtered, deduped, dropped, persisted \
-             FROM system_ingest_stat WHERE device_id = ? ORDER BY bucket_start DESC LIMIT ?",
-        )
-        .bind(device_id.as_uuid())
-        .bind(limit.clamp(1, 1000))
-        .fetch_all(pool)
-        .await
-        .map_err(|e| {
-            aegirn_app_common::AEGIRNError::Database(format!("ingest stat query failed: {}", e))
-        })?;
-        Ok(rows)
-    }
-
     async fn recent__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
-        dialect: crate::dialect::Dialect,
+        _dialect: crate::dialect::Dialect,
         device_id: DeviceId,
         limit: i64,
     ) -> AEGIRNResult<Vec<IngestRow>>

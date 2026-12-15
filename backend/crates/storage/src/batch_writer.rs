@@ -3,6 +3,8 @@
 //! 只有本模块（storage crate）执行数据库写入。提供事务、幂等插入、
 //! 指数退避重试与连接池健康检查。
 
+#![allow(non_snake_case)]
+
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -10,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{MySql, Sqlite, Transaction};
+use sqlx::{Sqlite, Transaction};
 use tracing::{debug, warn};
 use aegirn_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
@@ -425,66 +427,14 @@ impl BatchWriter {
     async fn write_once(&self, db: &Database, events: &[UnifiedEvent]) -> AEGIRNResult<(u64, u64)>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => Self::write_once__impl_mysql(self, db, pool, crate::dialect::Dialect::MYSQL, events).await,
             crate::dialect::DbInner::Sqlite(pool) => Self::write_once__impl_sqlite(self, db, pool, crate::dialect::Dialect::SQLITE, events).await,
         }
-    }
-
-    async fn write_once__impl_mysql(
-        &self,
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        events: &[UnifiedEvent],
-    ) -> AEGIRNResult<(u64, u64)>
-    
-    {
-        let mut tx: Transaction<'_, MySql> = db.begin_mysql().await?;
-
-        // INSERT IGNORE：主键冲突时跳过（幂等），rows_affected 精确等于新增行数。
-        let mut builder: crate::dialect::DialectQueryBuilder<MySql> = crate::dialect::DialectQueryBuilder::<MySql>::new(dialect, 
-            "INSERT IGNORE INTO security_event (event_id, device_id, event_type, event_time, ingest_time, source, process_instance_id, severity, correlation_id, schema_version, payload, dedup_key) ",
-        );
-        builder.push_values(events, |mut b, event| {
-            b.push_bind(event.event_id.to_string())
-                .push_bind(event.device_id.to_string())
-                .push_bind(event.event_type.as_str())
-                .push_bind(event.event_time)
-                .push_bind(event.ingest_time)
-                .push_bind(event.source.clone())
-                .push_bind(event.process_instance_id.map(|v| v.to_string()))
-                .push_bind(event.severity as i8)
-                .push_bind(event.correlation_id.map(|v| v.to_string()))
-                .push_bind(event.schema_version as i16)
-                .push_bind(event.payload.clone())
-                .push_bind(event.dedup_key.clone());
-        });
-        let query = builder.build_query();
-        let affected = query
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AEGIRNError::Database(format!("batch insert failed: {}", e)))?
-            .rows_affected();
-
-        tx.commit()
-            .await
-            .map_err(|e| AEGIRNError::Database(format!("commit failed: {}", e)))?;
-
-        // INSERT IGNORE 下 rows_affected = 实际插入行数；
-        // 差值即为被幂等跳过的重复事件数。
-        let duplicates = events.len() as u64 - affected;
-        debug!(
-            inserted = affected,
-            duplicates = duplicates,
-            "batch committed"
-        );
-        Ok((affected, duplicates))
     }
 
     async fn write_once__impl_sqlite(
         &self,
         db: &Database,
-        pool: &sqlx::SqlitePool,
+        _pool: &sqlx::SqlitePool,
         dialect: crate::dialect::Dialect,
         events: &[UnifiedEvent],
     ) -> AEGIRNResult<(u64, u64)>
@@ -574,10 +524,8 @@ mod tests {
         use aegirn_app_common::{CorrelationId, DeviceId, InstanceId};
         use aegirn_event_model::{EventType, Severity};
 
-        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-            return;
-        };
-        let db = crate::test_support::connect(&url, 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("events.db")).await;
         let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
         let mut event = UnifiedEvent::new(
             DeviceId::new(),
@@ -594,7 +542,11 @@ mod tests {
         writer.write_batch(&db, &[event.clone()]).await.unwrap();
         let stored: (String, String, String) = sqlx::query_as(
             "SELECT device_id, process_instance_id, correlation_id FROM security_event WHERE event_id = ?",
-        ).bind(event.event_id.to_string()).fetch_one(db.pool()).await.unwrap();
+        )
+        .bind(event.event_id.to_string())
+        .fetch_one(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
         assert_eq!(
             stored,
             (
@@ -696,83 +648,5 @@ mod tests {
         assert_eq!(dropped, 0);
         assert_eq!(kept.len(), 3);
         let _ = pin_alert_evidence(&batch, &pins);
-    }
-
-    /// M4-A 审计取证（非回归、默认忽略）：单事件事务 vs 批量事务的真实吞吐。
-    ///
-    /// 现场链路 `BatchSink::commit_received` 每事件一次 `write_batch(&[event])`，
-    /// 即每事件一个 MySQL 事务。本探针在同一库上测两种写法的实际耗时，
-    /// 为 M4-C「统一持久化调度」提供可复现的量化依据。
-    ///
-    /// 运行：`cargo test -p aegirn-storage --lib -- --ignored m4_a_probe --nocapture`
-    ///
-    /// 测试数据：全部探针行 `source = 'm4.probe'`，结束前删除并复核归零。
-    #[tokio::test]
-    #[ignore = "measurement probe; run explicitly with --ignored --nocapture"]
-    async fn m4_a_probe_single_row_vs_batch_transaction_throughput() {
-        use aegirn_app_common::DeviceId;
-        use aegirn_event_model::{EventType, Severity};
-
-        const MARKER: &str = "m4.probe";
-        const TOTAL: u64 = 1_000;
-        const BATCH: usize = 500;
-
-        let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-            eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-            return;
-        };
-        let db = crate::test_support::connect(&url, 4).await;
-        let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
-        let probe = |seq: u64| {
-            let mut event = UnifiedEvent::new(
-                DeviceId::new(),
-                EventType::File,
-                Utc::now(),
-                MARKER,
-                Severity::Info,
-                serde_json::json!({ "seq": seq }),
-            );
-            event.dedup_key = Some(format!("m4probe:{seq}"));
-            event
-        };
-        let cleanup = || async {
-            let _ = sqlx::query("DELETE FROM security_event WHERE source = ?")
-                .bind(MARKER)
-                .execute(db.pool())
-                .await;
-            let (left,): (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM security_event WHERE source = ?")
-                    .bind(MARKER)
-                    .fetch_one(db.pool())
-                    .await
-                    .unwrap();
-            left
-        };
-        assert_eq!(cleanup().await, 0, "probe marker must start clean");
-
-        let started = Instant::now();
-        for seq in 0..TOTAL {
-            writer.write_batch(&db, &[probe(seq)]).await.unwrap();
-        }
-        let per_event = started.elapsed();
-
-        let batch: Vec<UnifiedEvent> = (TOTAL..TOTAL * 2).map(probe).collect();
-        let started = Instant::now();
-        for chunk in batch.chunks(BATCH) {
-            writer.write_batch(&db, chunk).await.unwrap();
-        }
-        let batched = started.elapsed();
-
-        eprintln!(
-            "M4-A mysql probe: per_event {} ms ({:.0} ev/s), batch {} ms ({:.0} ev/s), speedup {:.1}x",
-            per_event.as_millis(),
-            TOTAL as f64 / per_event.as_secs_f64(),
-            batched.as_millis(),
-            TOTAL as f64 / batched.as_secs_f64(),
-            per_event.as_secs_f64() / batched.as_secs_f64().max(f64::EPSILON)
-        );
-
-        assert_eq!(cleanup().await, 0, "probe rows must be removed");
-        db.close().await;
     }
 }

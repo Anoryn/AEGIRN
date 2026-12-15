@@ -6,9 +6,11 @@
 //!
 //! 不新增表、不新增索引、不新增迁移、不依赖上层 crate、不返回命令行明文与流量字节数。
 
+#![allow(non_snake_case)]
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, MySql, QueryBuilder, Sqlite};
+use sqlx::{FromRow, Sqlite};
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 use uuid::Uuid;
 
@@ -110,35 +112,12 @@ pub async fn alert_breakdown(
 ) -> AEGIRNResult<Vec<AlertSeverityCount>>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => alert_breakdown__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, start, end).await,
             crate::dialect::DbInner::Sqlite(pool) => alert_breakdown__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, start, end).await,
         }
     }
 
-    async fn alert_breakdown__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> AEGIRNResult<Vec<AlertSeverityCount>>
-    
-    {
-    check_window(start, end)?;
-    sqlx::query_as::<_, AlertSeverityCount>(
-        "SELECT /*+ MAX_EXECUTION_TIME(3000) */ severity, COUNT(*) AS cnt FROM security_event \
-         WHERE event_type = 'alert' AND event_time >= ? AND event_time < ? \
-         GROUP BY severity ORDER BY severity",
-    )
-    .bind(start)
-    .bind(end)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| AEGIRNError::Database(format!("alert breakdown failed: {error}").into()))
-}
-
     async fn alert_breakdown__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
         dialect: crate::dialect::Dialect,
         start: DateTime<Utc>,
@@ -166,34 +145,12 @@ pub async fn alert_count(
 ) -> AEGIRNResult<i64>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => alert_count__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, start, end).await,
             crate::dialect::DbInner::Sqlite(pool) => alert_count__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, start, end).await,
         }
     }
 
-    async fn alert_count__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> AEGIRNResult<i64>
-    
-    {
-    check_window(start, end)?;
-    sqlx::query_scalar::<_, i64>(
-        "SELECT /*+ MAX_EXECUTION_TIME(3000) */ COUNT(*) FROM security_event \
-         WHERE event_type = 'alert' AND event_time >= ? AND event_time < ?",
-    )
-    .bind(start)
-    .bind(end)
-    .fetch_one(pool)
-    .await
-    .map_err(|error| AEGIRNError::Database(format!("alert count failed: {error}").into()))
-}
-
     async fn alert_count__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
         dialect: crate::dialect::Dialect,
         start: DateTime<Utc>,
@@ -278,37 +235,6 @@ const PROCESS_AGGREGATE_COLUMNS: &str =
          THEN 1 ELSE 0 END) AS command_line_available, \
      MAX(CAST(JSON_EXTRACT(payload, '$.completeness') AS CHAR CHARACTER SET utf8mb4)) AS completeness_json";
 
-fn push_process_having(query: &mut crate::dialect::DialectQueryBuilder<MySql>, filter: &ProcessFilter) {
-    if let Some(pid) = filter.pid {
-        query.push(" AND pid = ").push_bind(i64::from(pid));
-    }
-    if let Some(name) = filter.process_name.as_deref() {
-        query
-            .push(" AND LOWER(process_name) LIKE LOWER(")
-            .push_bind(format!("%{}%", escape_like(name)))
-            .push(")");
-    }
-    match filter.status {
-        Some(ProcessStatus::Exited) => {
-            query.push(" AND exit_time IS NOT NULL");
-        }
-        Some(ProcessStatus::Running) => {
-            query.push(" AND exit_time IS NULL");
-        }
-        None => {}
-    }
-    if let Some((time, id)) = filter.after {
-        query
-            .push(" AND (last_event_time < ")
-            .push_bind(time)
-            .push(" OR (last_event_time = ")
-            .push_bind(time)
-            .push(" AND instance_id < ")
-            .push_bind(id.to_string())
-            .push("))");
-    }
-}
-
 fn push_process_having_sqlite(query: &mut crate::dialect::DialectQueryBuilder<Sqlite>, filter: &ProcessFilter) {
     if let Some(pid) = filter.pid {
         query.push(" AND pid = ").push_bind(i64::from(pid));
@@ -348,45 +274,12 @@ pub async fn processes_page(
 ) -> AEGIRNResult<Vec<ProcessInstanceRow>>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => processes_page__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, filter).await,
             crate::dialect::DbInner::Sqlite(pool) => processes_page__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, filter).await,
         }
     }
 
-    async fn processes_page__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        filter: &ProcessFilter,
-    ) -> AEGIRNResult<Vec<ProcessInstanceRow>>
-    
-    {
-    filter.validate()?;
-    let mut query = crate::dialect::DialectQueryBuilder::<MySql>::new(dialect, "SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
-    query
-        .push(PROCESS_AGGREGATE_COLUMNS)
-        .push(
-            " FROM security_event WHERE event_type = 'process' \
-               AND process_instance_id IS NOT NULL \
-               AND event_time >= ",
-        )
-        .push_bind(filter.start)
-        .push(" AND event_time < ")
-        .push_bind(filter.end)
-        .push(" GROUP BY process_instance_id HAVING 1 = 1");
-    push_process_having(&mut query, filter);
-    query
-        .push(" ORDER BY last_event_time DESC, instance_id DESC LIMIT ")
-        .push_bind(u32::from(filter.limit) + 1);
-    query
-        .build_query_as()
-        .fetch_all(pool)
-        .await
-        .map_err(|error| AEGIRNError::Database(format!("process list failed: {error}").into()))
-}
-
     async fn processes_page__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
         dialect: crate::dialect::Dialect,
         filter: &ProcessFilter,
@@ -426,44 +319,12 @@ pub async fn process_instance(
 ) -> AEGIRNResult<Option<ProcessInstanceRow>>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => process_instance__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, instance_id, start, end).await,
             crate::dialect::DbInner::Sqlite(pool) => process_instance__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, instance_id, start, end).await,
         }
     }
 
-    async fn process_instance__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        instance_id: Uuid,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> AEGIRNResult<Option<ProcessInstanceRow>>
-    
-    {
-    check_window(start, end)?;
-    let mut query = crate::dialect::DialectQueryBuilder::<MySql>::new(dialect, "SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
-    query
-        .push(PROCESS_AGGREGATE_COLUMNS)
-        .push(
-            " FROM security_event WHERE event_type = 'process' \
-               AND process_instance_id = ",
-        )
-        .push_bind(instance_id.to_string())
-        .push(" AND event_time >= ")
-        .push_bind(start)
-        .push(" AND event_time < ")
-        .push_bind(end)
-        .push(" GROUP BY process_instance_id");
-    query
-        .build_query_as()
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| AEGIRNError::Database(format!("process detail failed: {error}").into()))
-}
-
     async fn process_instance__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
         dialect: crate::dialect::Dialect,
         instance_id: Uuid,
@@ -510,39 +371,12 @@ pub async fn process_timeline(
 ) -> AEGIRNResult<Vec<ProcessTimelineRow>>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => process_timeline__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, instance_id, start, end).await,
             crate::dialect::DbInner::Sqlite(pool) => process_timeline__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, instance_id, start, end).await,
         }
     }
 
-    async fn process_timeline__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        instance_id: Uuid,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> AEGIRNResult<Vec<ProcessTimelineRow>>
-    
-    {
-    check_window(start, end)?;
-    sqlx::query_as::<_, ProcessTimelineRow>(
-        "SELECT event_id, event_time, \
-         CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.action')) AS CHAR CHARACTER SET utf8mb4) AS action, source \
-         FROM security_event WHERE event_type = 'process' AND process_instance_id = ? \
-         AND event_time >= ? AND event_time < ? \
-         ORDER BY event_time ASC, event_id ASC LIMIT 100",
-    )
-    .bind(instance_id.to_string())
-    .bind(start)
-    .bind(end)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| AEGIRNError::Database(format!("process timeline failed: {error}").into()))
-}
-
     async fn process_timeline__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
         dialect: crate::dialect::Dialect,
         instance_id: Uuid,
@@ -639,77 +473,12 @@ pub async fn network_events_page(
 ) -> AEGIRNResult<Vec<NetworkEventRow>>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => network_events_page__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, filter).await,
             crate::dialect::DbInner::Sqlite(pool) => network_events_page__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, filter).await,
         }
     }
 
-    async fn network_events_page__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        filter: &NetworkRowFilter,
-    ) -> AEGIRNResult<Vec<NetworkEventRow>>
-    
-    {
-    filter.validate()?;
-    let mut query = crate::dialect::DialectQueryBuilder::<MySql>::new(dialect, "SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
-    query
-        .push(NETWORK_COLUMNS)
-        .push(" FROM security_event WHERE event_type = 'network' AND event_time >= ")
-        .push_bind(filter.start)
-        .push(" AND event_time < ")
-        .push_bind(filter.end);
-    if let Some(protocol) = filter.protocol.as_deref() {
-        query
-            .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.protocol'))) = LOWER(")
-            .push_bind(protocol.to_string())
-            .push(")");
-    }
-    if let Some(address) = filter.local_address.as_deref() {
-        query
-            .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.local_addr'))) = LOWER(")
-            .push_bind(address.to_string())
-            .push(")");
-    }
-    if let Some(address) = filter.remote_address.as_deref() {
-        query
-            .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_addr'))) = LOWER(")
-            .push_bind(address.to_string())
-            .push(")");
-    }
-    if let Some(port) = filter.remote_port {
-        query
-            .push(" AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_port')), '') = ")
-            .push_bind(port.to_string());
-    }
-    if let Some(pid) = filter.pid {
-        query
-            .push(" AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') = ")
-            .push_bind(pid.to_string());
-    }
-    if let Some((time, id)) = filter.after {
-        query
-            .push(" AND (event_time < ")
-            .push_bind(time)
-            .push(" OR (event_time = ")
-            .push_bind(time)
-            .push(" AND event_id < ")
-            .push_bind(id.to_string())
-            .push("))");
-    }
-    query
-        .push(" ORDER BY event_time DESC, event_id DESC LIMIT ")
-        .push_bind(u32::from(filter.limit) + 1);
-    query
-        .build_query_as()
-        .fetch_all(pool)
-        .await
-        .map_err(|error| AEGIRNError::Database(format!("network events failed: {error}").into()))
-}
-
     async fn network_events_page__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
         dialect: crate::dialect::Dialect,
         filter: &NetworkRowFilter,
@@ -793,39 +562,12 @@ async fn grouped(
 ) -> AEGIRNResult<Vec<NamedCountRow>>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => grouped__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, event_type, field, start, end).await,
             crate::dialect::DbInner::Sqlite(pool) => grouped__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, event_type, field, start, end).await,
         }
     }
 
-    async fn grouped__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        event_type: &'static str,
-    field: &'static str,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> AEGIRNResult<Vec<NamedCountRow>>
-    
-    {
-    check_window(start, end)?;
-    sqlx::query_as::<_, NamedCountRow>(&format!(
-        "SELECT CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.{field}')), '') AS CHAR CHARACTER SET utf8mb4) AS name, \
-         COUNT(*) AS cnt FROM security_event \
-         WHERE event_type = ? AND event_time >= ? AND event_time < ? \
-         GROUP BY name ORDER BY cnt DESC, name ASC LIMIT {MAX_TOP_N}"
-    ))
-    .bind(event_type)
-    .bind(start)
-    .bind(end)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| AEGIRNError::Database(format!("grouped stats failed: {error}").into()))
-}
-
     async fn grouped__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
         dialect: crate::dialect::Dialect,
         event_type: &'static str,
@@ -858,15 +600,6 @@ async fn hourly_trend(
 ) -> AEGIRNResult<Vec<TrendRow>> {
     check_window(start, end)?;
     match db.inner() {
-        crate::dialect::DbInner::MySql(pool) => {
-            sqlx::query_as::<_, TrendRow>(&format!(
-                "SELECT DATE_FORMAT(event_time, '%Y-%m-%dT%H:00:00.000000Z') AS bucket, \
-                 COUNT(*) AS cnt FROM security_event \
-                 WHERE event_type = ? AND event_time >= ? AND event_time < ? \
-                 GROUP BY bucket ORDER BY bucket ASC LIMIT {MAX_TREND_BUCKETS}"
-            ))
-            .bind(event_type).bind(start).bind(end).fetch_all(pool).await
-        }
         crate::dialect::DbInner::Sqlite(pool) => {
             sqlx::query_as::<_, TrendRow>(&format!(
                 "SELECT strftime('%Y-%m-%dT%H:00:00.000Z', event_time) AS bucket, \
@@ -887,36 +620,14 @@ pub async fn network_count(
 ) -> AEGIRNResult<i64>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => network_count__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, start, end).await,
             crate::dialect::DbInner::Sqlite(pool) => network_count__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, start, end).await,
         }
     }
 
-    async fn network_count__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> AEGIRNResult<i64>
-    
-    {
-    check_window(start, end)?;
-    sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM security_event WHERE event_type = 'network' \
-         AND event_time >= ? AND event_time < ?",
-    )
-    .bind(start)
-    .bind(end)
-    .fetch_one(pool)
-    .await
-    .map_err(|error| AEGIRNError::Database(format!("network count failed: {error}").into()))
-}
-
     async fn network_count__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
-        dialect: crate::dialect::Dialect,
+        _dialect: crate::dialect::Dialect,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> AEGIRNResult<i64>
@@ -1047,75 +758,12 @@ pub(super) const DNS_COLUMNS: &str =
 pub async fn dns_events_page(db: &Database, filter: &DnsRowFilter) -> AEGIRNResult<Vec<DnsEventRow>>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => dns_events_page__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, filter).await,
             crate::dialect::DbInner::Sqlite(pool) => dns_events_page__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, filter).await,
         }
     }
 
-    async fn dns_events_page__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        filter: &DnsRowFilter,
-    ) -> AEGIRNResult<Vec<DnsEventRow>>
-    
-    {
-    filter.validate()?;
-    let mut query = crate::dialect::DialectQueryBuilder::<MySql>::new(dialect, "SELECT /*+ MAX_EXECUTION_TIME(8000) */ ");
-    query
-        .push(DNS_COLUMNS)
-        .push(" FROM security_event WHERE event_type = 'dns' AND event_time >= ")
-        .push_bind(filter.start)
-        .push(" AND event_time < ")
-        .push_bind(filter.end);
-    if let Some(name) = filter.query_name.as_deref() {
-        let name = name.strip_suffix('.').unwrap_or(name);
-        query
-            .push(" AND (LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name'))) = LOWER(")
-            .push_bind(name.to_string())
-            .push(") OR LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name'))) LIKE LOWER(")
-            .push_bind(format!("%.{}", escape_like(name)))
-            .push("))");
-    }
-    if let Some(query_type) = filter.query_type.as_deref() {
-        query
-            .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_type'))) = LOWER(")
-            .push_bind(query_type.to_string())
-            .push(")");
-    }
-    if let Some(status) = filter.query_status.as_deref() {
-        query
-            .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_status'))) = LOWER(")
-            .push_bind(status.to_string())
-            .push(")");
-    }
-    if let Some(pid) = filter.pid {
-        query
-            .push(" AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') = ")
-            .push_bind(pid.to_string());
-    }
-    if let Some((time, id)) = filter.after {
-        query
-            .push(" AND (event_time < ")
-            .push_bind(time)
-            .push(" OR (event_time = ")
-            .push_bind(time)
-            .push(" AND event_id < ")
-            .push_bind(id.to_string())
-            .push("))");
-    }
-    query
-        .push(" ORDER BY event_time DESC, event_id DESC LIMIT ")
-        .push_bind(u32::from(filter.limit) + 1);
-    query
-        .build_query_as()
-        .fetch_all(pool)
-        .await
-        .map_err(|error| AEGIRNError::Database(format!("dns events failed: {error}").into()))
-}
-
     async fn dns_events_page__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
         dialect: crate::dialect::Dialect,
         filter: &DnsRowFilter,
@@ -1179,36 +827,14 @@ pub async fn dns_events_page(db: &Database, filter: &DnsRowFilter) -> AEGIRNResu
 pub async fn dns_count(db: &Database, start: DateTime<Utc>, end: DateTime<Utc>) -> AEGIRNResult<i64>
     {
         match db.inner() {
-            crate::dialect::DbInner::MySql(pool) => dns_count__impl_mysql(db, pool, crate::dialect::Dialect::MYSQL, start, end).await,
             crate::dialect::DbInner::Sqlite(pool) => dns_count__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, start, end).await,
         }
     }
 
-    async fn dns_count__impl_mysql(
-        db: &Database,
-        pool: &sqlx::MySqlPool,
-        dialect: crate::dialect::Dialect,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> AEGIRNResult<i64>
-    
-    {
-    check_window(start, end)?;
-    sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM security_event WHERE event_type = 'dns' \
-         AND event_time >= ? AND event_time < ?",
-    )
-    .bind(start)
-    .bind(end)
-    .fetch_one(pool)
-    .await
-    .map_err(|error| AEGIRNError::Database(format!("dns count failed: {error}").into()))
-}
-
     async fn dns_count__impl_sqlite(
-        db: &Database,
+        _db: &Database,
         pool: &sqlx::SqlitePool,
-        dialect: crate::dialect::Dialect,
+        _dialect: crate::dialect::Dialect,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> AEGIRNResult<i64>

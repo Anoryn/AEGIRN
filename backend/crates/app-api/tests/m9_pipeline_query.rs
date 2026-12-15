@@ -1,6 +1,6 @@
-//! M9 端到端集成测试：真实流水线写入 MySQL，再通过 HTTP 查询接口读取。
+//! M9 端到端集成测试：真实流水线写入 SQLite，再通过 HTTP 查询接口读取。
 //!
-//! 需要真实 MySQL 8.4，通过 `AEGIRN_M9_DATABASE_URL` 启用；未设置时自动跳过。
+//! 使用隔离的临时数据库。
 
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -45,16 +45,13 @@ fn micros(time: DateTime<Utc>) -> DateTime<Utc> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipeline_events_are_queryable_through_the_api() {
-    let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
-        eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
-        return;
-    };
-    let db = Database::connect(&url, 8, Duration::from_secs(5))
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::connect_sqlite(&dir.path().join("events.db"), 5_000)
         .await
         .expect("database connection");
     aegirn_storage::run_migrations(&db).await.expect("migrations");
 
-    let wal_dir = std::env::temp_dir().join(format!("aegirn-m9-e2e-{}", uuid::Uuid::new_v4()));
+    let wal_dir = dir.path().join("wal");
     let wal_config = WalConfig {
         dir: wal_dir.clone(),
         flush: FlushPolicy::EveryRecord,
@@ -124,7 +121,7 @@ async fn pipeline_events_are_queryable_through_the_api() {
     let end = (base + TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
     let list_path = format!("/api/v1/events?start={start}&end={end}&device_id={device}");
 
-    // 等待消费者把事件经 WAL 与批写器落到 MySQL，再通过 API 读回。
+    // 等待消费者把事件经 WAL 与批写器落到 SQLite，再通过 API 读回。
     let mut items = Vec::new();
     for _ in 0..60 {
         let (status, body) = get(&router, &list_path, true).await;
@@ -136,7 +133,7 @@ async fn pipeline_events_are_queryable_through_the_api() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(items.len(), fixtures.len(), "pipeline events must reach MySQL");
+    assert_eq!(items.len(), fixtures.len(), "pipeline events must reach SQLite");
 
     // 默认按事件时间倒序，且摘要只暴露标识字段。
     assert_eq!(items[0]["event_type"], "network");

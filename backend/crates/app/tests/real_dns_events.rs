@@ -38,7 +38,7 @@ use aegirn_storage::{
 static HOT_PATH_TEST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 阶段 3 / M3-B：真实 DNS 查询端到端验收——`DNS-Client` ETW → 采集器（开始/结束配对、
-/// 进程归因）→ 标准化 → 流水线 → WAL → MySQL。
+/// 进程归因）→ 标准化 → 流水线 → WAL → SQLite。
 ///
 /// 硬性验收点：
 /// - 只查询 `localhost`（**不访问外部域名**），真实系统工具触发真实 DNS 客户端事件；
@@ -53,9 +53,9 @@ static HOT_PATH_TEST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// `timeout` 两态，`no_records`/`failure` 的映射只用"状态码出现时必须落 no_records"
 /// 的条件断言守住，未在本机触发。
 ///
-/// 需要：管理员/`LocalSystem`（ETW）+ `AEGIRN_DATABASE_URL`。缺任一条件打印 SKIP 并返回。
+/// 需要：管理员/`LocalSystem`（ETW）。权限不足打印 SKIP 并返回。
 #[tokio::test]
-async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
+async fn real_dns_queries_reach_wal_sqlite_and_recover_after_restart() {
     // 与其他真实采集用例串行：单机会话会复制整机事件洪峰。
     let _gate = HOT_PATH_TEST_GATE.lock().await;
     use std::process::{Command, Stdio};
@@ -67,10 +67,6 @@ async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
     use aegirn_event_model::DnsPayload;
     use aegirn_storage::repositories::{EventOrder, EventWindow, NetworkEventFilter};
 
-    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-        return;
-    };
 
     /// 四态口径（与 `QueryState::as_str` 一致）。
     const STATES: [&str; 4] = ["success", "no_records", "failure", "timeout"];
@@ -227,7 +223,7 @@ async fn real_dns_queries_reach_wal_mysql_and_recover_after_restart() {
     config.dns_collector.enabled = true;
     config.dns_collector.pair_timeout_ms = 1_500;
 
-    let db = Database::connect(&url, 4, Duration::from_secs(5))
+    let db = Database::connect_sqlite(&temp.path().join("events.db"), 5_000)
         .await
         .unwrap();
     aegirn_storage::run_migrations(&db).await.expect("schema");

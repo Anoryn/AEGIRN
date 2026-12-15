@@ -15,30 +15,6 @@ pub mod retention;
 pub mod trust;
 pub mod wal;
 
-/// M6-A 关联数据审计探针（仅测试构建可见，不进入生产 API 表面）。
-#[cfg(test)]
-mod audit_m6;
-
-/// M6 关联仓储的真实 MySQL 集成测试（仅测试构建可见）。
-#[cfg(test)]
-mod m6_mysql_tests;
-
-/// 保留清理的真实 MySQL 集成测试（仅测试构建可见）。
-#[cfg(test)]
-mod retention_mysql_tests;
-
-/// P0 进程生命周期持久化的真实 MySQL 集成测试（仅测试构建可见）。
-#[cfg(test)]
-mod process_lifecycle_mysql_tests;
-
-/// P1 有界进程树查询的真实 MySQL 集成测试（仅测试构建可见）。
-#[cfg(test)]
-mod process_tree_mysql_tests;
-
-/// P1.1 谱系（correlation_id）时间线的真实 MySQL 集成测试（仅测试构建可见）。
-#[cfg(test)]
-mod correlation_timeline_mysql_tests;
-
 pub use batch_writer::{BatchMetrics, BatchWriteResult, BatchWriter, BatchWriterConfig};
 pub use database::{Database, DatabaseMetrics, SchemaSize};
 pub use dead_letter::DeadLetter;
@@ -58,36 +34,17 @@ pub use retention::{
 };
 pub use wal::{FlushPolicy, WalConfig, WalError, WalStatus};
 
-/// 测试专用：保证同一进程内迁移只执行一次。
-///
-/// 单元测试并行运行，若每个用例各自建表，会与其它用例的插入竞争，
-/// 在全新数据库上表现为偶发失败。这里用 `OnceCell` 串行化建表阶段。
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::time::Duration;
+    use std::path::Path;
 
-    use tokio::sync::OnceCell;
+    use crate::Database;
 
-    use crate::database::Database;
-
-    static SCHEMA: OnceCell<()> = OnceCell::const_new();
-
-    pub(crate) async fn ensure_schema(db: &Database) {
-        SCHEMA
-            .get_or_init(|| async {
-                crate::run_migrations(db)
-                    .await
-                    .expect("test schema migrations");
-            })
-            .await;
-    }
-
-    /// 连接测试数据库并确保表结构就绪。
-    pub(crate) async fn connect(url: &str, max_connections: u32) -> Database {
-        let db = Database::connect(url, max_connections, Duration::from_secs(5))
+    pub(crate) async fn connect_sqlite(path: &Path) -> Database {
+        let db = Database::connect_sqlite(path, 5_000)
             .await
-            .expect("database connection");
-        ensure_schema(&db).await;
+            .expect("test database connection");
+        crate::run_migrations(&db).await.expect("test schema migrations");
         db
     }
 }

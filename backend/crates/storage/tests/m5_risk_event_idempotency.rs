@@ -3,8 +3,7 @@
 //! 目的：证明风险事件无需新表/新持久化路径——它作为标准 Alert 事件回流
 //! 既有 `security_event` 表，重复处理时靠确定性 event_id 幂等，不产生第二条。
 //!
-//! 硬约束：单项测试 <15 秒；真实 MySQL 通过 `AEGIRN_DATABASE_URL` 启用，
-//! 未设置则 SKIP 并如实记录；不修改任何数据库结构。
+//! 使用临时 SQLite 数据库和版本化迁移。
 
 use std::time::Duration;
 
@@ -74,20 +73,11 @@ fn risk_event(
 #[tokio::test]
 async fn risk_event_persists_via_existing_table_and_is_idempotent() {
     // 单项超时上限 15s（测试体本身应远小于此）。
-    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-        eprintln!("SKIP: AEGIRN_DATABASE_URL not set (real MySQL risk-event test)");
-        return;
-    };
-    let db = match tokio::time::timeout(
-        Duration::from_secs(10),
-        Database::connect(&url, 5, Duration::from_secs(5)),
-    )
-    .await
-    {
-        Ok(Ok(db)) => db,
-        Ok(Err(e)) => panic!("database connect failed: {e}"),
-        Err(_) => panic!("database connect exceeded 10s"),
-    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::connect_sqlite(&dir.path().join("events.db"), 5_000)
+        .await
+        .expect("database connection");
+    aegirn_storage::run_migrations(&db).await.expect("migrations");
 
     let device = DeviceId::new();
     let process = InstanceId::new();

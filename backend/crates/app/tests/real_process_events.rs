@@ -1,6 +1,6 @@
-//! 真实进程事件端到端（ETW → 采集器 → 流水线 → WAL → MySQL）集成测试。
+//! 真实进程事件端到端（ETW → 采集器 → 流水线 → WAL → SQLite）集成测试。
 //!
-//! 从 `src/monitoring.rs` 的 `#[cfg(test)] mod tests` 拆出：原实现让 9 个真实 ETW/MySQL
+//! 从 `src/monitoring.rs` 的 `#[cfg(test)] mod tests` 拆出：原实现让 9 个真实 ETW/SQLite
 //! 用例共享同一个测试二进制，`cargo test -p aegirn-app` 需要 50 秒以上；拆成独立目标后
 //! 每条命令各自成篇，互不累积。
 
@@ -39,13 +39,13 @@ use aegirn_storage::{
 /// 否则多个 ETW 会话会把整机事件复制多份、压垮共享流水线并造成假失败。
 static HOT_PATH_TEST_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// 真实进程事件端到端验收：ETW → 采集器 → 标准化 → 流水线 → WAL → MySQL，
+/// 真实进程事件端到端验收：ETW → 采集器 → 标准化 → 流水线 → WAL → SQLite，
 /// 并验证会话停止后无残留、重启后恢复采集。
 ///
-/// 需要：管理员/`LocalSystem`（ETW）+ `AEGIRN_DATABASE_URL`。缺任一条件时打印 SKIP 并返回，
+/// 需要：管理员/`LocalSystem`（ETW）。权限不足时打印 SKIP 并返回，
 /// 由 test-report 记录为"未执行"，不视为通过。
 #[tokio::test]
-async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
+async fn real_process_events_reach_wal_sqlite_and_recover_after_restart() {
     // 与其他真实采集用例串行：单机会话会复制整机事件洪峰。
     let _gate = HOT_PATH_TEST_GATE.lock().await;
     use std::process::{Command, Stdio};
@@ -55,10 +55,6 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
     use aegirn_event_model::ProcessPayload;
     use aegirn_storage::repositories::{EventOrder, EventWindow};
 
-    let Ok(url) = std::env::var("AEGIRN_DATABASE_URL") else {
-        eprintln!("SKIP: AEGIRN_DATABASE_URL not set");
-        return;
-    };
 
     /// 通过既有仓储查询到的进程事件（摘要 + 详情载荷）。
     #[derive(Debug)]
@@ -146,7 +142,7 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
     // 唯一会话名：避免与正在运行的 Windows 服务（AEGIRN-ProcessCollector）抢同名会话。
     config.collector.session_name = format!("AEGIRN-Integration-{}", std::process::id());
 
-    let db = Database::connect(&url, 4, Duration::from_secs(5))
+    let db = Database::connect_sqlite(&temp.path().join("events.db"), 5_000)
         .await
         .unwrap();
     aegirn_storage::run_migrations(&db).await.expect("schema");
@@ -192,7 +188,7 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
     let status = child.wait().expect("wait test child");
     assert!(status.success(), "测试子进程应正常退出");
 
-    // 2) 创建 + 退出事件必须进入 MySQL。
+    // 2) 创建 + 退出事件必须进入 SQLite。
     let rows = wait_for_pair(&db, device, pid).await;
     assert!(
         rows.iter().any(|row| row.action == "start"),
@@ -273,7 +269,7 @@ async fn real_process_events_reach_wal_mysql_and_recover_after_restart() {
         .expect("batch writer metrics");
     assert!(
         writer.event_persisted >= 2,
-        "MySQL 批量写入应已提交事件: {writer:?}"
+        "SQLite 批量写入应已提交事件: {writer:?}"
     );
     let wal_files = std::fs::read_dir(&paths.wal_dir)
         .unwrap()
