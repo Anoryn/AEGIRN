@@ -27,13 +27,12 @@ use std::path::PathBuf;
 pub const SERVICE_ENV_FILE: &str = "service.env";
 
 /// 允许从引导文件注入的键。新增键必须在此显式登记。
-const ALLOWED_KEYS: [&str; 5] = [
+const ALLOWED_KEYS: [&str; 4] = [
     "AEGIRN_CONFIG_PATH",
     "AEGIRN_DATA_DIR",
     "AEGIRN_API_TOKEN",
-    "AEGIRN_DATABASE_URL",
-    /// 仅开发脚本（dev-desktop.cmd）写入：release 后端放行 tauri dev 的
-    /// localhost:1420 origin。生产安装器不写，默认收紧（见 routes.rs）。
+    // 仅开发脚本（dev-desktop.cmd）写入：release 后端放行 tauri dev 的
+    // localhost:1420 origin。生产安装器不写，默认收紧（见 routes.rs）。
     "AEGIRN_DEV_CORS",
 ];
 

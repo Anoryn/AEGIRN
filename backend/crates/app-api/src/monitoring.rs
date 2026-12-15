@@ -120,7 +120,6 @@ pub struct PipelineHealthSnapshot {
     pub scheduler: Option<RuntimeStatus>,
     pub backpressure: Option<RuntimeStatus>,
     pub wal: Option<RuntimeStatus>,
-    pub mysql: Option<RuntimeStatus>,
     pub batch_writer: Option<RuntimeStatus>,
     pub last_persisted_at: Option<DateTime<Utc>>,
     pub last_error_at: Option<DateTime<Utc>>,
@@ -245,17 +244,6 @@ impl PipelineHealthSnapshot {
                 }
             }
         };
-        let mysql = match metrics.database.connected {
-            Some(true) => Some(Healthy),
-            Some(false) => {
-                reasons.push("mysql_unavailable");
-                Some(Degraded)
-            }
-            None => {
-                reasons.push("mysql_status_unavailable");
-                None
-            }
-        };
         let batch_writer = metrics.batch_writer.as_ref().map(|batch| {
             if batch.last_error_at.is_some() && batch.last_error_at >= batch.last_success_at {
                 reasons.push("batch_persistence_failed");
@@ -302,7 +290,6 @@ impl PipelineHealthSnapshot {
             scheduler,
             backpressure,
             wal,
-            mysql,
             batch_writer,
             last_persisted_at: metrics
                 .batch_writer
@@ -375,7 +362,6 @@ impl MonitoringSnapshot {
         let mut health = self.health.clone();
         if self.expired() {
             health.stale();
-            health.mysql = None;
         }
         health
     }
@@ -535,7 +521,7 @@ mod tests {
 
     #[test]
     fn health_precedence_and_unavailable_fields() {
-        let mut metrics = PipelineMetrics {
+        let metrics = PipelineMetrics {
             sampled_at: Utc::now(),
             isolation: None,
             scheduler: None,
@@ -553,7 +539,6 @@ mod tests {
         };
         let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
         assert_eq!(health.status, RuntimeStatus::Degraded);
-        assert_eq!(health.mysql, None);
         let health = PipelineHealthSnapshot::evaluate(&metrics, false, true, false, true);
         assert_eq!(health.status, RuntimeStatus::Recovering);
         let health = PipelineHealthSnapshot::evaluate(&metrics, true, true, false, true);
@@ -561,10 +546,5 @@ mod tests {
         assert_eq!(health.critical_faults, ["wal_open_failed"]);
         let health = PipelineHealthSnapshot::evaluate(&metrics, true, false, true, true);
         assert_eq!(health.status, RuntimeStatus::Stopping);
-
-        metrics.database.connected = Some(false);
-        let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
-        assert_eq!(health.mysql, Some(RuntimeStatus::Degraded));
-        assert!(health.degradation_reasons.contains(&"mysql_unavailable"));
     }
 }

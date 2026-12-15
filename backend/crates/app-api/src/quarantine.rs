@@ -185,20 +185,7 @@ async fn insert_record(db: &Database, record: &QuarantineRecord) -> Result<(), Q
     let sql = "INSERT INTO quarantine_record \
         (id, original_path, quarantine_path, sha256, file_size, rule_id, created_at, status) \
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
-    let result = if let Some(pool) = db.mysql_pool() {
-        sqlx::query(sql)
-            .bind(&record.id)
-            .bind(&record.original_path)
-            .bind(&record.quarantine_path)
-            .bind(&record.sha256)
-            .bind(record.file_size)
-            .bind(&record.rule_id)
-            .bind(record.created_at)
-            .bind(&record.status)
-            .execute(pool)
-            .await
-            .map(|_| ())
-    } else if let Some(pool) = db.sqlite_pool() {
+    let result = if let Some(pool) = db.sqlite_pool() {
         sqlx::query(sql)
             .bind(&record.id)
             .bind(&record.original_path)
@@ -223,12 +210,7 @@ async fn insert_record(db: &Database, record: &QuarantineRecord) -> Result<(), Q
 async fn get_record(db: &Database, id: &str) -> Result<QuarantineRecord, QuarantineError> {
     let sql = "SELECT id, original_path, quarantine_path, sha256, file_size, rule_id, created_at, status \
                FROM quarantine_record WHERE id = ?";
-    let result = if let Some(pool) = db.mysql_pool() {
-        sqlx::query_as::<_, QuarantineRecord>(sql)
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-    } else if let Some(pool) = db.sqlite_pool() {
+    let result = if let Some(pool) = db.sqlite_pool() {
         sqlx::query_as::<_, QuarantineRecord>(sql)
             .bind(id)
             .fetch_optional(pool)
@@ -250,14 +232,7 @@ async fn update_status(
     status: &str,
 ) -> Result<(), QuarantineError> {
     let sql = "UPDATE quarantine_record SET status = ? WHERE id = ?";
-    let result = if let Some(pool) = db.mysql_pool() {
-        sqlx::query(sql)
-            .bind(status)
-            .bind(id)
-            .execute(pool)
-            .await
-            .map(|_| ())
-    } else if let Some(pool) = db.sqlite_pool() {
+    let result = if let Some(pool) = db.sqlite_pool() {
         sqlx::query(sql)
             .bind(status)
             .bind(id)
@@ -276,9 +251,7 @@ async fn update_status(
 pub async fn list(db: &Database) -> Result<Vec<QuarantineRecord>, QuarantineError> {
     let sql = "SELECT id, original_path, quarantine_path, sha256, file_size, rule_id, created_at, status \
                FROM quarantine_record ORDER BY created_at DESC LIMIT 500";
-    let result = if let Some(pool) = db.mysql_pool() {
-        sqlx::query_as::<_, QuarantineRecord>(sql).fetch_all(pool).await
-    } else if let Some(pool) = db.sqlite_pool() {
+    let result = if let Some(pool) = db.sqlite_pool() {
         sqlx::query_as::<_, QuarantineRecord>(sql).fetch_all(pool).await
     } else {
         return Err(QuarantineError::Database);

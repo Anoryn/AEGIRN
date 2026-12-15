@@ -6,12 +6,8 @@
     "token_env": "AEGIRN_API_TOKEN"
   },
   "database": {
-    "backend": "sqlite",
     "sqlite_path": "var/aegirn.db",
     "busy_timeout_ms": 5000,
-    "url_env": "AEGIRN_DATABASE_URL",
-    "max_connections": 10,
-    "acquire_timeout_sec": 5,
     "migrate_on_start": true
   },
   "collection": {

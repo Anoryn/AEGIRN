@@ -1,6 +1,6 @@
 # Configure the AEGIRN core service bootstrap environment.
 # Must be run as Administrator.
-# Usage: configure-service-env.ps1 -Token "<token>" -DatabaseUrl "<url>"
+# Usage: configure-service-env.ps1 -Token "<token>"
 #
 # Why a file instead of setx /M:
 #   LocalSystem services inherit the environment block that services.exe built at
@@ -11,10 +11,7 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [string]$Token,
-
-    [Parameter(Mandatory = $true)]
-    [string]$DatabaseUrl
+    [string]$Token
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,7 +44,6 @@ $lines = @(
     '# AEGIRN service bootstrap environment (read by aegirn-service.exe at start).',
     '# Tokens are written here, not to the config file or logs.',
     "AEGIRN_API_TOKEN=$Token",
-    "AEGIRN_DATABASE_URL=$DatabaseUrl",
     "AEGIRN_CONFIG_PATH=$ConfigPath",
     "AEGIRN_DATA_DIR=$DataDir"
 )
@@ -61,7 +57,6 @@ Set-Content -LiteralPath $EnvFile -Value $lines -Encoding Ascii
 
 Write-Host "[OK] Service bootstrap file written: $EnvFile" -ForegroundColor Green
 Write-Host "  AEGIRN_API_TOKEN     = (set, value hidden)"
-Write-Host "  AEGIRN_DATABASE_URL  = (set, value hidden)"
 Write-Host "  AEGIRN_CONFIG_PATH   = $ConfigPath"
 Write-Host "  AEGIRN_DATA_DIR      = $DataDir"
 Write-Host ""

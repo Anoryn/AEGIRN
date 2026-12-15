@@ -54,9 +54,7 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
             Some(Permission::ReadHealth)
         }
         ("GET", "/api/v1/version") => Some(Permission::ReadHealth),
-        ("GET", "/api/v1/system/status")
-        | ("GET", "/api/v1/settings/storage-backend") => Some(Permission::ReadHealth),
-        ("POST", "/api/v1/settings/storage-backend") => Some(Permission::DeleteData),
+        ("GET", "/api/v1/system/status") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/settings/trust") => Some(Permission::ReadHealth),
         ("POST" | "DELETE", "/api/v1/settings/trust") => Some(Permission::DeleteData),
         // 响应处置：防火墙进程网络阻断为高风险写操作，需 ModifyNetworkAccess。
@@ -193,10 +191,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/pipeline/metrics", get(pipeline_metrics))
         .route("/api/v1/version", get(version_handler))
         .route("/api/v1/system/status", get(system_status_handler))
-        .route(
-            "/api/v1/settings/storage-backend",
-            get(crate::storage_settings::get).post(crate::storage_settings::set),
-        )
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             state.request_timeout,
@@ -587,7 +581,6 @@ mod tests {
                 body["pipeline"]["status"],
                 serde_json::to_value(status).unwrap()
             );
-            assert!(body["pipeline"]["mysql"].is_null());
             // 没有数据库连接时，database_ok 必须为 false，且不依赖监控快照。
             assert_eq!(body["database_ok"], false);
             assert_eq!(body["version"]["build"], "phase3-m1");
@@ -597,11 +590,8 @@ mod tests {
     /// F5：数据库可达性必须来自真实探测，监控快照缺失时也要正确。
     #[tokio::test]
     async fn health_reports_database_reachability_without_monitor_snapshot() {
-        let Ok(url) = std::env::var("AEGIRN_M9_DATABASE_URL") else {
-            eprintln!("SKIP: AEGIRN_M9_DATABASE_URL not set");
-            return;
-        };
-        let database = aegirn_storage::Database::connect(&url, 2, std::time::Duration::from_secs(5))
+        let dir = tempfile::tempdir().unwrap();
+        let database = aegirn_storage::Database::connect_sqlite(&dir.path().join("events.db"), 5_000)
             .await
             .expect("database connection");
         let mut state = test_state("secret-token");

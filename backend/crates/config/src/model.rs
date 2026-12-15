@@ -296,19 +296,17 @@ impl ServerConfig {
     }
 }
 
-/// 存储后端类型。默认 SQLite（零配置），MySQL 为可选高级后端。
+/// 存储后端类型。固定为 SQLite（零配置）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DatabaseBackend {
     Sqlite,
-    MySql,
 }
 
 impl std::fmt::Display for DatabaseBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Sqlite => f.write_str("sqlite"),
-            Self::MySql => f.write_str("mysql"),
         }
     }
 }
@@ -317,31 +315,25 @@ impl DatabaseBackend {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sqlite => "sqlite",
-            Self::MySql => "mysql",
         }
     }
 
     pub fn parse(value: &str) -> AEGIRNResult<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "sqlite" => Ok(Self::Sqlite),
-            "mysql" => Ok(Self::MySql),
             _ => Err(AEGIRNError::Config(
-                "database.backend must be sqlite or mysql".to_string(),
+                "database.backend must be sqlite".to_string(),
             )),
         }
     }
 }
 
-/// 数据库配置。只保存环境变量名，不保存 URL 或密码。
+/// SQLite 数据库配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DatabaseConfig {
     /// 当前启用的后端；默认 sqlite。
     pub backend: DatabaseBackend,
-    /// MySQL 连接串环境变量名（SQLite 模式下不读取）。
-    pub url_env: String,
-    pub max_connections: u32,
-    pub acquire_timeout_sec: u64,
     pub migrate_on_start: bool,
     /// SQLite 数据库文件位置（相对路径基于 data_root）。
     pub sqlite_path: String,
@@ -353,9 +345,6 @@ impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             backend: DatabaseBackend::Sqlite,
-            url_env: "AEGIRN_DATABASE_URL".to_string(),
-            max_connections: 10,
-            acquire_timeout_sec: 5,
             migrate_on_start: true,
             sqlite_path: "var/aegirn.db".to_string(),
             busy_timeout_ms: 5_000,
@@ -365,21 +354,6 @@ impl Default for DatabaseConfig {
 
 impl DatabaseConfig {
     pub fn validate(&self) -> AEGIRNResult<()> {
-        if self.url_env.trim().is_empty() {
-            return Err(AEGIRNError::Config(
-                "database.url_env must not be empty".to_string(),
-            ));
-        }
-        if self.max_connections == 0 || self.max_connections > 100 {
-            return Err(AEGIRNError::Config(
-                "database.max_connections must be in 1..=100".to_string(),
-            ));
-        }
-        if self.acquire_timeout_sec == 0 {
-            return Err(AEGIRNError::Config(
-                "database.acquire_timeout_sec must be > 0".to_string(),
-            ));
-        }
         if self.sqlite_path.trim().is_empty() {
             return Err(AEGIRNError::Config(
                 "database.sqlite_path must not be empty".to_string(),
@@ -391,21 +365,6 @@ impl DatabaseConfig {
             ));
         }
         Ok(())
-    }
-
-    /// 读取数据库连接串。返回值标记为 `#[secret]` 语义，禁止写入日志。
-    #[tracing::instrument(skip_all)]
-    pub fn database_url(&self) -> AEGIRNResult<String> {
-        let url = std::env::var(&self.url_env).map_err(|_| {
-            AEGIRNError::Config(format!("environment variable {} is not set", self.url_env))
-        })?;
-        if url.trim().is_empty() {
-            return Err(AEGIRNError::Config(format!(
-                "environment variable {} is empty",
-                self.url_env
-            )));
-        }
-        Ok(url)
     }
 }
 
@@ -512,18 +471,6 @@ mod tests {
     }
 
     #[test]
-    fn database_url_reads_env_only() {
-        let cfg = DatabaseConfig {
-            url_env: "AEGIRN_TEST_DB_URL_UNIQUE_0001".to_string(),
-            ..Default::default()
-        };
-        assert!(cfg.database_url().is_err());
-        std::env::set_var("AEGIRN_TEST_DB_URL_UNIQUE_0001", "mysql://example");
-        assert_eq!(cfg.database_url().unwrap(), "mysql://example");
-        std::env::remove_var("AEGIRN_TEST_DB_URL_UNIQUE_0001");
-    }
-
-    #[test]
     fn collector_defaults_are_part_of_the_app_config() {
         let cfg = AppConfig::default();
         assert!(cfg.collector.enabled);
@@ -622,6 +569,5 @@ mod tests {
     fn config_does_not_contain_password_field() {
         let json = serde_json::to_string(&DatabaseConfig::default()).unwrap();
         assert!(!json.to_lowercase().contains("password"));
-        assert!(json.contains("url_env"));
     }
 }
