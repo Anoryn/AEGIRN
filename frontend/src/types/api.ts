@@ -138,6 +138,30 @@ export interface PersistenceMetrics {
   event_processing_latency: LatencySnapshot | null;
 }
 
+/** GET /api/v1/pipeline/metrics 的容量治理快照（后端 CapacityMetrics）。 */
+export interface CapacityMetrics {
+  /** normal / warning / protect / recovery。 */
+  state: 'normal' | 'warning' | 'protect' | 'recovery';
+  /** 应用层预算字节数；0 表示未启用上限。 */
+  capacity_bytes: number;
+  /** 实测 data + index 占用字节数。 */
+  used_bytes: number;
+  /** 预算未启用时为 null，不填 0。 */
+  percent_used: number | null;
+  dropped_ordinary: number;
+  dropped_process: number;
+  dropped_file: number;
+  dropped_network: number;
+  dropped_dns: number;
+  transitions: number;
+  protect_entries: number;
+  last_change_at: string | null;
+  disk_pressure: boolean;
+  binlog_pressure: boolean;
+  protecting: boolean;
+  binlog_bytes: number | null;
+}
+
 export interface PipelineMetrics {
   sampled_at: string;
   event_received_per_second: number | null;
@@ -148,6 +172,8 @@ export interface PipelineMetrics {
   database: DatabaseMetrics;
   batch_writer: BatchMetrics | null;
   persistence: PersistenceMetrics | null;
+  /** 容量治理快照；旧后端或采样缺失时缺省或为 null。 */
+  capacity?: CapacityMetrics | null;
 }
 
 export interface MetricHistoryPoint {
