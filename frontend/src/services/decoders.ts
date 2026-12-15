@@ -19,7 +19,6 @@ import type {
   RiskEventEvidence,
   RiskEventPage,
   RiskStatsResponse,
-  StorageBackendResponse,
 } from '../types/api';
 import { normalizeRiskEventPage, normalizeRiskStats } from '../features/dashboard/alertStats';
 import { normalizeRiskEventDetail } from '../features/detection/query';
@@ -74,14 +73,6 @@ export function decodeProcessPage(value: unknown): ProcessPage {
     throw new Error('进程列表响应不完整。');
   }
   return page;
-}
-
-export function decodeStorageBackend(value: unknown): StorageBackendResponse {
-  const response = value as StorageBackendResponse | null;
-  if (!response || !['sqlite', 'mysql'].includes(response.configured_backend)) {
-    throw new Error('存储后端设置响应不完整。');
-  }
-  return response;
 }
 
 export function decodeQuarantineList(value: unknown): QuarantineRecord[] {

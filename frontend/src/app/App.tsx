@@ -10,13 +10,12 @@ import { BrandMark, Icon } from '../lib/icons';
 import { WindowControls } from './shell/WindowControls';
 import ThreatBoardPage from '../features/threatboard/ThreatBoardPage';
 import SmartSecurity from '../features/smart/SmartSecurity';
-import type { CapacityMetrics, RiskEventSummary, StorageBackend } from '../types/api';
+import type { CapacityMetrics, RiskEventSummary } from '../types/api';
 import { decodeTheme, ProductTheme, useLocalPreference } from './presentation';
-import { useDetectionRulesQuery, useHealthQuery, useMonitoringMetricsQuery, useRiskEventListQuery, useStorageBackendQuery } from '../services/queries';
-import { useStorageBackendMutation } from '../services/mutations';
+import { useDetectionRulesQuery, useHealthQuery, useMonitoringMetricsQuery, useRiskEventListQuery } from '../services/queries';
 import BackendStatusAlert from '../features/diagnostics/BackendStatusAlert';
 import { useRuntimeStore } from '../store/runtimeStore';
-import { formatBytes, formatCount, formatPercent, formatRate } from '../lib/format';
+import { formatBytes, formatPercent, formatRate } from '../lib/format';
 
 /**
  * 主壳：与原型（最新的.html）一致的 62px 标题栏 / 主区 / 33px 状态栏三段窗口。
@@ -79,8 +78,6 @@ export default function App() {
 
   const health = useHealthQuery(60_000);
   const metrics = useMonitoringMetricsQuery(10_000);
-  const storage = useStorageBackendQuery();
-  const storageMutation = useStorageBackendMutation();
   const osVersion = useWindowsVersion();
 
   useEffect(() => {
@@ -130,14 +127,6 @@ export default function App() {
     }
   }
 
-  function switchStorageBackend(backend: StorageBackend) {
-    if (storage.data?.configured_backend === backend || storageMutation.isPending) return;
-    storageMutation.mutate(backend, {
-      onSuccess: () => notice('设置已保存，重启 AegirnService 后生效。'),
-      onError: () => notice('保存失败：请查看服务端错误'),
-    });
-  }
-
   // Ctrl+K 聚焦活动追踪搜索（与原型一致）。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -161,9 +150,6 @@ export default function App() {
     ? capacity.capacity_bytes > 0
       ? `${formatBytes(capacity.used_bytes)} / ${formatBytes(capacity.capacity_bytes)} · ${formatPercent(capacity.percent_used)}`
       : `${formatBytes(capacity.used_bytes)} / 未设置上限`
-    : null;
-  const storageErrorText = storageMutation.error
-    ? (storageMutation.error instanceof Error ? storageMutation.error.message : '保存失败，请稍后重试')
     : null;
   const version = healthData?.version ? `${healthData.version.product} ${healthData.version.version}` : null;
 
@@ -245,7 +231,7 @@ export default function App() {
             <span className="sep extra" />
             <button type="button" className="extra" onClick={() => setModal('storage')} title="查看本地存储">
               <Icon name="data" size={13} />
-              {storage.data ? `${storage.data.configured_backend === 'mysql' ? 'MySQL' : 'SQLite'}` : '存储未知'}
+              SQLite
             </button>
           </div>
           <div className="footpart">
@@ -272,7 +258,7 @@ export default function App() {
           </button>
           <button type="button" className="menuBtn" onClick={() => setModal('storage')}>
             <Icon name="data" size={20} color="#c1fa71" />
-            <span className="grow">本地存储<small>{storage.data ? `${storage.data.configured_backend === 'mysql' ? 'MySQL' : 'SQLite'} · 本机数据` : '存储后端未知'}</small></span>
+            <span className="grow">本地存储<small>SQLite · 本机数据</small></span>
             <Icon name="right" size={16} color="#939aa4" />
           </button>
           <button type="button" className="menuBtn" onClick={() => setModal('privacy')}>
@@ -313,48 +299,11 @@ export default function App() {
 
       {modal === 'storage' && (
         <AegirnModal title="本地存储" onClose={() => setModal(null)}>
-          {kv('存储后端', storage.data
-            ? `${storage.data.configured_backend === 'mysql' ? 'MySQL' : 'SQLite · WAL'}${storage.data.active_backend ? `（当前运行 ${storage.data.active_backend}）` : ''}`
-            : '不可用')}
+          {kv('SQLite 默认路径', '<data_root>\\var\\aegirn.db')}
           {kv('容量上限 / 已用', capacityText ?? '容量数据不可用（监控快照未提供）')}
           {kv('容量状态', capacity
             ? `${CAPACITY_STATE_LABEL[capacity.state] ?? capacity.state}${capacity.protecting ? ' · 保护中' : ''}`
             : '不可用')}
-          {kv('保留策略', '接口未提供；由服务端配置管理（普通事件 1 天，重要事件与提醒 90 天）')}
-          {kv('容量保护与回收', capacity
-            ? `服务端自动执行，已丢弃普通事件 ${formatCount(capacity.dropped_ordinary)}`
-            : '服务端自动执行（容量超限时丢弃普通事件）')}
-          <div className="wide">
-            <div className="grow">
-              <h3>切换存储后端</h3>
-              <p>保存后需重启 AegirnService 才会生效。</p>
-            </div>
-            <Btn
-              variant={storage.data?.configured_backend === 'sqlite' ? 'lime' : ''}
-              disabled={storageMutation.isPending}
-              onClick={() => switchStorageBackend('sqlite')}
-            >
-              SQLite
-            </Btn>
-            <Btn
-              variant={storage.data?.configured_backend === 'mysql' ? 'lime' : ''}
-              disabled={storageMutation.isPending}
-              onClick={() => switchStorageBackend('mysql')}
-            >
-              MySQL
-            </Btn>
-          </div>
-          {storageMutation.isSuccess && <p>设置已保存，重启 AegirnService 后生效。</p>}
-          {storageErrorText && <p className="amber">保存失败：{storageErrorText}</p>}
-          {storage.data?.restart_required && (
-            <p className="amber">
-              当前运行后端为 {storage.data.active_backend ?? '未连接'}，已选择 {storage.data.configured_backend}；请重启 AegirnService 后生效。
-            </p>
-          )}
-          {storage.data?.configured_backend === 'mysql' && !storage.data.mysql_configured && (
-            <p className="amber">MySQL 连接未配置：请设置 AEGIRN_DATABASE_URL 后再重启服务。</p>
-          )}
-          <p>缺少的接口：保留策略读写。</p>
           <div className="actions">
             <Btn variant="lime" icon="check" onClick={() => setModal(null)}>完成</Btn>
           </div>

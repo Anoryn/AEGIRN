@@ -1,6 +1,5 @@
 import { create } from 'zustand';
 
-export type StorageBackend = 'sqlite' | 'mysql';
 export type ThemePreference = 'system' | 'light' | 'dark';
 
 export interface RiskFilters {
@@ -11,10 +10,6 @@ export interface RiskFilters {
 }
 
 interface AppState {
-  /** 当前存储后端（由设置查询同步，供跨页面展示/切换提示）。 */
-  storageBackend: StorageBackend;
-  setStorageBackend: (backend: StorageBackend) => void;
-
   /** 侧边栏折叠状态与主题。 */
   sidebarCollapsed: boolean;
   setSidebarCollapsed: (collapsed: boolean) => void;
@@ -33,9 +28,6 @@ interface AppState {
 }
 
 export const useAppStore = create<AppState>((set) => ({
-  storageBackend: 'sqlite',
-  setStorageBackend: (storageBackend) => set({ storageBackend }),
-
   sidebarCollapsed: false,
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   theme: 'system',

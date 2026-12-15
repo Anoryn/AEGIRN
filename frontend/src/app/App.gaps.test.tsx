@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '../test/render';
+import { cleanup, fireEvent, render, screen } from '../test/render';
 import App from './App';
 
 // App 默认挂载防护中心；jsdom 无 canvas 实现，桩掉 ECharts 避免无关渲染噪音。
@@ -49,8 +49,6 @@ function baseRoute(url: string): Response {
   if (url.includes('/api/v1/risk-events')) return json({ items: [], start: stats.start, end: stats.end, limit: 8, next_cursor: null });
   if (url.includes('/api/v1/detection/rules')) return json({ source: 'test', rules: [] });
   if (url.includes('/api/v1/settings/trust')) return json({ items: [] });
-  if (url.includes('/api/v1/settings/storage-backend'))
-    return json({ active_backend: 'sqlite', configured_backend: 'sqlite', connected: true, mysql_configured: false, restart_required: false, sqlite_path_hint: 'var/aegirn.db' });
   if (url.includes('/api/v1/processes')) return json({ items: [], start: stats.start, end: stats.end, limit: 25, next_cursor: null });
   if (url.includes('/api/v1/network/stats'))
     return json({ start: stats.start, end: stats.start, total: 0, by_protocol: [], top_remote_ips: [], top_remote_ports: [], trend: [] });
@@ -71,25 +69,15 @@ interface Overrides {
   /** undefined 表示响应中缺省 capacity 字段，null 表示显式 null。 */
   capacity?: unknown;
   health?: Response;
-  storageGet?: Response;
-  storagePost?: (url: string, init?: RequestInit) => Response;
 }
 
 function fetchStub(overrides: Overrides = {}) {
-  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  return vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (overrides.health && url.includes('/api/v1/health')) return overrides.health;
     if (url.includes('/api/v1/pipeline/metrics')) {
       const capacity = overrides.capacity === undefined ? {} : { capacity: overrides.capacity };
       return json({ health: {}, metrics: { sampled_at: stats.start, database: {}, ...capacity }, history: [] });
-    }
-    if (url.includes('/api/v1/settings/storage-backend')) {
-      if (init?.method === 'POST') {
-        return overrides.storagePost
-          ? overrides.storagePost(url, init)
-          : json({ active_backend: 'mysql', configured_backend: 'mysql', connected: true, mysql_configured: true, restart_required: true, sqlite_path_hint: 'var/aegirn.db' });
-      }
-      return overrides.storageGet ?? baseRoute(url);
     }
     return baseRoute(url);
   });
@@ -112,41 +100,10 @@ afterEach(() => {
 async function openStorageModal() {
   render(<App />);
   fireEvent.click(screen.getByTitle('查看本地存储'));
-  expect(await screen.findByText('切换存储后端')).toBeTruthy();
+  expect(await screen.findByText('SQLite 默认路径')).toBeTruthy();
 }
 
 describe('A–C 针对性验证', () => {
-  it('存储后端切换按钮调用 POST mutation，并显示保存与重启提示', async () => {
-    const posts: unknown[] = [];
-    const backendResponse = () => json({ active_backend: 'mysql', configured_backend: 'mysql', connected: true, mysql_configured: true, restart_required: true, sqlite_path_hint: 'var/aegirn.db' });
-    vi.stubGlobal('fetch', fetchStub({
-      storageGet: backendResponse(),
-      storagePost: (_url, init) => {
-        posts.push(JSON.parse(String(init?.body ?? '{}')));
-        return backendResponse();
-      },
-    }));
-
-    await openStorageModal();
-    fireEvent.click(screen.getByRole('button', { name: 'MySQL' }));
-
-    await waitFor(() => expect(posts).toEqual([{ backend: 'mysql' }]));
-    expect((await screen.findAllByText('设置已保存，重启 AegirnService 后生效。')).length).toBeGreaterThan(0);
-    expect(await screen.findByText(/请重启 AegirnService 后生效/)).toBeTruthy();
-  });
-
-  it('存储后端切换失败时展示服务端错误，不伪造成功', async () => {
-    vi.stubGlobal('fetch', fetchStub({
-      storagePost: () => json({ code: 'E_DATABASE', message: 'boom' }, 500),
-    }));
-
-    await openStorageModal();
-    fireEvent.click(screen.getByRole('button', { name: 'MySQL' }));
-
-    expect(await screen.findByText('保存失败：boom')).toBeTruthy();
-    expect(screen.queryByText('设置已保存，重启 AegirnService 后生效。')).toBeNull();
-  });
-
   it.each<[string, unknown, string]>([
     ['capacity 缺省', undefined, '容量数据不可用（监控快照未提供）'],
     ['capacity 为 null', null, '容量数据不可用（监控快照未提供）'],

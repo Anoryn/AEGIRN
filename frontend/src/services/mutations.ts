@@ -1,5 +1,4 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { apiPost } from './http';
 import { queryKeys } from './queryKeys';
 import { addTrust, deleteTrust, type AddTrustInput, type TrustItem } from './trust';
 import {
@@ -13,7 +12,6 @@ import {
   restoreQuarantined,
   type QuarantineRecord,
 } from './quarantine';
-import type { StorageBackend, StorageBackendResponse } from '../types/api';
 
 export function useTerminateProcessMutation() {
   const client = useQueryClient();
@@ -62,18 +60,6 @@ export function useDeleteQuarantineMutation() {
   return useMutation({
     mutationFn: (id: string): Promise<QuarantineRecord> => deleteQuarantined(id),
     onSuccess: () => client.invalidateQueries({ queryKey: queryKeys.quarantine.all() }),
-  });
-}
-
-export function useStorageBackendMutation() {
-  const client = useQueryClient();
-  return useMutation({
-    mutationFn: (backend: StorageBackend) =>
-      apiPost<StorageBackendResponse>('/api/v1/settings/storage-backend', { backend }),
-    onSuccess: async (response) => {
-      client.setQueryData(queryKeys.settings.storageBackend(), response);
-      await client.invalidateQueries({ queryKey: queryKeys.settings.storageBackend() });
-    },
   });
 }
 

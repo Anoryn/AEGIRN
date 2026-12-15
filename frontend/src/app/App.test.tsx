@@ -51,8 +51,6 @@ function route(url: string): Response {
   if (url.includes('/api/v1/risk-events')) return json({ items: [], start: stats.start, end: stats.end, limit: 8, next_cursor: null });
   if (url.includes('/api/v1/detection/rules')) return json({ source: 'test', rules: [] });
   if (url.includes('/api/v1/settings/trust')) return json({ items: [] });
-  if (url.includes('/api/v1/settings/storage-backend'))
-    return json({ active_backend: 'sqlite', configured_backend: 'sqlite', connected: true, mysql_configured: false, restart_required: false, sqlite_path_hint: 'var/aegirn.db' });
   if (url.includes('/api/v1/processes')) return json({ items: [], start: stats.start, end: stats.end, limit: 25, next_cursor: null });
   if (url.includes('/api/v1/network/stats'))
     return json({ start: stats.start, end: stats.end, total: 0, by_protocol: [], top_remote_ips: [], top_remote_ports: [], trend: [] });

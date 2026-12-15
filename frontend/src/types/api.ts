@@ -686,14 +686,3 @@ export interface CorrelationUnifiedTimeline {
   gaps: CorrelationGap[];
   generated_at: string;
 }
-
-export type StorageBackend = 'sqlite' | 'mysql';
-
-export interface StorageBackendResponse {
-  active_backend: StorageBackend | null;
-  configured_backend: StorageBackend;
-  connected: boolean;
-  mysql_configured: boolean;
-  restart_required: boolean;
-  sqlite_path_hint: string;
-}

@@ -19,7 +19,6 @@ import {
   decodeRiskEventPage,
   decodeRiskStats,
   decodeRules,
-  decodeStorageBackend,
   decodeTrustList,
 } from './decoders';
 import { fetchBackendStatus } from './backendStatus';
@@ -125,14 +124,6 @@ export function useProcessListQuery(
     enabled,
     keepPrevious: true,
   });
-}
-
-export function useStorageBackendQuery() {
-  return useApiQuery(
-    queryKeys.settings.storageBackend(),
-    '/api/v1/settings/storage-backend',
-    decodeStorageBackend,
-  );
 }
 
 export function useQuarantineQuery() {
