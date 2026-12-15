@@ -52,12 +52,27 @@ export function formatPercent(value: number | null | undefined, digits = 1): str
   return value == null ? '暂无样本' : `${value.toFixed(digits)}%`;
 }
 
+/**
+ * 字节数的人类可读格式化（1024 进制，最多 2 位小数并去掉多余的 0）。
+ *
+ * 与后端 `collector-core::size_format::format_bytes` 保持同一语义：
+ * < 1024 显示 B，依次换算 KB/MB/GB/TB；`52428800 -> "50 MB"`、
+ * `52432840 -> "50 MB"`（第三位四舍五入）、`1536 -> "1.5 KB"`。
+ * 展示层禁止直接拼接原始字节数。
+ */
 export function formatBytes(value: number | null | undefined): string {
   if (value == null) return '暂无样本';
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
-  return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  if (!Number.isFinite(value) || value < 0) return '暂无样本';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
+  let scaled = value;
+  let unit = 0;
+  while (scaled >= 1024 && unit < units.length - 1) {
+    scaled /= 1024;
+    unit += 1;
+  }
+  if (unit === 0) return `${Math.trunc(scaled)} B`;
+  const text = scaled.toFixed(2).replace(/\.?0+$/, '');
+  return `${text} ${units[unit]}`;
 }
 
 export function formatMicros(value: number | null | undefined): string {

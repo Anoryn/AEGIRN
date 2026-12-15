@@ -302,8 +302,16 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                         "process collector is not running; file events will be recorded without process attribution"
                     );
                 }
+                // 自监控豁免：AEGIRN 自身的运行数据（SQLite/WAL/日志/隔离区/临时
+                // 目录）不参与文件监控，避免 aegirn.db-wal 等内部文件触发
+                // "大文件外发"误报。运行时解析出的绝对路径在配置加载后追加，
+                // 优先级高于 config.json 的 excluded_paths 静态列表。
+                let mut file_config = config.file_collector.clone();
+                file_config
+                    .excluded_paths
+                    .extend(self_monitoring_exclusions(&paths));
                 let mut instance =
-                    WindowsFileCollector::new(config.file_collector.clone(), sink, tracker);
+                    WindowsFileCollector::new(file_config, sink, tracker);
                 health.update(ModuleHealth::new("collector-file", HealthStatus::Starting))?;
                 match instance.start_with_device(device_id).await {
                     Ok(()) => {
@@ -846,4 +854,109 @@ fn spawn_collector_health(
             }
         }
     })
+}
+
+// ---- 自监控豁免 --------------------------------------------------------------
+//
+// AEGIRN 自身的运行数据写入（SQLite 数据库与 WAL、日志、隔离区、临时目录）
+// 不属于用户文件活动，不得进入文件监控，否则会把 `aegirn.db-wal` 等内部文件
+// 误报成"大文件外发"。这里基于运行时解析出的绝对路径生成目录前缀黑名单，
+// 在配置加载之后追加，优先级高于 config.json 的静态 excluded_paths。
+
+/// 生成自监控豁免的目录前缀（小写、以 `\` 结尾，与分发层前缀匹配语义一致）。
+///
+/// 统一把 `/` 归一化为 `\`：ETW 事件路径使用 Windows 反斜杠，若 data_root 配置
+/// 携带正斜杠，未归一化的前缀将永远匹配不到事件路径。
+fn self_monitoring_exclusions(paths: &ResolvedPaths) -> Vec<String> {
+    let mut out = Vec::new();
+    for dir in [
+        // `<data_root>\var\`：SQLite 数据库与 -wal/-shm 文件、日志、设备标识。
+        paths.data_root.join("var"),
+        // `<data_root>\quarantine\`：隔离区写入是响应动作本身，不是用户行为。
+        paths.data_root.join("quarantine"),
+        // `<data_root>\temp\`：运行期临时目录（统一路径策略的 TEMP 指向此处）。
+        paths.data_root.join("temp"),
+        // WAL 与日志目录可能被配置覆盖到 data_root 之外，单独追加精确前缀。
+        paths.wal_dir.clone(),
+        paths.log_dir.clone(),
+    ] {
+        let text = dir.display().to_string().replace('/', "\\");
+        let prefix = if text.ends_with('\\') {
+            text
+        } else {
+            format!("{text}\\")
+        };
+        let prefix = prefix.to_lowercase();
+        if !out.contains(&prefix) {
+            out.push(prefix);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn resolved(root: &str) -> ResolvedPaths {
+        ResolvedPaths {
+            data_root: PathBuf::from(root),
+            wal_dir: PathBuf::from(root).join("var").join("wal"),
+            log_dir: PathBuf::from(root).join("var").join("log"),
+            sqlite_path: PathBuf::from(root).join("var").join("aegirn.db"),
+        }
+    }
+
+    /// Windows 主场景：配置与事件路径均为反斜杠。
+    #[test]
+    fn exclusions_cover_var_quarantine_temp_wal_and_log() {
+        let list = self_monitoring_exclusions(&resolved(r"D:\AEGIRN-data\runtime"));
+        assert!(list.contains(&r"d:\aegirn-data\runtime\var\".to_string()));
+        assert!(list.contains(&r"d:\aegirn-data\runtime\quarantine\".to_string()));
+        assert!(list.contains(&r"d:\aegirn-data\runtime\temp\".to_string()));
+        assert!(list.contains(&r"d:\aegirn-data\runtime\var\wal\".to_string()));
+        assert!(list.contains(&r"d:\aegirn-data\runtime\var\log\".to_string()));
+    }
+
+    /// data_root 携带正斜杠时必须归一化为反斜杠，否则永远匹配不到 ETW 事件路径。
+    #[test]
+    fn forward_slashes_are_normalized_to_backslashes() {
+        let list = self_monitoring_exclusions(&resolved("D:/AEGIRN-data/runtime"));
+        assert!(list.contains(&r"d:\aegirn-data\runtime\var\".to_string()), "{list:?}");
+        assert!(list.contains(&r"d:\aegirn-data\runtime\var\wal\".to_string()), "{list:?}");
+    }
+
+    /// 前缀必须小写、以反斜杠结尾：分发层的匹配是小写前缀比较，
+    /// 不带分隔符的 `var` 前缀会误伤 `var-foo` 之外的同名前缀路径族。
+    #[test]
+    fn prefixes_are_lowercase_and_separator_terminated() {
+        for prefix in self_monitoring_exclusions(&resolved(r"D:\AEGIRN-Data\RUNTIME")) {
+            assert!(prefix.ends_with('\\'), "prefix must end with separator: {prefix}");
+            assert_eq!(prefix, prefix.to_lowercase(), "prefix must be lowercase: {prefix}");
+        }
+    }
+
+    /// WAL/日志目录被配置成 data_root 之外时，精确前缀仍然生成（且不重复）。
+    #[test]
+    fn external_wal_and_log_dirs_are_included_without_duplicates() {
+        let mut paths = resolved(r"D:\AEGIRN-data\runtime");
+        paths.wal_dir = PathBuf::from(r"E:\wal-override");
+        let list = self_monitoring_exclusions(&paths);
+        assert!(list.contains(&r"e:\wal-override\".to_string()));
+        let unique: std::collections::HashSet<&String> = list.iter().collect();
+        assert_eq!(unique.len(), list.len());
+        assert_eq!(list.len(), 5, "var/quarantine/temp/wal/log 各一条: {list:?}");
+    }
+
+    /// aegirn.db-wal 落在 `<data_root>\var\` 下，必须命中豁免前缀。
+    #[test]
+    fn own_sqlite_wal_file_matches_the_exclusion() {
+        let list = self_monitoring_exclusions(&resolved(r"D:\AEGIRN-data\runtime"));
+        let wal = r"d:\aegirn-data\runtime\var\aegirn.db-wal";
+        assert!(
+            list.iter().any(|prefix| wal.starts_with(prefix.as_str())),
+            "aegirn.db-wal 必须命中自监控豁免: {list:?}"
+        );
+    }
 }

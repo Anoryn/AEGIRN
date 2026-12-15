@@ -9,7 +9,6 @@ import { PageHeading } from '../../app/presentation';
 import type { ThemePreference } from '../../app/presentation';
 import SystemHealth from '../health/SystemHealth';
 import PipelineDashboard from '../pipeline/PipelineDashboard';
-import TrustManager from './TrustManager';
 
 const storageOptions = [
   { value: 'sqlite', label: 'SQLite（默认，零配置）' },
@@ -92,7 +91,15 @@ export default function Settings({ appearance, notifications, openHealth }: {
             )}
             <Typography.Text type="secondary">切换后端后必须重启本机 AegirnService 才会生效。</Typography.Text>
           </section>
-          <TrustManager />
+          <section className="surface preference-panel" style={{ marginTop: 16 }}>
+            <h2 className="section-title">隐私与数据边界</h2>
+            <p className="muted" style={{ marginTop: 10 }}>
+              采集（ETW）、规则检测、行为关联与证据存储均在本机 AegirnService 与本地数据库中完成；
+              界面通过 127.0.0.1 本机 API（令牌鉴权）读取数据，不连接云端服务。
+              外观、提醒阅览状态等偏好保存在本应用 WebView 的本地存储中。
+              服务与诊断日志仅写入本机日志目录；如需修改采集范围，请查看服务状态中的采集器配置说明。
+            </p>
+          </section>
           </>
         )}
         {view === 'health' && <SystemHealth />}

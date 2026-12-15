@@ -1,13 +1,14 @@
 @echo off
 REM ============================================================================
-REM AEGIRN 前端开发进程（普通用户权限，禁用提权）
+REM AEGIRN frontend dev process (normal user rights, no elevation)
 REM
-REM 由 dev-desktop.cmd 通过 explorer.exe 启动，因此运行在交互式用户的中等
-REM 完整性级别：不继承管理员的 UAC 提权令牌。后端是 Windows 服务
-REM AegirnService，前端只连接 127.0.0.1:8787。
+REM Started by dev-desktop.cmd through explorer.exe, so this runs at the
+REM interactive user's medium integrity level and never inherits the admin
+REM UAC token. The backend is the Windows service AegirnService; the frontend
+REM only connects to 127.0.0.1:8787.
 REM
-REM 等价于在仓库根目录执行 `npm run tauri dev`：Tauri CLI 需要以仓库根为
-REM 工作目录才能找到 src-tauri/tauri.conf.json。
+REM Equivalent to running `npm run tauri dev` at the repo root: the Tauri CLI
+REM needs the repo root as working directory to find src-tauri/tauri.conf.json.
 REM ============================================================================
 setlocal
 cd /d "%~dp0.."

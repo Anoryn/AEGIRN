@@ -1,15 +1,19 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    AEGIRN 统一路径策略下的 Rust 开发检查入口。
+    Rust development check entry under the AEGIRN unified path policy.
 
 .DESCRIPTION
-    在任何 cargo 调用之前：
-    1) 解析并校验统一路径（构建缓存 / 临时目录 / 运行数据），打印可观测输出；
-    2) 检测到关键路径落在 C 盘时明确报警（不静默继续）；
-    3) 检查 backend/target 实际占用与 D 盘剩余空间；预计超限时停止，绝不自动清理。
+    Before any cargo call:
+    1) Resolve and validate the unified paths (build cache / temp dir / runtime
+       data) and print observable output;
+    2) Warn explicitly when a project-controlled path lands on the C: drive
+       (never continue silently);
+    3) Check actual backend/target usage and free space on the target drive;
+       stop when the projected budget is exceeded -- never clean up automatically.
 
-    约束（与项目硬性规则一致）：不执行 cargo clean，不删除任何构建产物或缓存。
+    Constraint (mirrors the project hard rules): no cargo clean, no deletion of
+    any build artifacts or caches.
 #>
 [CmdletBinding()]
 param(
@@ -19,7 +23,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# --- 统一路径策略常量 --------------------------------------------------------
+# --- Unified path policy constants -------------------------------------------
 $DataRoot = 'D:\AEGIRN-data'
 $CargoHome = Join-Path $DataRoot 'cargo-home'
 $RustupHome = Join-Path $DataRoot 'rustup-home'
@@ -52,7 +56,7 @@ function Test-OnSystemDrive {
     return $pathRoot -ieq $systemRoot
 }
 
-# --- 1) 目录就绪 ------------------------------------------------------------
+# --- 1) Directory readiness --------------------------------------------------
 foreach ($dir in @($CargoHome, $RustupHome, $TempDir, $RuntimeDir)) {
     if (!(Test-Path -LiteralPath $dir)) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -60,7 +64,7 @@ foreach ($dir in @($CargoHome, $RustupHome, $TempDir, $RuntimeDir)) {
     }
 }
 
-# --- 2) 进程级环境变量（子进程 cargo/rustc/测试全部继承）--------------------
+# --- 2) Process-level environment variables (inherited by all cargo/rustc/test subprocesses) ---
 $env:CARGO_HOME = $CargoHome
 $env:RUSTUP_HOME = $RustupHome
 $env:TMP = $TempDir
@@ -69,7 +73,7 @@ if (!(Test-Path -LiteralPath (Join-Path $RustupHome 'toolchains'))) {
     throw "RUSTUP_HOME=$RustupHome has no toolchains; set it back or copy the toolchain first."
 }
 
-# --- 3) 可观测输出 ----------------------------------------------------------
+# --- 3) Observable output ----------------------------------------------------
 Write-Output "repo root      : $RepoRoot"
 Write-Output "cargo home     : $env:CARGO_HOME"
 Write-Output "rustup home    : $env:RUSTUP_HOME"
@@ -77,7 +81,7 @@ Write-Output "temp (TMP/TEMP): $env:TEMP"
 Write-Output "data root      : $env:AEGIRN_DATA_DIR"
 Write-Output "target dir     : $TargetDir"
 
-# --- 4) C 盘写入报警 --------------------------------------------------------
+# --- 4) C: drive write warning -----------------------------------------------
 $cPaths = @()
 foreach ($pair in @(
         @('CARGO_HOME', $env:CARGO_HOME),
@@ -101,7 +105,7 @@ if ($cPaths.Count -gt 0) {
 }
 Write-Output 'path policy    : ok (no project-controlled path on C:)'
 
-# --- 5) 磁盘与 target 预算 ---------------------------------------------------
+# --- 5) Disk and target budget -----------------------------------------------
 $targetBytes = Get-DirBytes $TargetDir
 $volume = Get-Volume -DriveLetter ([IO.Path]::GetPathRoot($TargetDir).TrimEnd('\').TrimEnd(':'))
 if (!$volume) { throw "cannot read volume for $TargetDir" }
@@ -113,12 +117,13 @@ if ($targetBytes -ge $TargetLimitBytes) {
     throw ('backend/target already exceeds the 10GB hard limit ({0}); refusing to build. ' +
         'Clean it manually after finishing the current task.' -f (Format-Gb $targetBytes))
 }
-# 安全余量：至少留 15GB，避免一次构建把目标盘写满（脚本不清理任何产物）。
+# Safety margin: keep at least 15GB free so one build cannot fill the target
+# drive (this script never cleans up artifacts).
 if ($freeBytes -lt 15GB) {
     throw ('free space on the target volume is below the 15GB safety margin ({0})' -f (Format-Gb $freeBytes))
 }
 
-# --- 6) 执行 ----------------------------------------------------------------
+# --- 6) Execute --------------------------------------------------------------
 Push-Location $BackendRoot
 try {
     & cargo check --locked --package $Package

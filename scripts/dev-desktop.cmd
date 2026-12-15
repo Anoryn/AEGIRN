@@ -1,22 +1,23 @@
 @echo off
 REM ============================================================================
-REM AEGIRN 开发启动脚本（Windows 服务 + 普通用户前端）
+REM AEGIRN dev bootstrap (Windows service + unelevated desktop UI)
 REM
-REM 进程模型：
-REM   aegirn-service.exe  -> Windows 服务 AegirnService（SCM / LocalSystem 常驻）
-REM   aegirn-desktop.exe  -> 普通用户权限的 UI 壳（不启动/不管理后端）
-REM   二者仅通过 127.0.0.1:8787 通信。
+REM Process model:
+REM   aegirn-service.exe  -> Windows service AegirnService (SCM / LocalSystem)
+REM   aegirn-desktop.exe  -> normal-user UI shell (does not start/manage backend)
+REM   The two communicate only over 127.0.0.1:8787.
 REM
-REM 本脚本需要管理员权限：安装/删除 Windows 服务、写机器级环境变量。
-REM 前端由 explorer.exe 以当前登录用户的普通权限启动（见 dev-ui.cmd），
-REM 避免 UI 继承本控制台的管理员令牌。
+REM This script requires Administrator privileges: it installs/deletes the
+REM Windows service and writes machine-level environment. The frontend is
+REM started by explorer.exe with the current user's normal rights (see
+REM dev-ui.cmd) so the UI never inherits this console's admin token.
 REM ============================================================================
 setlocal EnableExtensions
 
 set "SERVICE_NAME=AegirnService"
 set "SERVICE_DISPLAY_NAME=AEGIRN Security Service"
 
-REM ---- 1. 提权检查（保留）----------------------------------------------------
+REM ---- 1. Elevation check ----------------------------------------------------
 net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo AEGIRN service installation requires Administrator privileges.
@@ -48,9 +49,9 @@ echo   binary   : %SERVICE_BIN%
 echo   log file : %LOG_DIR%\aegirn-service.log
 echo.
 
-REM ---- 2. 编译后端（release）-------------------------------------------------
+REM ---- 2. Build the backend (release) ----------------------------------------
 echo [1/7] Building backend: cargo build -p aegirn-app --release
-REM 预置外置 Cargo 缓存，保持 target 路径不变。
+REM Seed the external Cargo cache while keeping the target path unchanged.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\prepare-desktop-cargo-cache.ps1"
 if errorlevel 1 goto :fail
 
@@ -64,10 +65,12 @@ if not exist "%SERVICE_BIN%" (
     goto :fail
 )
 
-REM ---- 3. 准备服务运行所需的引导环境 ------------------------------------------
-REM 服务由 SCM 启动，LocalSystem 服务继承的是 services.exe 开机时的环境块
-REM （微软 KB821761：setx /M 后不重启系统，服务可能读不到新变量）。
-REM 因此把配置路径/数据目录/令牌写入确定性的引导文件，服务启动时最早读取：
+REM ---- 3. Write the bootstrap environment the service needs ------------------
+REM The service is started by SCM; a LocalSystem service inherits the
+REM environment block captured by services.exe at boot (Microsoft KB821761:
+REM after setx /M without a reboot, services may not see new variables).
+REM Therefore the config path / data dir / token are written into a
+REM deterministic bootstrap file read first at service startup:
 REM   %ProgramData%\AEGIRN Security\service.env
 echo [2/7] Writing service bootstrap environment for %SERVICE_NAME%
 
@@ -81,7 +84,7 @@ if not exist "%SERVICE_ENV_DIR%" (
     )
 )
 
-REM 复用已有令牌，避免每次开发启动都让已打开的 UI 失效。
+REM Reuse the existing token so an already-open UI is not invalidated on every dev start.
 set "TOKEN="
 if exist "%SERVICE_ENV_FILE%" (
     for /f "usebackq tokens=1,* delims==" %%A in (`findstr /b /c:"AEGIRN_API_TOKEN=" "%SERVICE_ENV_FILE%"`) do set "TOKEN=%%B"
@@ -94,7 +97,8 @@ if not defined TOKEN (
     goto :fail
 )
 
-REM 数据库 URL 若已在机器/用户环境配置过，一并固化到引导文件（SCM 环境块可能过期）。
+REM If a database URL is already configured at machine/user level, persist it
+REM into the bootstrap file as well (the SCM environment block may be stale).
 set "DBURL="
 for /f "usebackq delims=" %%D in (`powershell.exe -NoProfile -Command "[Environment]::GetEnvironmentVariable('AEGIRN_DATABASE_URL','Machine')"`) do set "DBURL=%%D"
 if not defined DBURL (
@@ -105,13 +109,17 @@ if not defined DBURL (
 >> "%SERVICE_ENV_FILE%" echo AEGIRN_CONFIG_PATH=%SERVICE_CONFIG%
 >> "%SERVICE_ENV_FILE%" echo AEGIRN_DATA_DIR=%DATA_ROOT%
 >> "%SERVICE_ENV_FILE%" echo AEGIRN_API_TOKEN=%TOKEN%
+REM Dev combination: release backend + `tauri dev` UI on http://localhost:1420.
+REM The backend only honors this when it opts in at startup (service_env allowlist).
+>> "%SERVICE_ENV_FILE%" echo AEGIRN_DEV_CORS=1
 if defined DBURL (
     >> "%SERVICE_ENV_FILE%" echo AEGIRN_DATABASE_URL=%DBURL%
 ) else (
     echo       [WARN] AEGIRN_DATABASE_URL is not configured; the service will run degraded ^(no MySQL persistence^).
 )
-REM 最小权限：SYSTEM 只读、管理员可改、Users 只读（普通用户 UI 需要读取令牌）。
-REM SID 与系统语言无关；失败不阻断开发启动。
+REM Least privilege: SYSTEM read-only, Administrators full, Users read-only
+REM (the normal-user UI needs to read the token).
+REM SIDs are language-independent; a failure does not block the dev start.
 icacls "%SERVICE_ENV_FILE%" /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" >nul 2>&1
 
 echo       bootstrap file     = %SERVICE_ENV_FILE%
@@ -119,7 +127,7 @@ echo       AEGIRN_CONFIG_PATH = %SERVICE_CONFIG%
 echo       AEGIRN_DATA_DIR    = %DATA_ROOT%
 echo       AEGIRN_API_TOKEN   = (set, value hidden)
 
-REM ---- 4. 停止旧服务（如果有）-----------------------------------------------
+REM ---- 4. Stop the old service (if any) --------------------------------------
 echo [3/7] Stopping existing service (if any)
 sc stop %SERVICE_NAME% >nul 2>&1
 for /l %%i in (1,1,15) do (
@@ -129,10 +137,11 @@ for /l %%i in (1,1,15) do (
 )
 :stopped
 
-REM ---- 5. 删除旧服务（如果有）-----------------------------------------------
+REM ---- 5. Delete the old service (if any) ------------------------------------
 echo [4/7] Deleting existing service (if any)
 sc delete %SERVICE_NAME% >nul 2>&1
-REM 服务被标记删除后句柄释放需要时间；等 sc query 返回 1060 再创建。
+REM A service marked for deletion needs time to release handles; wait for
+REM sc query to return 1060 before creating.
 for /l %%i in (1,1,15) do (
     sc query %SERVICE_NAME% >nul 2>&1
     if errorlevel 1 goto :deleted
@@ -140,7 +149,7 @@ for /l %%i in (1,1,15) do (
 )
 :deleted
 
-REM ---- 6. 安装并启动新服务 ---------------------------------------------------
+REM ---- 6. Install and start the new service ----------------------------------
 echo [5/7] Creating service %SERVICE_NAME%
 sc create %SERVICE_NAME% binPath= "\"%SERVICE_BIN%\"" start= auto DisplayName= "%SERVICE_DISPLAY_NAME%"
 if errorlevel 1 (
@@ -174,10 +183,11 @@ if not defined SERVICE_RUNNING (
 )
 echo       Service is RUNNING. Log: %LOG_DIR%\aegirn-service.log
 
-REM ---- 7. 以普通用户权限启动前端 ---------------------------------------------
+REM ---- 7. Launch the frontend as the normal user -----------------------------
 echo [7/7] Launching desktop UI as the signed-in user (no elevation)
 echo       npm run tauri dev  ^(scripts\dev-ui.cmd^)
-REM explorer.exe 以交互式 shell（中等完整性）启动脚本，避免 UI 继承管理员令牌。
+REM explorer.exe starts the script in the interactive shell (medium integrity),
+REM so the UI never inherits the admin token.
 start "" explorer.exe "%~dp0dev-ui.cmd"
 
 echo.

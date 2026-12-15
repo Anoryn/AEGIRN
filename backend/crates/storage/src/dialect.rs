@@ -120,10 +120,60 @@ pub fn translate_sql<'a>(sql: &'a str, dialect: Dialect) -> Cow<'a, str> {
     let out = strip_case_insensitive(&out, "CHARACTER SET UTF8MB4");
     let out = strip_case_insensitive(&out, "COLLATE UTF8MB4_0900_AI_CI");
     let out = strip_case_insensitive(&out, "COLLATE UTF8MB4_UNICODE_CI");
+    // MySQL 索引提示（如 `FORCE INDEX (idx_type_time)`）在 SQLite 中是语法
+    // 错误（`near "FORCE"`）：SQLite 无对应语法，且删除不影响语义正确性。
+    let out = strip_index_hints(&out);
     let out = regex_replace_ci(&out, "INSERT IGNORE INTO", "INSERT OR IGNORE INTO");
     let out = regex_replace_ci(&out, "ON DUPLICATE KEY UPDATE", "ON CONFLICT DO UPDATE SET");
     let out = replace_values_calls(&out);
     Cow::Owned(out)
+}
+
+/// 剥离 MySQL 索引提示：`[FORCE|IGNORE|USE] INDEX (name[, ...])` 整段删除。
+/// 只在提示词前是非标识符字符（或串首）时生效，避免误伤含 index 的列名/别名。
+fn strip_index_hints(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let lower: Vec<char> = input.to_ascii_lowercase().chars().collect();
+    let words: [&[char]; 3] = [&['f', 'o', 'r', 'c', 'e'], &['i', 'g', 'n', 'o', 'r', 'e'], &['u', 's', 'e']];
+    let index_word: &[char] = &['i', 'n', 'd', 'e', 'x'];
+    let mut i = 0usize;
+    while i < chars.len() {
+        let boundary_before = i == 0 || !lower[i - 1].is_ascii_alphanumeric() && lower[i - 1] != '_';
+        let mut matched = false;
+        if boundary_before {
+            for word in words {
+                if lower[i..].starts_with(word) {
+                    let mut j = i + word.len();
+                    while j < chars.len() && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    if lower[j..].starts_with(index_word) {
+                        j += index_word.len();
+                        while j < chars.len() && chars[j].is_whitespace() {
+                            j += 1;
+                        }
+                        if j < chars.len() && chars[j] == '(' {
+                            if let Some(end) = matching_paren(&chars, j) {
+                                i = end + 1;
+                                while i < chars.len() && chars[i].is_whitespace() {
+                                    i += 1;
+                                }
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -227,18 +277,29 @@ fn inner_translate(args: &str) -> String {
     }
 }
 
-/// JSON_QUOTE(?)/JSON_QUOTE('"x"') 在 SQLite 下只需要原始值。
+/// JSON_QUOTE(?)/JSON_QUOTE('"x"') 在 SQLite 下的等价形式。
+///
+/// 返回值必须是可以直接出现在 `value = <这里>` 的 SQL 片段：
+/// - `'"command_line"'` 这类 MySQL JSON 字符串字面量 → SQL 单引号字面量 `'command_line'`；
+///   绝不能输出裸标识符（`value = command_line` 会被解析为列名，
+///   在 DQS=0 的 SQLite 下报 `no such column`）。
+/// - `JSON_QUOTE(?)` 绑定形式 → 裸 `?`：`json_each` 的 `value` 已是去引号
+///   的标量文本，与 MySQL `JSON_CONTAINS` 的成员匹配语义一致；
+///   输出 `json_quote(?)` 会得到带引号的 JSON 文本，永远匹配不上。
 fn unquote_json_literal(arg: &str) -> String {
     let arg = arg.trim();
     if arg.len() >= 2 && arg.starts_with('\'') && arg.ends_with('\'') {
         let raw = &arg[1..arg.len() - 1].replace("''", "'");
-        let bytes = raw.as_bytes();
-        if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-            return raw[1..raw.len() - 1].to_string();
+        if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+            // JSON 字符串字面量文本 -> SQL 单引号字面量（去掉 JSON 引号）。
+            let inner = raw[1..raw.len() - 1].replace('\'', "''");
+            return format!("'{inner}'");
         }
-        return raw.to_string();
+        let escaped = raw.replace('\'', "''");
+        return format!("'{escaped}'");
     }
     if arg.to_ascii_uppercase().starts_with("JSON_QUOTE(") {
+        // 绑定参数是裸字符串值，与 json_each 的 value 直接比较。
         let chars: Vec<char> = arg.chars().collect();
         if let Some(end) = matching_paren(&chars, chars.iter().position(|c| *c == '(').unwrap()) {
             let inner: String = chars[chars.iter().position(|c| *c == '(').unwrap() + 1..end]
@@ -698,9 +759,37 @@ mod tests {
     fn sqlite_translates_json_contains() {
         let sql = "JSON_CONTAINS(JSON_EXTRACT(payload, '$.answer_ips'), JSON_QUOTE(?))";
         let out = translate_sql(sql, Dialect::SQLITE);
+        // json_each 的 value 是去引号的标量文本，绑定值本身即裸字符串，直接比较。
         assert_eq!(
             out,
             "EXISTS (SELECT 1 FROM json_each(json_extract(payload, '$.answer_ips')) WHERE value = ?)"
         );
+    }
+
+    /// MySQL 双引号 JSON 字符串字面量必须翻译成 SQL 字面量；裸标识符会在
+    /// DQS=0 的 SQLite 下报 `no such column`（进程列表 503 的根因）。
+    #[test]
+    fn sqlite_translates_json_contains_literal() {
+        let sql = "JSON_CONTAINS(JSON_EXTRACT(payload, '$.completeness'), '\"command_line\"') = 0";
+        let out = translate_sql(sql, Dialect::SQLITE);
+        assert!(
+            out.contains("WHERE value = 'command_line') = 0"),
+            "actual: {out}"
+        );
+        assert!(!out.contains("= command_line"), "actual: {out}");
+    }
+
+    /// FORCE INDEX / IGNORE INDEX 在 SQLite 是语法错误，必须整体剥离。
+    #[test]
+    fn sqlite_strips_index_hints() {
+        let sql = "SELECT event_id FROM security_event FORCE INDEX (idx_type_time) WHERE event_type = 'network' ORDER BY event_time DESC LIMIT ?";
+        let out = translate_sql(sql, Dialect::SQLITE);
+        assert!(!out.to_ascii_uppercase().contains("FORCE INDEX"), "actual: {out}");
+        assert!(!out.to_ascii_uppercase().contains("(IDX_TYPE_TIME)"), "actual: {out}");
+        assert!(out.contains("WHERE event_type = 'network'"), "actual: {out}");
+        // 不误伤含 "index" 的普通标识符。
+        let plain = "SELECT index_name FROM t_index WHERE index_name = 'x'";
+        let out2 = translate_sql(plain, Dialect::SQLITE);
+        assert_eq!(out2, plain);
     }
 }

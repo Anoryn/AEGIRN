@@ -21,13 +21,16 @@ const tabs: { key: InsightsView; label: string }[] = [
 export default function Insights({
   initialInvestigation,
   initialContext = null,
+  initialView = null,
 }: {
   initialInvestigation: InvestigationTarget | null;
   /** 由其他页面（如风险详情关联跳转）带入的视图与筛选条件。 */
   initialContext?: InsightsContext | null;
+  /** 外壳导航指定的初始视图（如首页信号通道点击）。 */
+  initialView?: InsightsView | null;
 }) {
   const [view, setView] = useState<InsightsView>(
-    initialContext?.view ?? (initialInvestigation ? 'investigation' : 'activity'),
+    initialContext?.view ?? (initialInvestigation ? 'investigation' : initialView ?? 'activity'),
   );
   const [target, setTarget] = useState(initialInvestigation);
   function investigate(next: InvestigationTarget) {
@@ -36,7 +39,7 @@ export default function Insights({
   }
   return (
     <section className="page-shell">
-      <PageHeading title="安全洞察" description="从本机活动时间线追溯应用、文件和网络证据。" />
+      <PageHeading title="活动追踪" description="从本机活动时间线追溯应用、文件和网络证据。" />
       <Tabs className="subview-tabs" activeKey={view} onChange={(key) => setView(key as InsightsView)} items={tabs} />
       <div className="embedded-page">
         {view === 'activity' && <EventExplorer key="activity" />}

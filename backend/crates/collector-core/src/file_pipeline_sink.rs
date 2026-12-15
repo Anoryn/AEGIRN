@@ -13,6 +13,7 @@ use crate::file_normalize::{FileEventNormalizer, ResolvedFileEvent};
 use crate::file_sink::{FileAlert, FileAlertKind, ResolvedFileEventSink};
 use crate::pipeline_sink::map_outcome;
 use crate::sink::SubmitOutcome;
+use crate::size_format::format_bytes;
 
 /// 文件事件流水线接收器。
 pub struct FilePipelineEventSink {
@@ -63,8 +64,11 @@ impl ResolvedFileEventSink for FilePipelineEventSink {
                     rule_version: "1.0.0".to_string(),
                     risk_level: if alert.removable_drive { "critical" } else { "high" }.to_string(),
                     reason: format!(
-                        "检测到大文件外发：{}（{} 秒内累计 {} 字节，阈值 {} 字节）",
-                        alert.path, alert.window_secs, alert.total_bytes, alert.threshold_bytes,
+                        "检测到大文件外发：{}（{} 秒内累计 {}，阈值 {}）",
+                        alert.path,
+                        alert.window_secs,
+                        format_bytes(alert.total_bytes),
+                        format_bytes(alert.threshold_bytes),
                     ),
                     confidence: 0.8,
                     evidence: serde_json::json!({
@@ -73,6 +77,10 @@ impl ResolvedFileEventSink for FilePipelineEventSink {
                         "file_path": alert.path,
                         "total_bytes": alert.total_bytes,
                         "threshold_bytes": alert.threshold_bytes,
+                        // 人类可读展示口径（1024 进制，最多 2 位小数去尾 0），
+                        // 供前端直接展示；原始字节字段保留用于计算。
+                        "total_display": format_bytes(alert.total_bytes),
+                        "threshold_display": format_bytes(alert.threshold_bytes),
                         "window_secs": alert.window_secs,
                         "removable_drive": alert.removable_drive,
                         "detector": "collector-file",
@@ -285,6 +293,57 @@ mod tests {
             process_instance_id: None,
             correlation_id: None,
         }
+    }
+
+    /// 大文件写入告警：reason 使用人类可读单位（KB/MB/GB），不得出现"字节"；
+    /// evidence 保留原始字节字段用于计算，并提供 display 展示字段。
+    #[tokio::test]
+    async fn large_file_write_alert_formats_bytes_for_humans() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = PipelineConfig {
+            queue_capacity: 8,
+            consumer_count: 1,
+            ..Default::default()
+        };
+        let mut manager = PipelineManager::new(
+            config,
+            Arc::new(Counting {
+                count: count.clone(),
+                events: events.clone(),
+            }),
+        )
+        .unwrap();
+        let producer = manager.start().await.unwrap().producer;
+        let sink = FilePipelineEventSink::new(producer, FileEventNormalizer::new(DeviceId::new()));
+
+        let mut alert = drop_alert(FileAlertKind::LargeFileWrite, r"D:\docs\archive.iso", None);
+        alert.total_bytes = 52432840;
+        alert.threshold_bytes = 50 * 1024 * 1024;
+        alert.window_secs = 60;
+        sink.submit_alert(alert).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let captured = events.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1);
+        let payload: RiskEventPayload = serde_json::from_value(captured[0].payload.clone())
+            .expect("大文件告警 payload 必须能被 RiskEventPayload 解析");
+        assert_eq!(payload.rule_id, "large_file_write");
+        assert!(
+            !payload.reason.contains("字节"),
+            "reason 不得出现原始字节数: {}",
+            payload.reason
+        );
+        assert!(payload.reason.contains("50 MB"), "reason: {}", payload.reason);
+        assert!(payload.reason.contains("阈值 50 MB"), "reason: {}", payload.reason);
+        // 原始字节保留用于计算。
+        assert_eq!(payload.evidence["total_bytes"], 52432840);
+        assert_eq!(payload.evidence["threshold_bytes"], 50 * 1024 * 1024);
+        // 展示字段与前端 formatBytes 同语义。
+        assert_eq!(payload.evidence["total_display"], "50 MB");
+        assert_eq!(payload.evidence["threshold_display"], "50 MB");
+
+        manager.shutdown().await.unwrap();
     }
 
     /// 采集器落地告警必须以标准 RiskEventPayload 进入流水线：

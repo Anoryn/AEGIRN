@@ -41,6 +41,7 @@ pub mod persistence_metrics;
 pub mod persistence_sink;
 pub mod pipeline_sink;
 pub mod sink;
+pub mod size_format;
 
 pub use bridge::{channel, Bridge, BridgeOffer, EventBridge, FileEventBridge};
 pub use config::{

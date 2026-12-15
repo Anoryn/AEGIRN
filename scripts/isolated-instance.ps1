@@ -156,8 +156,8 @@ function New-InstanceConfig($Record) {
     }
 
     $raw = $cfg | ConvertTo-Json -Depth 12
-    # PS 5.1 的 -Encoding utf8 会写入 BOM，Rust 侧 serde_json 会以
-    # "expected value at line 1 column 1" 拒绝。必须显式无 BOM 写入。
+    # PS 5.1's -Encoding utf8 writes a BOM, which Rust-side serde_json rejects
+    # with "expected value at line 1 column 1". Write explicitly without BOM.
     Write-TextNoBom -Path $Record.config_path -Text $raw
 }
 

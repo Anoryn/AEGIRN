@@ -63,7 +63,7 @@
     ]
   },
   "network_collector": {
-    "enabled": false,
+    "enabled": true,
     "required": false,
     "session_name": "AEGIRN-NetworkCollector",
     "include_send_recv": false,
@@ -72,7 +72,7 @@
     "shutdown_timeout_ms": 3000
   },
   "dns_collector": {
-    "enabled": false,
+    "enabled": true,
     "required": false,
     "session_name": "AEGIRN-DnsCollector",
     "bridge_capacity": 4096,

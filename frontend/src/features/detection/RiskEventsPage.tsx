@@ -4,7 +4,6 @@ import {
   Button,
   Card,
   DatePicker,
-  Drawer,
   Empty,
   Input,
   Select,
@@ -172,8 +171,8 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
   }
 
   const review = detailRow && reviews?.value[reviewId(detailRow)];
-   const hasNext = Boolean(page?.next_cursor);
-  const drawerTitle = detailView === 'source' ? '原始事件详情' : '风险事件详情';
+  const hasNext = Boolean(page?.next_cursor);
+  const detailTitle = detailView === 'source' ? '原始事件详情' : '风险事件详情';
 
   return (
     <div className="page-shell">
@@ -191,18 +190,20 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
         </Space>
       </div>
 
-      {error && (
-        <Alert
-          type="error"
-          showIcon
-          message={page ? '刷新失败，列表为上一次成功查询的结果' : '风险事件查询失败'}
-          description={error}
-          action={<Button size="small" onClick={() => void listQuery.refetch()}>重试</Button>}
-          style={{ marginBottom: 16 }}
-        />
-      )}
+      <div className="evidence-split">
+        <div className="list-pane">
+          {error && (
+            <Alert
+              type="error"
+              showIcon
+              message={page ? '刷新失败，列表为上一次成功查询的结果' : '风险事件查询失败'}
+              description={error}
+              action={<Button size="small" onClick={() => void listQuery.refetch()}>重试</Button>}
+              style={{ marginBottom: 16 }}
+            />
+          )}
 
-      <Card>
+          <Card>
         <Space wrap className="filter-bar" style={{ marginBottom: 12 }}>
           <Select
             allowClear
@@ -292,7 +293,8 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
                     const dropKind = fileDropKind(row.rule_id);
                     const drop = dropKind ? fileDropDisplay(row.reason, dropKind) : null;
                     return (
-                      <li key={reviewId(row)} data-priority={!status && ['high', 'critical'].includes(row.risk_level)} data-drop={dropKind ?? undefined}>
+                      <li key={reviewId(row)} data-priority={!status && ['high', 'critical'].includes(row.risk_level)} data-drop={dropKind ?? undefined}
+                        data-selected={detailRow?.event_id === row.event_id && detailRow?.event_time === row.event_time ? 'true' : undefined}>
                         {drop
                           ? <Tag color={drop.tagColor}>{drop.tagLabel}</Tag>
                           : <Tag color={risk.color}>{risk.label}</Tag>}
@@ -306,7 +308,7 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
                           onClick={() => void requestFileDropQuarantine(row, (input) => quarantineFile.mutateAsync(input), () => void listQuery.refetch())}>移至隔离区</Button>}
                         {reviews && <Tag>{reviewLabel(status)}</Tag>}
                         <TrustAlertButton row={row} onTrusted={() => void listQuery.refetch()} />
-                        <Button type="link" aria-label="详情" icon={<ArrowRightOutlined />} onClick={() => void openDetail(row)}>详情</Button>
+                        <Button type="link" aria-label="详情" title={`查看 ${row.reason || '风险事件'} 详情`} icon={<ArrowRightOutlined />} onClick={() => void openDetail(row)}>详情</Button>
                       </li>
                     );
                   })}
@@ -380,89 +382,95 @@ export default function RiskEventsPage({ initialLevel, initialEvent, reviews, on
         )}
       </Card>
       </details>
+        </div>
 
-      <Drawer
-        title={
-          <Space size={8}>
-            {detailView === 'source' && (
-              <Button
-                size="small"
-                type="text"
-                icon={<ArrowLeftOutlined />}
-                onClick={() => {
+        <aside className="detail-pane surface" aria-live="polite" aria-label="事件证据详情">
+          {detailOpen && detailView === 'source' && linkedEventId && detailRow ? (
+            <>
+              <div className="section-header">
+                <Space size={8}>
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<ArrowLeftOutlined />}
+                    onClick={() => {
+                      setDetailView('risk');
+                      setLinkedEventId(null);
+                    }}
+                  >
+                    返回风险详情
+                  </Button>
+                  <h2 className="section-title">{detailTitle}</h2>
+                </Space>
+              </div>
+              <LinkedEventView
+                eventId={linkedEventId}
+                sourceEventTime={detail?.source_event_time ?? detailRow.source_event_time}
+                windowSeconds={evidenceWindowSeconds(detail?.evidence ?? null)}
+                onBack={() => {
                   setDetailView('risk');
                   setLinkedEventId(null);
                 }}
-              >
-                返回
-              </Button>
-            )}
-            <span>{drawerTitle}</span>
-          </Space>
-        }
-        width="min(680px, 100vw)"
-        open={detailOpen}
-        onClose={closeDetail}
-        destroyOnHidden
-      >
-        {detailOpen && detailView === 'source' && linkedEventId && detailRow ? (
-          <LinkedEventView
-            eventId={linkedEventId}
-            sourceEventTime={detail?.source_event_time ?? detailRow.source_event_time}
-            windowSeconds={evidenceWindowSeconds(detail?.evidence ?? null)}
-            onBack={() => {
-              setDetailView('risk');
-              setLinkedEventId(null);
-            }}
-          />
-        ) : detailOpen && detailRow ? (
-          <>
-            {reviews && (
-              <div className="review-actions">
-                <Space wrap>
-                  <Tag>{reviewLabel(review || undefined)}</Tag>
-                  <Button size="small" onClick={() => updateReview(review === 'read' ? undefined : 'read')}>
-                    {review === 'read' ? '标为未读' : '标为已读'}
-                  </Button>
-                  <Button size="small" onClick={() => updateReview(review === 'ignored' ? undefined : 'ignored')}>
-                    {review === 'ignored' ? '取消忽略' : '忽略提醒'}
-                  </Button>
-                </Space>
-                {reviews.storageError && <Alert type="error" showIcon message="无法保存阅览状态，请重试。" />}
+              />
+            </>
+          ) : detailOpen && detailRow ? (
+            <>
+              <div className="section-header" style={{ marginBottom: 16 }}>
+                <h2 className="section-title">{detailTitle}</h2>
+                <Button size="small" type="text" aria-label="关闭详情" onClick={closeDetail}>关闭</Button>
               </div>
-            )}
-            {detailError && detailRow.event_time && <Button onClick={() => { setDetailLocalError(null); void detailQuery.refetch(); }}>重试详情</Button>}
-            <RiskEventDetail
-            row={detailRow}
-            detail={detail}
-            loading={detailLoading}
-            error={detailError}
-            rules={rules}
-            rulesError={rulesError}
-            onOpenContext={onOpenContext}
-            evidenceView={{
-              data: evidenceQuery.data ?? null,
-              loading: evidenceQuery.isFetching,
-              error: evidenceQuery.error
-                ? describeFailure(evidenceQuery.error, '证据端点不可用')
-                : null,
-              onRetry: () => void evidenceQuery.refetch(),
-            }}
-            onOpenSourceEvent={(eventId) => {
-              setLinkedEventId(eventId);
-              setDetailView('source');
-            }}
-          />
-            {reviews && (
-              <section className="risk-guidance">
-                <h3>分析与处理建议</h3>
-                <p>AI 分析服务未接入。可先核对事件时间、关联应用和网络地址，再与自己的操作记录比对。</p>
-                {onInvestigate && <Button onClick={() => onInvestigate(detailRow)}>在安全洞察中调查</Button>}
-              </section>
-            )}
-          </>
-        ) : null}
-      </Drawer>
+              {reviews && (
+                <div className="review-actions">
+                  <Space wrap>
+                    <Tag>{reviewLabel(review || undefined)}</Tag>
+                    <Button size="small" onClick={() => updateReview(review === 'read' ? undefined : 'read')}>
+                      {review === 'read' ? '标为未读' : '标为已读'}
+                    </Button>
+                    <Button size="small" onClick={() => updateReview(review === 'ignored' ? undefined : 'ignored')}>
+                      {review === 'ignored' ? '取消忽略' : '忽略提醒'}
+                    </Button>
+                  </Space>
+                  {reviews.storageError && <Alert type="error" showIcon message="无法保存阅览状态，请重试。" />}
+                </div>
+              )}
+              {detailError && detailRow.event_time && <Button onClick={() => { setDetailLocalError(null); void detailQuery.refetch(); }}>重试详情</Button>}
+              <RiskEventDetail
+                row={detailRow}
+                detail={detail}
+                loading={detailLoading}
+                error={detailError}
+                rules={rules}
+                rulesError={rulesError}
+                onOpenContext={onOpenContext}
+                evidenceView={{
+                  data: evidenceQuery.data ?? null,
+                  loading: evidenceQuery.isFetching,
+                  error: evidenceQuery.error
+                    ? describeFailure(evidenceQuery.error, '证据端点不可用')
+                    : null,
+                  onRetry: () => void evidenceQuery.refetch(),
+                }}
+                onOpenSourceEvent={(eventId) => {
+                  setLinkedEventId(eventId);
+                  setDetailView('source');
+                }}
+              />
+              {reviews && (
+                <section className="risk-guidance">
+                  <h3>分析与处理建议</h3>
+                  <p>AI 分析服务未接入。可先核对事件时间、关联应用和网络地址，再与自己的操作记录比对。</p>
+                  {onInvestigate && <Button onClick={() => onInvestigate(detailRow)}>在活动追踪中调查</Button>}
+                </section>
+              )}
+            </>
+          ) : (
+            <Empty
+              description="在左侧选择一条提醒查看证据"
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+            />
+          )}
+        </aside>
+      </div>
     </div>
   );
 }

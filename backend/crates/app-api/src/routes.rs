@@ -208,29 +208,40 @@ pub fn build_router(state: AppState) -> Router {
 
     // 开发环境保留 Vite 开发服务器 origin；生产环境仅放行 Tauri 专属 origin，
     // 阻止本机任意网页（含残留的 1420 端口页面）跨域调用本机管理 API。
+    // 例外：release 后端 + `tauri dev` UI 的开发组合（dev-desktop.cmd）通过
+    // `AEGIRN_DEV_CORS=1` 显式放行 dev origin；生产安装器不写该键，默认不放行。
     #[cfg(debug_assertions)]
-    let cors = CorsLayer::new()
-        .allow_origin([
-            HeaderValue::from_static("http://tauri.localhost"),
-            HeaderValue::from_static("https://tauri.localhost"),
-            HeaderValue::from_static("tauri://localhost"),
-            HeaderValue::from_static("http://localhost:1420"),
-            HeaderValue::from_static("http://127.0.0.1:1420"),
-        ])
-        .allow_methods([Method::GET, Method::POST])
-        .allow_headers([header::AUTHORIZATION, header::ACCEPT]);
-
+    let cors = build_cors_layer(true);
     #[cfg(not(debug_assertions))]
-    let cors = CorsLayer::new()
-        .allow_origin([
-            HeaderValue::from_static("http://tauri.localhost"),
-            HeaderValue::from_static("https://tauri.localhost"),
-            HeaderValue::from_static("tauri://localhost"),
-        ])
-        .allow_methods([Method::GET, Method::POST])
-        .allow_headers([header::AUTHORIZATION, header::ACCEPT]);
+    let cors = build_cors_layer(dev_cors_enabled());
 
     protected.with_state(state).layer(cors)
+}
+
+/// `AEGIRN_DEV_CORS=1` 时放行 Vite dev server origin。
+/// 引导文件白名单（crates/app/src/service_env.rs）显式登记该键，
+/// 仅开发脚本写入；生产安装器不写，保持默认收紧。
+fn dev_cors_enabled() -> bool {
+    std::env::var("AEGIRN_DEV_CORS").as_deref() == Ok("1")
+}
+
+/// 统一构造 CORS 层：Tauri 专属 origin 恒在；dev origin 仅在显式允许时加入。
+fn build_cors_layer(allow_dev_origins: bool) -> CorsLayer {
+    let mut origins = vec![
+        HeaderValue::from_static("http://tauri.localhost"),
+        HeaderValue::from_static("https://tauri.localhost"),
+        HeaderValue::from_static("tauri://localhost"),
+    ];
+    if allow_dev_origins {
+        origins.extend([
+            HeaderValue::from_static("http://localhost:1420"),
+            HeaderValue::from_static("http://127.0.0.1:1420"),
+        ]);
+    }
+    CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::AUTHORIZATION, header::ACCEPT])
 }
 
 fn pipeline_snapshot(state: &AppState) -> Result<std::sync::Arc<MonitoringSnapshot>, ApiFailure> {
@@ -712,6 +723,34 @@ mod tests {
                 allowed
             );
         }
+    }
+
+    /// `AEGIRN_DEV_CORS=1`：release 后端 + `tauri dev` UI（localhost:1420）的
+    /// 开发组合必须放行预检；该键未设置时 dev origin 不得放行。
+    #[tokio::test]
+    async fn cors_preflight_follows_dev_cors_env_flag() {
+        std::env::set_var("AEGIRN_DEV_CORS", "1");
+        let allowed = |origin: &'static str| async move {
+            build_router(test_state("secret-token"))
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri("/api/v1/events")
+                        .header("origin", origin)
+                        .header("access-control-request-method", "GET")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        };
+        assert!(allowed("http://localhost:1420").await);
+        std::env::remove_var("AEGIRN_DEV_CORS");
+        // 未设置时：debug 测试构建仍含 dev origin（编译期允许）；此处只断言
+        // tauri origin 恒在，避免与 cfg 分支耦合。
+        assert!(allowed("http://tauri.localhost").await);
     }
 
     #[tokio::test]

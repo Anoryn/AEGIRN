@@ -76,21 +76,24 @@ export function ProductTheme({ preference, children }: { preference: ThemePrefer
     <ConfigProvider locale={zhCN} theme={{
       algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm,
       token: {
-        fontFamily: '"Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif',
-        colorPrimary: dark ? '#66c8bc' : '#216c65',
-        colorInfo: dark ? '#8db9e9' : '#3b6391',
-        colorSuccess: dark ? '#86cda3' : '#2d7352',
-        colorWarning: dark ? '#efbc71' : '#925915',
-        colorError: dark ? '#f2a4a5' : '#a73840',
-        colorBgContainer: dark ? '#1a232c' : '#ffffff',
-        colorBgElevated: dark ? '#222c36' : '#ffffff',
-        colorBorderSecondary: dark ? '#303c47' : '#dce4e7',
+        fontFamily: '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif',
+        colorPrimary: dark ? '#c1fa71' : '#4f8f1e',
+        colorInfo: dark ? '#7bd7ff' : '#1f6fa8',
+        colorSuccess: dark ? '#9be26b' : '#2d7352',
+        colorWarning: dark ? '#ffc170' : '#925915',
+        colorError: dark ? '#ff8a8a' : '#a73840',
+        colorBgContainer: dark ? '#191b20' : '#ffffff',
+        colorBgElevated: dark ? '#1e2127' : '#ffffff',
+        colorBgLayout: dark ? '#101114' : '#eceef0',
+        colorText: dark ? '#f1f3f5' : '#20242a',
+        colorTextSecondary: dark ? '#999fa9' : '#59616b',
+        colorBorderSecondary: dark ? 'rgba(255,255,255,0.08)' : '#e0e3e7',
         borderRadius: 8,
         borderRadiusLG: 12,
         controlHeight: 36,
       },
       components: {
-        Table: { headerBg: dark ? '#202b35' : '#f1f5f5' },
+        Table: { headerBg: dark ? '#15161b' : '#f4f5f6' },
         Drawer: { paddingLG: 24 },
       },
     }}>
@@ -112,18 +115,47 @@ export function PageHeading({ title, description, actions }: {
   );
 }
 
-export type RequestFailure = { offline: boolean; detail: string };
+export type RequestFailure = {
+  /** true = 进程级不可达（fetch 阶段失败），可引导诊断服务是否启动。 */
+  offline: boolean;
+  /** true = 服务可达但鉴权失败（401/403），不得提示"未启动"。 */
+  auth: boolean;
+  /** true = 服务端降级/暂不可用（503 系），服务本身在运行。 */
+  degraded: boolean;
+  detail: string;
+};
 
+/** 归一化请求失败原因：离线 / 鉴权 / 降级 / 其它，供页面区分文案，不统一归为"未启动"。 */
 export function requestFailure(cause: unknown): RequestFailure {
   if (cause instanceof ApiError) {
-    return { offline: false, detail: describeError(cause.status, cause.code, cause.message, cause.requestId) };
+    const auth = cause.status === 401 || cause.status === 403;
+    const degraded = cause.status === 503;
+    return {
+      offline: false,
+      auth,
+      degraded,
+      detail: describeError(cause.status, cause.code, cause.message, cause.requestId),
+    };
   }
-  // fetch 阶段失败（连接被拒绝/DNS 不适用）= 本机后台服务未运行，属于进程模型问题。
-  if (cause instanceof TypeError) return { offline: true, detail: '后台服务未启动，请检查服务状态。' };
+  // fetch 阶段失败（连接被拒绝/DNS 不适用/CORS 拦截）——通常是本机服务未运行，
+  // 或页面请求被 WebView 拦截；由诊断面板用原生探测进一步区分。
+  if (cause instanceof TypeError) {
+    return { offline: true, auth: false, degraded: false, detail: '后台服务未启动，请检查服务状态。' };
+  }
   if (cause instanceof Error && cause.name === 'TimeoutError') {
-    return { offline: false, detail: '本机安全服务响应超时，请重试。' };
+    return {
+      offline: false,
+      auth: false,
+      degraded: false,
+      detail: '本机安全服务响应超时，请重试。',
+    };
   }
-  return { offline: false, detail: cause instanceof Error ? cause.message : '读取失败，请重试。' };
+  return {
+    offline: false,
+    auth: false,
+    degraded: false,
+    detail: cause instanceof Error ? cause.message : '读取失败，请重试。',
+  };
 }
 
 export function PanelState({ loading, failure, retry, empty }: {

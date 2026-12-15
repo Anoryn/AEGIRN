@@ -208,7 +208,7 @@ export default function ThreatBoardPage() {
             </span>
           </header>
           {sourcesExhausted && model.nodes.length === 0
-            ? <PanelState failure={{ offline, detail: '各数据源查询均失败，请检查服务状态后重试。' }} retry={refresh} empty="暂无数据" />
+            ? <PanelState failure={{ offline, auth: false, degraded: false, detail: '各数据源查询均失败，请检查服务状态后重试。' }} retry={refresh} empty="暂无数据" />
             : <ThreatGraph model={model} onSelectNode={setSelection} />}
         </section>
 

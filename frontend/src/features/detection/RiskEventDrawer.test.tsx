@@ -46,7 +46,7 @@ function stubFetch() {
 const callsMatching = (mock: ReturnType<typeof stubFetch>, needle: string) =>
   mock.mock.calls.filter(([url]) => String(url).includes(needle));
 
-describe('风险事件详情抽屉', () => {
+describe('风险事件详情面板', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
@@ -96,10 +96,8 @@ describe('风险事件详情抽屉', () => {
       processInstanceId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
     });
 
-    // 关闭抽屉后列表筛选与页码保持
-    const closeButton = document.querySelector('.ant-drawer-close');
-    expect(closeButton).not.toBeNull();
-    fireEvent.click(closeButton as Element);
+    // 关闭详情后列表筛选与页码保持（详情现为右侧内嵌面板，关闭按钮为自绘按钮）
+    fireEvent.click(screen.getByRole('button', { name: '关闭详情' }));
     await waitFor(() => expect(screen.queryByTestId('risk-event-detail')).not.toBeInTheDocument());
 
     expect(screen.getByText(/第 2 页 · 本页 1 条/)).toBeInTheDocument();

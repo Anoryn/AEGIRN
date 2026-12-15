@@ -50,6 +50,9 @@ function route(url: string): Response {
   if (url.includes('/api/v1/risk-events/stats')) return json(stats);
   if (url.includes('/api/v1/risk-events')) return json({ items: [], start: stats.start, end: stats.end, limit: 8, next_cursor: null });
   if (url.includes('/api/v1/detection/rules')) return json({ source: 'test', rules: [] });
+  if (url.includes('/api/v1/settings/trust')) return json({ items: [] });
+  if (url.includes('/api/v1/settings/storage-backend'))
+    return json({ active_backend: 'sqlite', configured_backend: 'sqlite', connected: true, mysql_configured: false, restart_required: false, sqlite_path_hint: 'var/aegirn.db' });
   if (url.includes('/api/v1/processes')) return json({ items: [], start: stats.start, end: stats.end, limit: 25, next_cursor: null });
   if (url.includes('/api/v1/network/stats'))
     return json({ start: stats.start, end: stats.end, total: 0, by_protocol: [], top_remote_ips: [], top_remote_ports: [], trend: [] });
@@ -99,26 +102,40 @@ describe('App 集成冒烟', () => {
     expect(localStorage.getItem('usp.priority-reminders')).toBeNull();
   });
 
-  it('七个入口可进入，文件活动请求使用已有文件类型筛选', async () => {
+  it('主导航五个入口与设置弹层可进入，防护中心与活动追踪真实联通', async () => {
     render(<App />);
     const nav = within(screen.getByRole('navigation', { name: '主导航' }));
-    expect(nav.getAllByRole('button')).toHaveLength(7);
-    expect(screen.getByText('AEGIRN 安全中枢')).toBeInTheDocument();
-    expect(await screen.findByText('安全服务运行正常')).toBeInTheDocument();
-    fireEvent.click(nav.getByRole('button', { name: /态势大屏/ }));
-    expect(await screen.findByRole('heading', { name: '态势大屏' })).toBeInTheDocument();
+    expect(nav.getAllByRole('button')).toHaveLength(5);
+    expect(screen.getByTitle('防护中心')).toBeInTheDocument();
+    // 防护中心：健康时展示保护标题、五通道与活动回放
+    expect(await screen.findByText('正在保护这台电脑')).toBeInTheDocument();
+    for (const label of ['进程', '文件', '网络', 'DNS', '持久化']) {
+      expect(screen.getByTitle(`查看近 1 小时${label}活动`)).toBeInTheDocument();
+    }
+    expect(screen.getByText('活动回放')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /服务正常/ })).toBeInTheDocument();
+    // 安全提醒
     fireEvent.click(nav.getByRole('button', { name: /安全提醒/ }));
-    expect(await screen.findByText('当前条件下没有风险事件')).toBeInTheDocument();
-    fireEvent.click(nav.getByRole('button', { name: /安全洞察/ }));
+    expect(await screen.findByRole('heading', { name: '安全提醒' })).toBeInTheDocument();
+    expect(screen.getByText('没有匹配的记录')).toBeInTheDocument();
+    // 活动追踪：高级视图内文件活动使用真实文件类型筛选
+    fireEvent.click(nav.getByRole('button', { name: /活动追踪/ }));
+    expect(await screen.findByRole('heading', { name: '活动追踪' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /高级视图/ }));
     fireEvent.click(screen.getByRole('tab', { name: '文件活动' }));
     await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([path]) => String(path).includes('event_type=file'))).toBe(true));
-    fireEvent.click(nav.getByRole('button', { name: /智能安全/ }));
-    expect(screen.getByLabelText('常用环境')).toBeInTheDocument();
-    fireEvent.click(nav.getByRole('button', { name: /设置/ }));
-    expect(screen.getByRole('switch', { name: '首页高风险提示' })).toBeChecked();
-    fireEvent.click(screen.getByRole('switch', { name: '首页高风险提示' }));
-    expect(localStorage.getItem('aegirn.priority-reminders')).toBe('false');
-    fireEvent.click(nav.getByRole('button', { name: /首页/ }));
-    expect(screen.getByRole('heading', { name: '安全总览' })).toBeInTheDocument();
+    // 隔离区与信任
+    fireEvent.click(nav.getByRole('button', { name: /隔离区/ }));
+    expect(await screen.findByRole('heading', { name: '隔离区' })).toBeInTheDocument();
+    fireEvent.click(nav.getByRole('button', { name: /信任/ }));
+    expect(await screen.findByRole('heading', { name: '信任管理' })).toBeInTheDocument();
+    // 设置弹层：防护策略（真实规则状态，只读开关）
+    fireEvent.click(screen.getByRole('button', { name: '设置' }));
+    fireEvent.click(screen.getByRole('button', { name: /防护策略/ }));
+    expect(screen.getByRole('switch', { name: '行为关联检测' })).toHaveAttribute('aria-checked', 'false');
+    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+    // 回到防护中心
+    fireEvent.click(nav.getByRole('button', { name: /防护中心/ }));
+    expect(await screen.findByText('正在保护这台电脑')).toBeInTheDocument();
   });
 });
