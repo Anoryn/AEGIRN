@@ -337,6 +337,221 @@ impl MultiWindowStats {
     }
 }
 
+/// G5：单个进程运行（run_id）内的统计账本。
+///
+/// 所有计数都是真实累计计数器的区间增量；不使用估算值，也不把不同口径相加。
+/// `closing = opening + added - deleted` 由 `snapshot()` 强制闭合；饱和/下溢时
+/// `identity_ok=false`，绝不伪装恒等式成立。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatKind {
+    EtwEventsLost,
+    Received,
+    Persisted,
+    Filtered,
+    Quarantined,
+    Dropped,
+    DropRecordFailures,
+    GcDeleted,
+    GcPausedCycles,
+    GcFailures,
+}
+
+impl RunStatKind {
+    fn index(self) -> usize {
+        match self {
+            Self::EtwEventsLost => 0,
+            Self::Received => 1,
+            Self::Persisted => 2,
+            Self::Filtered => 3,
+            Self::Quarantined => 4,
+            Self::Dropped => 5,
+            Self::DropRecordFailures => 6,
+            Self::GcDeleted => 7,
+            Self::GcPausedCycles => 8,
+            Self::GcFailures => 9,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RunCounters {
+    pub etw_events_lost: u64,
+    pub received: u64,
+    pub persisted: u64,
+    pub filtered: u64,
+    pub quarantined: u64,
+    pub dropped: u64,
+    pub drop_record_failures: u64,
+    pub gc_deleted: u64,
+    pub gc_paused_cycles: u64,
+    pub gc_failures: u64,
+}
+
+impl RunCounters {
+    fn get(self, kind: RunStatKind) -> u64 {
+        match kind {
+            RunStatKind::EtwEventsLost => self.etw_events_lost,
+            RunStatKind::Received => self.received,
+            RunStatKind::Persisted => self.persisted,
+            RunStatKind::Filtered => self.filtered,
+            RunStatKind::Quarantined => self.quarantined,
+            RunStatKind::Dropped => self.dropped,
+            RunStatKind::DropRecordFailures => self.drop_record_failures,
+            RunStatKind::GcDeleted => self.gc_deleted,
+            RunStatKind::GcPausedCycles => self.gc_paused_cycles,
+            RunStatKind::GcFailures => self.gc_failures,
+        }
+    }
+
+    fn set(&mut self, kind: RunStatKind, value: u64) {
+        match kind {
+            RunStatKind::EtwEventsLost => self.etw_events_lost = value,
+            RunStatKind::Received => self.received = value,
+            RunStatKind::Persisted => self.persisted = value,
+            RunStatKind::Filtered => self.filtered = value,
+            RunStatKind::Quarantined => self.quarantined = value,
+            RunStatKind::Dropped => self.dropped = value,
+            RunStatKind::DropRecordFailures => self.drop_record_failures = value,
+            RunStatKind::GcDeleted => self.gc_deleted = value,
+            RunStatKind::GcPausedCycles => self.gc_paused_cycles = value,
+            RunStatKind::GcFailures => self.gc_failures = value,
+        }
+    }
+
+    fn checked_closing(opening: &Self, added: &Self, deleted: &Self) -> (Self, bool) {
+        let mut closing = Self::default();
+        let mut ok = true;
+        for kind in [
+            RunStatKind::EtwEventsLost,
+            RunStatKind::Received,
+            RunStatKind::Persisted,
+            RunStatKind::Filtered,
+            RunStatKind::Quarantined,
+            RunStatKind::Dropped,
+            RunStatKind::DropRecordFailures,
+            RunStatKind::GcDeleted,
+            RunStatKind::GcPausedCycles,
+            RunStatKind::GcFailures,
+        ] {
+            let open = opening.get(kind);
+            let add = added.get(kind);
+            let del = deleted.get(kind);
+            let value = open.checked_add(add).and_then(|value| value.checked_sub(del));
+            match value {
+                Some(value) => closing.set(kind, value),
+                None => {
+                    ok = false;
+                    closing.set(
+                        kind,
+                        open.saturating_add(add).saturating_sub(del),
+                    );
+                }
+            }
+        }
+        (closing, ok)
+    }
+}
+
+/// 单 run_id 账本快照。`opening` 是进程启动/重启边界观察到的真实累计值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunLedgerSnapshot {
+    pub run_id: String,
+    pub opening: RunCounters,
+    pub added: RunCounters,
+    pub deleted: RunCounters,
+    pub closing: RunCounters,
+    pub identity_ok: bool,
+    pub overflow_or_underflow: bool,
+}
+
+#[derive(Debug)]
+pub struct RunLedger {
+    run_id: String,
+    opening: RunCounters,
+    added: [std::sync::atomic::AtomicU64; 10],
+    deleted: [std::sync::atomic::AtomicU64; 10],
+    previous_totals: std::sync::Mutex<[u64; 10]>,
+    previous_seen: std::sync::Mutex<[bool; 10]>,
+}
+
+impl RunLedger {
+    pub fn new(run_id: impl Into<String>) -> Self {
+        Self {
+            run_id: run_id.into(),
+            opening: RunCounters::default(),
+            added: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            deleted: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            previous_totals: std::sync::Mutex::new([0; 10]),
+            previous_seen: std::sync::Mutex::new([false; 10]),
+        }
+    }
+
+    /// 显式重启/新 run_id：以观测到的真实累计值为期初，重置区间增量。
+    pub fn restart(&mut self, run_id: impl Into<String>, observed: RunCounters) {
+        *self = Self::new(run_id);
+        self.opening = observed;
+    }
+
+    /// 按事件计数真实递增。
+    pub fn add(&self, kind: RunStatKind, count: u64) {
+        self.added[kind.index()].fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 按删除计数真实递增。
+    pub fn delete(&self, kind: RunStatKind, count: u64) {
+        self.deleted[kind.index()].fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 观察外部累计计数器：只记录与上次采样之间的真实增量。
+    /// 首次采样只建立基线；计数器回退视为重启边界，不产生虚假增量。
+    pub fn observe_total(&self, kind: RunStatKind, total: u64) {
+        let index = kind.index();
+        let mut previous_totals = self.previous_totals.lock().expect("run ledger totals");
+        let mut previous_seen = self.previous_seen.lock().expect("run ledger seen");
+        let previous = previous_totals[index];
+        if !previous_seen[index] {
+            previous_totals[index] = total;
+            previous_seen[index] = true;
+            return;
+        }
+        if total < previous {
+            previous_totals[index] = total;
+            return;
+        }
+        self.added[index].fetch_add(total - previous, std::sync::atomic::Ordering::Relaxed);
+        previous_totals[index] = total;
+    }
+
+    pub fn snapshot(&self) -> RunLedgerSnapshot {
+        let load = |values: &[std::sync::atomic::AtomicU64; 10]| RunCounters {
+            etw_events_lost: values[0].load(std::sync::atomic::Ordering::Relaxed),
+            received: values[1].load(std::sync::atomic::Ordering::Relaxed),
+            persisted: values[2].load(std::sync::atomic::Ordering::Relaxed),
+            filtered: values[3].load(std::sync::atomic::Ordering::Relaxed),
+            quarantined: values[4].load(std::sync::atomic::Ordering::Relaxed),
+            dropped: values[5].load(std::sync::atomic::Ordering::Relaxed),
+            drop_record_failures: values[6].load(std::sync::atomic::Ordering::Relaxed),
+            gc_deleted: values[7].load(std::sync::atomic::Ordering::Relaxed),
+            gc_paused_cycles: values[8].load(std::sync::atomic::Ordering::Relaxed),
+            gc_failures: values[9].load(std::sync::atomic::Ordering::Relaxed),
+        };
+        let added = load(&self.added);
+        let deleted = load(&self.deleted);
+        let (closing, identity_ok) =
+            RunCounters::checked_closing(&self.opening, &added, &deleted);
+        RunLedgerSnapshot {
+            run_id: self.run_id.clone(),
+            opening: self.opening,
+            added,
+            deleted,
+            closing,
+            identity_ok,
+            overflow_or_underflow: !identity_ok,
+        }
+    }
+}
+
 /// State owned by one sampler. Snapshot readers consume published values.
 pub struct SampleWindow<T> {
     capacity: usize,
@@ -508,5 +723,68 @@ mod tests {
         let one_second = stats.stats_at(start + Duration::from_secs(6), WINDOW_1S).unwrap();
         assert_eq!(one_second.max, 3.0);
         assert_eq!(one_second.sample_count, 1, "old epoch samples were cleared");
+    }
+
+    #[test]
+    fn run_ledger_closes_opening_added_deleted_equals_closing() {
+        let mut ledger = RunLedger::new("run-1");
+        ledger.restart(
+            "run-1",
+            RunCounters { received: 10, persisted: 7, ..Default::default() },
+        );
+        ledger.add(RunStatKind::Received, 30);
+        ledger.add(RunStatKind::Persisted, 20);
+        ledger.delete(RunStatKind::Received, 5);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.opening.received, 10);
+        assert_eq!(snapshot.added.received, 30);
+        assert_eq!(snapshot.deleted.received, 5);
+        assert_eq!(snapshot.closing.received, 35);
+        assert_eq!(snapshot.closing.persisted, 27);
+        assert!(snapshot.identity_ok);
+        assert!(!snapshot.overflow_or_underflow);
+    }
+
+    #[test]
+    fn run_ledger_restart_resets_deltas_and_uses_observed_baseline() {
+        let mut ledger = RunLedger::new("run-1");
+        ledger.add(RunStatKind::Received, 100);
+        ledger.restart("run-2", RunCounters { received: 42, ..Default::default() });
+        ledger.add(RunStatKind::Received, 8);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.run_id, "run-2");
+        assert_eq!(snapshot.opening.received, 42);
+        assert_eq!(snapshot.added.received, 8);
+        assert_eq!(snapshot.closing.received, 50);
+        assert!(snapshot.identity_ok);
+    }
+
+    #[test]
+    fn run_ledger_overflow_is_reported_not_hidden() {
+        let mut ledger = RunLedger::new("overflow");
+        ledger.restart("overflow", RunCounters { received: u64::MAX, ..Default::default() });
+        ledger.add(RunStatKind::Received, 1);
+        let snapshot = ledger.snapshot();
+        assert!(!snapshot.identity_ok, "saturating arithmetic must invalidate identity");
+        assert!(snapshot.overflow_or_underflow);
+    }
+
+    #[test]
+    fn run_ledger_concurrent_adds_never_lose_counts() {
+        let ledger = RunLedger::new("concurrent");
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let ledger = &ledger;
+                scope.spawn(move || {
+                    for _ in 0..2_500 {
+                        ledger.add(RunStatKind::Received, 1);
+                    }
+                });
+            }
+        });
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.added.received, 10_000);
+        assert_eq!(snapshot.closing.received, 10_000);
+        assert!(snapshot.identity_ok);
     }
 }

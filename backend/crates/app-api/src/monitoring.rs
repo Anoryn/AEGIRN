@@ -56,6 +56,9 @@ pub struct PipelineMetrics {
     /// B4：同一采样时刻对齐的 1s/60s/5min 多窗口速率与字节变化统计。
     #[serde(default)]
     pub rate_windows: Option<RateWindowSnapshot>,
+    /// G5：本 run_id 的期初/新增/删除/期末真实计数账本快照。
+    #[serde(default)]
+    pub run_ledger: Option<aegirn_app_common::metrics::RunLedgerSnapshot>,
     /// F3：按 非Open / T1 / T2 / 证据固化 / 其他 分支的真实编码字节与提交计数分解。
     #[serde(default)]
     pub tier_breakdown: Option<TierBreakdown>,
@@ -786,6 +789,7 @@ mod tests {
             evidence_pins: None,
             persistence: None,
             rate_windows: None,
+            run_ledger: None,
             tier_breakdown: None,
             storage: None,
             wal_quota: None,
@@ -859,6 +863,7 @@ mod tests {
             batch_wait: None,
             persist_latency: None,
             pending_batches: 0,
+            drop_record_failures: 0,
             alerts_generated: 0,
             alerts_dropped: 0,
             alerts_last_truncation_at_ms: 0,
@@ -902,6 +907,7 @@ mod tests {
             evidence_pins: None,
             persistence: None,
             rate_windows: None,
+            run_ledger: None,
             tier_breakdown: None,
             storage: None,
             wal_quota: None,

@@ -66,6 +66,19 @@ pub struct PathCacheStats {
     pub memory_bound_bytes: u64,
 }
 
+impl PathCacheStats {
+    /// 固定输入下的缓存命中率：hits/(hits+misses)；无访问时返回 None，不伪造 0。
+    pub fn hit_rate(&self) -> Option<f64> {
+        let total = self.hits + self.misses;
+        (total > 0).then(|| self.hits as f64 / total as f64)
+    }
+
+    /// 淘汰占实际插入的比例；insertions=0 时返回 None。
+    pub fn eviction_rate(&self) -> Option<f64> {
+        (self.insertions > 0).then(|| self.evictions as f64 / self.insertions as f64)
+    }
+}
+
 /// 单条缓存路径的最大字节数（UTF-8）。超过该长度的路径不缓存（解析仍按 miss 处理）。
 ///
 /// 内存上界推算：`capacity × 1024B + capacity × ~120B 结构开销`。
@@ -444,5 +457,82 @@ mod tests {
         assert!(cache.resolve(Some(9), None, at(200)).is_none(), "TTL 过期");
         let after = cache.stats();
         assert!(after.cached_path_bytes < stats.cached_path_bytes + 9);
+    }
+
+    #[test]
+    fn fixed_input_reports_hit_rate_eviction_rate_and_bounded_memory() {
+        let mut cache = FilePathCache::new(24, 600);
+        let mut expected_hits = 0u64;
+        let mut expected_misses = 0u64;
+        // 固定输入：前 16 个对象各 observe 一次（触发 8 次淘汰），随后每个对象 resolve 4 次。
+        for id in 0..16u64 {
+            cache.observe(Some(id), Some(id + 100), &format!(r"C:\Temp\f{id}.txt"), at(id as i64));
+        }
+        for round in 0..4i64 {
+            for id in 0..16u64 {
+                if cache.resolve(Some(id), Some(id + 100), at(20 + round)).is_some() {
+                    expected_hits += 1;
+                } else {
+                    expected_misses += 1;
+                }
+            }
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.hits, expected_hits);
+        assert_eq!(stats.misses, expected_misses);
+        // 容量按 object+key 合计 24：最后 12 个对象（24 条目）仍缓存，前 4 个 miss。
+        assert_eq!(expected_hits, 48);
+        assert_eq!(expected_misses, 16);
+        assert_eq!(stats.evictions, 8);
+        assert_eq!(stats.hit_rate(), Some(0.75));
+        assert_eq!(stats.eviction_rate(), Some(0.5));
+        assert!(stats.objects + stats.keys <= 24, "object+key entries must respect capacity");
+        assert!(stats.cached_path_bytes <= stats.memory_bound_bytes);
+    }
+
+    #[test]
+    fn concurrent_access_keeps_cache_bounded_and_counts_all_operations() {
+        use std::sync::{Arc, Mutex};
+        let cache = Arc::new(Mutex::new(FilePathCache::new(16, 600)));
+        std::thread::scope(|scope| {
+            for thread in 0..4u64 {
+                let cache = cache.clone();
+                scope.spawn(move || {
+                    for index in 0..500u64 {
+                        let id = (thread * 100 + index % 24) as u64;
+                        let path = format!(r"C:\Temp\t{thread}\f{}.txt", index % 24);
+                        let mut guard = cache.lock().unwrap();
+                        guard.observe(Some(id), Some(id + 500), &path, at((index % 100) as i64));
+                        let _ = guard.resolve(Some(id), Some(id + 500), at((index % 100) as i64));
+                        if index % 7 == 0 {
+                            guard.release(Some(id), Some(id + 500));
+                        }
+                    }
+                });
+            }
+        });
+        let stats = cache.lock().unwrap().stats();
+        assert!(stats.objects + stats.keys <= 16, "concurrent access must stay bounded");
+        assert!(stats.cached_path_bytes <= stats.memory_bound_bytes);
+        assert!(stats.hit_rate().is_some());
+        assert!(stats.insertions > 0);
+        assert!(stats.evictions + stats.releases > 0, "reclamation must be observable");
+    }
+
+    #[test]
+    fn released_object_or_key_never_returns_stale_path() {
+        let mut cache = FilePathCache::new(8, 600);
+        cache.observe(Some(7), Some(9), r"C:\Temp\old.txt", at(0));
+        assert_eq!(
+            cache.resolve(Some(7), Some(9), at(1)).map(|resolved| resolved.path),
+            Some(r"C:\Temp\old.txt".to_string())
+        );
+        cache.release(Some(7), Some(9));
+        assert!(cache.resolve(Some(7), Some(9), at(2)).is_none());
+        // 内核复用同一对象指针/文件键并重新 Create：必须获得新路径，不能串号。
+        cache.observe(Some(7), Some(9), r"C:\Temp\new.txt", at(3));
+        let resolved = cache.resolve(Some(7), Some(9), at(4)).unwrap();
+        assert_eq!(resolved.path, r"C:\Temp\new.txt");
+        assert_ne!(resolved.path, r"C:\Temp\old.txt");
     }
 }

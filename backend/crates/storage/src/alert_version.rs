@@ -72,6 +72,9 @@ fn hex_encode(bytes: &[u8]) -> String {
 pub(crate) struct VersionScreen {
     pub(crate) events: Vec<UnifiedEvent>,
     pub(crate) references: Vec<AlertReferenceBatch>,
+    /// 已存在同 `event_id/event_time` 行但业务版本升级的告警：
+    /// INSERT IGNORE 不会覆盖冻结快照，必须显式按版本升级更新快照内容。
+    pub(crate) upgraded_alerts: Vec<UnifiedEvent>,
     pub(crate) stale_suppressed: u64,
     pub(crate) conflicts: u64,
     pub(crate) duplicates: u64,
@@ -146,6 +149,7 @@ pub(crate) async fn screen_alert_versions(
         let hash = content_hash(event);
 
         let state = load_state(tx, &alert_id, event).await?;
+        let prior_version = state.as_ref().map(|(version, _, _)| *version);
         let accept = match state {
             None => true,
             Some((accepted_version, accepted_hash, tombstone)) => {
@@ -206,6 +210,12 @@ pub(crate) async fn screen_alert_versions(
         }
 
         screen.events.push(event.clone());
+        // 已有同主键行的版本升级：标记为显式快照升级；旧版本/同版本不会进入该列表。
+        if let Some(accepted_version) = prior_version {
+            if version > accepted_version {
+                screen.upgraded_alerts.push(event.clone());
+            }
+        }
         if let Some(batch) = ref_by_alert.get(alert_id.as_str()) {
             screen.references.push((*batch).clone());
         }

@@ -98,6 +98,8 @@ pub struct SchedulerMetrics {
     pub persist_latency: Option<LatencySnapshot>,
     /// 关闭时仍未能落盘的批次数（应恒为 0；非 0 表示事件未进入 WAL，已如实告警）。
     pub pending_batches: u64,
+    /// 耐久 drop_record 写入失败次数（不吸收错误；由监控侧用于统计闭合）。
+    pub drop_record_failures: u64,
     /// 检测阶段生成的告警事件数（随同批写入 WAL 与 MySQL）。
     pub alerts_generated: u64,
     /// 因单批上限被丢弃的告警数（计数，不无界增长）。
@@ -143,6 +145,7 @@ struct SchedulerCounters {
     last_batch_size: AtomicU64,
     last_wait_us: AtomicU64,
     pending_batches: AtomicU64,
+    drop_record_failures: AtomicU64,
     alerts_generated: AtomicU64,
     alerts_dropped: AtomicU64,
     alerts_last_truncation_at_ms: AtomicI64,
@@ -290,6 +293,7 @@ impl SchedulerCounters {
             batch_wait: self.wait.snapshot(),
             persist_latency: self.persist.snapshot(),
             pending_batches: self.pending_batches.load(Relaxed),
+            drop_record_failures: self.drop_record_failures.load(Relaxed),
             alerts_generated: self.alerts_generated.load(Relaxed),
             alerts_dropped: self.alerts_dropped.load(Relaxed),
             alerts_last_truncation_at_ms: self.alerts_last_truncation_at_ms.load(Relaxed),
@@ -708,6 +712,7 @@ impl PersistenceScheduler {
                 )
                 .await
             {
+                self.counters.drop_record_failures.fetch_add(1, Relaxed);
                 error!(
                     count = notice.count,
                     %error,
@@ -743,6 +748,7 @@ impl PersistenceScheduler {
                     )
                     .await
                 {
+                    self.counters.drop_record_failures.fetch_add(1, Relaxed);
                     error!(
                         count = notice.dropped_ordinary,
                         %error,
@@ -789,6 +795,7 @@ impl PersistenceScheduler {
                     )
                     .await
                 {
+                    self.counters.drop_record_failures.fetch_add(1, Relaxed);
                     error!(
                         count = notice.dropped_ordinary,
                         %error,

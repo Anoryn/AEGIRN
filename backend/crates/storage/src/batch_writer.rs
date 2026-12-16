@@ -678,6 +678,36 @@ impl BatchWriter {
                 .rows_affected()
         };
 
+        // 告警快照升级：同 `event_id/event_time` 冻结行不会被 INSERT IGNORE 覆盖；
+        // 只有版本门接受的更高版本才允许显式更新快照内容（旧版本/同版本重放不进入）。
+        for upgraded in &screen.upgraded_alerts {
+            let result = sqlx::query(
+                "UPDATE security_event SET \
+                   device_id = ?, source = ?, process_instance_id = ?, severity = ?, \
+                   correlation_id = ?, schema_version = ?, payload = ?, dedup_key = ? \
+                 WHERE event_id = ? AND event_time = ? AND event_type = 'alert'",
+            )
+            .bind(upgraded.device_id.to_string())
+            .bind(upgraded.source.clone())
+            .bind(upgraded.process_instance_id.map(|v| v.to_string()))
+            .bind(upgraded.severity as i8)
+            .bind(upgraded.correlation_id.map(|v| v.to_string()))
+            .bind(upgraded.schema_version as i16)
+            .bind(upgraded.payload.clone())
+            .bind(upgraded.dedup_key.clone())
+            .bind(upgraded.event_id.to_string())
+            .bind(upgraded.event_time)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("alert snapshot upgrade failed: {}", e)))?;
+            if result.rows_affected() != 1 {
+                return Err(AEGIRNError::Database(format!(
+                    "alert snapshot upgrade affected {} rows, expected 1",
+                    result.rows_affected()
+                )));
+            }
+        }
+
         // 载荷中的 ID 已被压缩，完整证据集在此写入字典化引用存储；
         // 与主事件同事务提交，避免「载荷截断后引用丢失」。
         if !screen.references.is_empty() {
@@ -1382,6 +1412,131 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(orphan_pins, 0);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn alert_snapshot_freeze_version_upgrade_and_replay_are_bound() {
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("f7-snapshot.db")).await;
+        let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let e1 = uuid::Uuid::new_v4().to_string();
+        let e2 = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let mut alert_v1 = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Alert,
+            now,
+            "f7-snapshot",
+            Severity::High,
+            serde_json::json!({
+                "rule_id": "f7.snapshot",
+                "rule_version": "1.0.0",
+                "alert_version": 1,
+                "reason": "v1",
+                "source_event_ids": [e1]
+            }),
+        );
+        alert_v1.dedup_key = Some("f7:v1".to_string());
+        let alert_id = alert_v1.event_id.to_string();
+        writer.write_batch(&db, &[alert_v1.clone()]).await.unwrap();
+
+        let blob_v1: Vec<u8> = sqlx::query_scalar(
+            "SELECT evidence_ids FROM alert_evidence_ref_v2 WHERE alert_id = ?",
+        )
+        .bind(&alert_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let payload_v1: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM security_event WHERE event_id = ?")
+                .bind(&alert_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+
+        // 同版本重放：快照与引用冻结不变，不得重复写入。
+        let replay_same = writer.write_batch(&db, &[alert_v1.clone()]).await.unwrap();
+        assert_eq!(replay_same.inserted, 0);
+        assert!(replay_same.duplicates >= 1);
+        let blob_after_replay: Vec<u8> = sqlx::query_scalar(
+            "SELECT evidence_ids FROM alert_evidence_ref_v2 WHERE alert_id = ?",
+        )
+        .bind(&alert_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(blob_after_replay, blob_v1);
+        let payload_after_replay: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM security_event WHERE event_id = ?")
+                .bind(&alert_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(payload_after_replay, payload_v1);
+
+        // 更高版本：快照显式升级到 v2；旧证据引用被剪除，新引用建立。
+        let mut alert_v2 = alert_v1.clone();
+        alert_v2.payload["alert_version"] = serde_json::json!(2);
+        alert_v2.payload["reason"] = serde_json::json!("v2");
+        alert_v2.payload["source_event_ids"] = serde_json::json!([e2]);
+        alert_v2.dedup_key = Some("f7:v2".to_string());
+        writer.write_batch(&db, &[alert_v2.clone()]).await.unwrap();
+        let stored: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM security_event WHERE event_id = ?")
+                .bind(&alert_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(stored["reason"], "v2", "higher version must upgrade the frozen snapshot");
+        let version_state: i64 = sqlx::query_scalar(
+            "SELECT accepted_version FROM alert_version_state WHERE alert_id = ?",
+        )
+        .bind(&alert_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(version_state, 2);
+        let refs = crate::alert_evidence_store::alert_evidence_ids(&db, &alert_id)
+            .await
+            .unwrap();
+        assert_eq!(refs, vec![e2.clone()], "snapshot upgrade rebinds evidence to v2");
+        let shared_count: i64 = sqlx::query_scalar(
+            "SELECT s.ref_count FROM evidence_pin_state s JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+        )
+        .bind(&e1)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(shared_count, 0, "old snapshot evidence reference must be reconciled");
+
+        // 旧版本重放：墓碑/版本门拒绝，不得覆盖 v2 快照或引用。
+        let stale = writer.write_batch(&db, &[alert_v1]).await.unwrap();
+        assert_eq!(stale.inserted, 0);
+        assert!(stale.suppressed_stale >= 1);
+        let stored_after_stale: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM security_event WHERE event_id = ?")
+                .bind(&alert_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_after_stale["reason"], "v2");
+        let refs_after_stale = crate::alert_evidence_store::alert_evidence_ids(&db, &alert_id)
+            .await
+            .unwrap();
+        assert_eq!(refs_after_stale, vec![e2]);
+        // 快照边界一致：引用束 alert_time 必须绑定当前告警行 event_time。
+        let mismatch: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alert_evidence_ref_v2 r              WHERE r.alert_id = ? AND NOT EXISTS (SELECT 1 FROM security_event e                WHERE e.event_id = r.alert_id AND e.event_type = 'alert' AND e.event_time = r.alert_time)",
+        )
+        .bind(&alert_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(mismatch, 0);
         db.close().await;
     }
 }

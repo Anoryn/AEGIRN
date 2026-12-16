@@ -9,7 +9,7 @@ use aegirn_app_api::monitoring::{
     CapacityMetrics, MetricHistoryPoint, MonitoringReceiver, MonitoringSnapshot,
     PipelineHealthSnapshot, PipelineMetrics, RateWindowSnapshot, TierByteCounter, WalQuotaReport,
 };
-use aegirn_app_common::metrics::{MultiWindowStats, SampleWindow};
+use aegirn_app_common::metrics::{MultiWindowStats, RunLedger, RunStatKind, SampleWindow};
 use aegirn_app_common::AEGIRNResult;
 use aegirn_config::{model::MetricsConfig, AppConfig, MaintenanceConfig, ResolvedPaths};
 use aegirn_event_pipeline::processing::ProcessingSink;
@@ -118,6 +118,8 @@ impl BatchEventSink for TierObservingSink {
 struct Sources {
     /// 无锁采样视图：四条 lane 的深度/丢弃/水位 + 调度器计数器。
     intake: Option<PipelineView>,
+    /// G5：本进程 run_id 的真实计数账本（期初+新增-删除=期末）。
+    run_ledger: Arc<RunLedger>,
     batch_sink: Option<BatchSinkHandle>,
     stages: Option<Arc<ProcessingSink>>,
     wal: Option<Arc<WalManager>>,
@@ -297,7 +299,17 @@ impl RuntimeMonitor {
         }
         let recovering = recovering && batch.is_some();
         let db_for_retention = database.clone();
+        let run_id = format!(
+            "pid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        );
+        let run_ledger = Arc::new(RunLedger::new(run_id));
         let sources = Arc::new(Sources {
+            run_ledger: run_ledger.clone(),
             intake,
             batch_sink: batch_sink_handle,
             stages,
@@ -355,6 +367,7 @@ impl RuntimeMonitor {
             evidence_pins.clone(),
             config.maintenance.clone(),
             paths.clone(),
+            run_ledger.clone(),
         );
         // 独立容量观测：只测量、只刷新，绝不删除。与 Retention 是否启用无关。
         let capacity_observer = spawn_capacity_observer_task(
@@ -672,6 +685,7 @@ fn spawn_retention_task(
     pins: Arc<aegirn_storage::EvidencePinSet>,
     config: MaintenanceConfig,
     paths: ResolvedPaths,
+    run_ledger: Arc<RunLedger>,
 ) -> Option<JoinHandle<()>> {
     if !config.enabled {
         return None;
@@ -724,7 +738,17 @@ fn spawn_retention_task(
                 if !report.evidence_index_complete {
                     next_cycle = interval.min(startup_delay);
                 }
+                // G5：保留清理的真实删除/暂停/失败计数进入 run 账本。
+                let deleted_total = report.ordinary_events_deleted
+                    + report.protected_events_deleted
+                    + report.processes_deleted
+                    + report.stats_deleted;
+                run_ledger.delete(RunStatKind::GcDeleted, deleted_total);
+                if report.evidence_deletes_blocked {
+                    run_ledger.add(RunStatKind::GcPausedCycles, 1);
+                }
                 if !report.errors.is_empty() {
+                    run_ledger.add(RunStatKind::GcFailures, report.errors.len() as u64);
                     tracing::warn!(errors = ?report.errors, "retention cycle completed with errors");
                 }
                 tracing::info!(
@@ -840,6 +864,26 @@ async fn sample(
             wal_windows.summaries_at(now),
             sqlite_windows.summaries_at(now),
         ));
+        // G5：用外部真实累计计数器的区间增量更新 run 账本。
+        if let Some(queue) = queue.as_ref() {
+            sources.run_ledger.observe_total(RunStatKind::Received, queue.received);
+        }
+        if let Some(batch_writer) = batch_writer_metrics.as_ref() {
+            sources.run_ledger.observe_total(RunStatKind::Persisted, batch_writer.event_persisted);
+        }
+        if let Some(scheduler) = scheduler.as_ref() {
+            sources.run_ledger.observe_total(RunStatKind::Filtered, scheduler.events_filtered);
+            sources.run_ledger.observe_total(RunStatKind::Quarantined, scheduler.events_quarantined);
+            sources.run_ledger.observe_total(
+                RunStatKind::DropRecordFailures,
+                scheduler.drop_record_failures,
+            );
+        }
+        if let Some(drops) = sources.intake.as_ref().and_then(PipelineView::drop_totals) {
+            let dropped: u64 = drops.by_reason.values().sum();
+            sources.run_ledger.observe_total(RunStatKind::Dropped, dropped);
+        }
+        let run_ledger = Some(sources.run_ledger.snapshot());
         let tier_breakdown = Some(sources.tier.snapshot());
         let wal_quota = sources.wal_config.as_ref().map(|config| {
             WalQuotaReport::from_parts(
@@ -865,6 +909,7 @@ async fn sample(
             capacity: Some(capacity_metrics(&sources.capacity)),
             evidence_pins: Some(sources.evidence_pins.metrics()),
             rate_windows,
+            run_ledger,
             tier_breakdown,
             storage,
             wal_quota,
