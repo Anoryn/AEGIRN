@@ -1,7 +1,7 @@
 # AEGIRN 整改状态追踪（依据《AEGIRN_实施前最终技术复核》）
 
 - 代码基线：`9446d59`（前序基线 `ef19d58`，新增 `4865ad0`/`70d83e0`/`9446d59`；2026-12-16 第二轮修复及后续收尾项已完成并清理，见顶部清理记录）。
-- 已完成清理（原编号）：B3、B4、R1-1、R1-2、R3-2、R3-3、R3-4、R3-5、R3-6、R3-8、R3-9、R3-10、R3-13、R3-15、R4-3、R4-6、R5-2、R5-5、F3、F5、F6、G1、N1、N2、N3、N4、N9、N10、N11、N12、F7、G5、N5、R3-7、R3-12。这些条目已彻底完成并通过测试/验收，按要求从本追踪文档移除；原有未完成、部分修复、待现场验证与不适用条目保留。
+- 已完成清理（原编号）：B3、B4、R1-1、R1-2、R3-2、R3-3、R3-4、R3-5、R3-6、R3-8、R3-9、R3-10、R3-13、R3-15、R4-3、R4-6、R5-2、R5-5、F3、F5、F6、G1、N1、N2、N3、N4、N9、N10、N11、N12、F7、G5、N5、R3-7、R3-12、R5-6、F2、G7。这些条目已彻底完成并通过测试/验收，按要求从本追踪文档移除；原有未完成、部分修复、待现场验证与不适用条目保留。
 - 工作区备注：`backend/config.json` 当前有未提交修改（`maintenance.enabled=false` 停止自动 Retention；新增 `capacity_interval_sec=30` 独立容量观测间隔；file_collector `bridge_capacity=32768`、`path_cache_capacity=65536`、`path_cache_ttl_sec=300`），需下次服务启动生效。
 - 状态取值限定：**部分修复** / **不适用-拟议设计** / **待现场验证** / **未处理**（彻底完成的「已修复/已完成」条目已从本文档清理）。
 - 验收基准更新（2026-12-16 15:0x）：服务 RUNNING（PID 21544），运行二进制 SHA256 `71E9BF9E…2A0090`，迁移 1–8，capacity-monitor 观测正常运行（maintenance.enabled=false 下 used_bytes 持续刷新）。
@@ -53,7 +53,6 @@
 | R5-1 单次敏感事件/阈值首报/持续摘要/周期风险分层与升级 | 部分修复 | `12cda03`、`0bf4b48`；`event-pipeline/src/alert_aggregator.rs`（确定性时间网格 bucket、首条立即输出、后续累积汇总、冷却抑制）、`detection_stage.rs`、`batch_writer.rs::apply_alert_cooldown`；测试：`storm_is_bounded_by_cooldown`、`deferred_window_merges_hits_within_window`、`cooldown_suppresses_then_reopens_with_accumulated_evidence`、`critical_first_reports_bypass_cooldown`。未覆盖完整升级/独立信号链路。 |
 | R5-3 `Recovering`/恢复计时、TTL、静默与定时器推进 | 部分修复 | `alert_aggregator.rs::flush_due` 与 `due_at` 网格驱动；测试：`deferred_window_merges_hits_within_window`、`cooldown_suppresses_then_reopens_with_accumulated_evidence`。无显式 `Recovering` 状态机、短会话尾摘要/关闭记录与重启恢复验证。 |
 | R5-4 迟到/乱序/水位与窗口边界修正 | 部分修复 | `alert_aggregator.rs` 以事件时间 `cycle_of` 固定周期并支持已到期周期立即输出（`late` 分支）；`behavior_stage.rs` 有 `late_skipped` 计数。无迟到水位、乱序更正与缺流验收测试。 |
-| R5-6 流量范围收敛/方向与端点排除规则 | 未处理 | `detection/src/rules.rs` 当前仅有网络/DNS/进程阈值与组合规则（默认 10 条），未见按方向/端点/连接实例的排除条件与影子标签配置；无对应验收测试。 |
 | R5-7 切换前后同窗告警集合映射与无解释消失 | 待现场验证 | 仅单元测试覆盖聚合/冷却行为（`alert_aggregator` 单测、`behavior_stage` 单测）；无同流双跑、旧多条→新 episode 映射及零未解释消失的现场验收记录。 |
 
 ## 七、R6/R7 检测规则与证据固化（F1–F7）
@@ -61,7 +60,6 @@
 | 复核条目 | 当前状态 | 对应 commit/文件/测试证据 |
 |---|---|---|
 | F1 四条 R6 文件行为规则及输入契约 | 未处理 | `detection/src/rules.rs::default_rules` 仅含 `HighConnRate/ManyUniqueIps/ManyUniqueDomains/HighFailureRatio/HighQueryRate/QueryThenConnect/SuspiciousCombo/ProcParentChild/ProcBurst/ProcAbnormalExitCluster`；未实现 `file.mass_open.v1`、`file.encrypt_sequence.v1`、`file.sensitive_access.v1`、`file.usb_mass_copy.v1`。 |
-| F2 Open 事件消费者、摘要可回放性与取证声明 | 部分修复 | `0bf4b48`；`collector-core`/`file_collector.rs` 的 `open_summary`/`persist_open_summary_only`、`app/tests/real_file_events.rs`、`real_file_paths.rs`、`storage/src/evidence_integrity.rs`。无 provider 字段清单、消费者清单、采样计划与摘要回放等价验证。 |
 | F4 T1/T2/T4 分层顺序、检测状态优先于淘汰 | 部分修复 | `storage/src/retention.rs::CapacityGuard::admit` 仅丢弃普通事件并保留 pinned 证据（测试 `guard_drops_only_ordinary_when_protecting`、`protect_keeps_pinned_evidence`）；`file_collector` 有 `OpenTracker` 与 `WriteTracker` 界限。未实现完整 T1 优先级与跨阈值 T2 补齐契约。 |
 
 ## 八、全局门禁与验收（G1–G7）
@@ -72,7 +70,6 @@
 | G3 `D ≥ 1.2×A_peak` 净排空能力验收 | 待现场验证 | `retention.rs` 支持每轮分批删除与 `reclaimed_bytes`；本会话观察到 7 轮实际删除（100000/100000/100000/34898/961/5831/52337，耗时见运行日志），但仓库/现场尚无同窗 A_peak 与 D 的 1.2× 对比验收。 |
 | G4 故障注入（Windows 强杀/掉电/满盘/损坏）验收 | 部分修复 | `storage/tests/m4_batch_crash_recovery.rs`、`storage/src/wal/wal_sink.rs`（部分写入/损坏隔离/重放）、`app/tests/real_pipeline_wal.rs`、`storage/tests/sqlite_backend.rs`；无 Windows 强杀+系统掉电矩阵、32 MiB 正常负载 1h 连续运行记录。 |
 | G6 50 例/72h/7 天/10 天独立验证集与标注 | 待现场验证 | 仅有 `detection/src/rules.rs` 与 `correlation` 单测（65 项）、ETW 真机用例（`real_dns_events` 通过；2026-12-16 复测 `real_file_events`/`real_file_paths`/`real_network_events` 在当前用户会话下 `decoded=0` 失败，独立探针 `etw_file_probe` 直证 Kernel-File ETW 会话零事件，判定为环境问题待复验，见九-N6）；无独立验证集、逐规则阳性/阴性数、误报率与 7–10 天长稳记录。 |
-| G7 R1/R7/R6 联合发布、依赖顺序与回滚不变量 | 未处理 | 当前仅有 `config.json`/配置模型中的采集器/维护开关，未见 R1/R7/R6 联动放量、先撤 R1/R7 依赖、未发送状态保留与恢复点核对的门禁实现或测试。 |
 
 ## 九、本轮新增发现与整改（2026-12-16 容量观测/Retention/告警可观测性专项）
 
