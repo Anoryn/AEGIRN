@@ -11,7 +11,7 @@
 //!   把「同一规则 × 同一主体 × 时间窗」的重复命中收敛为一条告警，
 //!   同时保留真实触发次数与有界证据引用（详见 `alert_aggregator` 模块文档）。
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use chrono::Utc;
 use serde::Serialize;
@@ -32,6 +32,33 @@ struct DetectionCounters {
     alerts_generated: AtomicU64,
     alerts_dropped: AtomicU64,
     detection_errors: AtomicU64,
+    /// 最近一次普通告警截断的 Unix 毫秒时间戳（0 = 从未截断）。
+    last_truncation_at_ms: AtomicI64,
+}
+
+/// 单批普通告警截断记录（供持久化层写耐久丢弃记录，普通告警不再静默丢弃）。
+///
+/// Critical 告警**无条件保留**、不进入截断；本结构只描述普通告警超出
+/// `max_alerts_per_batch` 的部分。
+#[derive(Debug, Clone)]
+pub struct TruncationNotice {
+    /// 本批被截断的普通告警数。
+    pub dropped_ordinary: u64,
+    /// 本批无条件保留的 Critical 告警数。
+    pub critical_kept: usize,
+    /// 本批保留的普通告警数。
+    pub ordinary_kept: usize,
+    /// 生效的批量上限（含批次余量 room 约束后的实际值）。
+    pub limit: usize,
+}
+
+impl TruncationNotice {
+    pub fn detail(&self) -> String {
+        format!(
+            "ordinary alerts truncated by max_alerts_per_batch: dropped={}, critical_kept={}, ordinary_kept={}, limit={}",
+            self.dropped_ordinary, self.critical_kept, self.ordinary_kept, self.limit
+        )
+    }
 }
 
 /// 检测阶段指标（只读快照，供 API 与日志使用）。
@@ -41,6 +68,8 @@ pub struct DetectionStageMetrics {
     pub alerts_generated: u64,
     pub alerts_dropped: u64,
     pub detection_errors: u64,
+    /// 最近一次普通告警截断时间（Unix 毫秒；0 = 从未截断）。截断不再静默。
+    pub last_truncation_at_ms: i64,
     /// 聚合层指标（原始触发、聚合、冷却抑制、强冲、去重）。
     pub aggregation: AlertAggregationMetrics,
 }
@@ -51,6 +80,8 @@ pub struct DetectionStage {
     max_alerts_per_batch: usize,
     aggregator: AlertAggregator,
     counters: DetectionCounters,
+    /// 最近一次 scan 产生的截断记录；由持久化层取走并写耐久丢弃记录。
+    pending_truncation: Option<TruncationNotice>,
 }
 
 impl DetectionStage {
@@ -78,6 +109,7 @@ impl DetectionStage {
             max_alerts_per_batch: max_alerts_per_batch.max(1),
             aggregator: AlertAggregator::new(aggregation),
             counters: DetectionCounters::default(),
+            pending_truncation: None,
         }
     }
 
@@ -95,8 +127,17 @@ impl DetectionStage {
                 .detection_errors
                 .load(Relaxed)
                 .saturating_add(self.ctx.metrics().rule_errors),
+            last_truncation_at_ms: self.counters.last_truncation_at_ms.load(Relaxed),
             aggregation: self.aggregator.metrics(),
         }
+    }
+
+    /// 取走最近一次 scan 的普通告警截断记录（如有）。
+    ///
+    /// 持久化层在每次 scan 后调用：截断的普通告警必须写出耐久丢弃记录
+    /// （`record_drop`），不允许静默消失。
+    pub fn take_truncation_notice(&mut self) -> Option<TruncationNotice> {
+        self.pending_truncation.take()
     }
 
     /// 输出所有已到期的聚合周期。调度器每个批次都应调用（保证聚合窗口准时收口）。
@@ -112,6 +153,8 @@ impl DetectionStage {
     /// 阈值类规则的重复命中在窗口内合并，到期后再返回。
     pub fn scan(&mut self, events: &[UnifiedEvent], room: usize) -> Vec<UnifiedEvent> {
         let now = Utc::now();
+        // 每次扫描重新生成本批截断记录（持久化层在 scan 后立即取走）。
+        self.pending_truncation = None;
         let limit = self.max_alerts_per_batch.min(room);
         let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
         let mut candidates: Vec<UnifiedEvent> = Vec::new();
@@ -167,6 +210,19 @@ impl DetectionStage {
             self.counters
                 .alerts_dropped
                 .fetch_add(dropped as u64, Relaxed);
+            if dropped > 0 {
+                // 截断不再静默：登记时间戳并保留本批截断明细，
+                // 由持久化层写耐久丢弃记录（record_drop），可查询、可告警。
+                self.counters
+                    .last_truncation_at_ms
+                    .store(now.timestamp_millis(), Relaxed);
+                self.pending_truncation = Some(TruncationNotice {
+                    dropped_ordinary: dropped as u64,
+                    critical_kept: critical.len(),
+                    ordinary_kept: ordinary.len(),
+                    limit,
+                });
+            }
             let mut kept = critical;
             kept.extend(ordinary);
             alerts = kept;
@@ -351,5 +407,61 @@ mod tests {
             let alerts = stage.scan(&[event], 64);
             assert!(alerts.len() <= 2, "per-batch alert cap must hold");
         }
+    }
+
+    /// 普通告警截断不再静默：产生可取走的截断记录，Critical 全保留。
+    #[test]
+    fn truncation_produces_observable_notice_and_keeps_critical() {
+        let device = DeviceId::new();
+        let parent = InstanceId::new();
+        let t = Utc::now();
+        let mut stage = DetectionStage::new(DetectorConfig::default(), 2);
+        // 预热父实例状态。
+        stage.scan(
+            &[process_event(
+                device,
+                parent,
+                None,
+                ProcessAction::Start,
+                t,
+                "C:\\Windows\\System32\\services.exe",
+                None,
+            )],
+            64,
+        );
+        // 单批 8 个子进程事件（Low/Medium 风险 → 非 Critical，可截断）：
+        // 上限 2，候选超过 2 的部分必须产出截断记录。
+        let mut batch = Vec::new();
+        for index in 0..8 {
+            batch.push(process_event(
+                device,
+                InstanceId::new(),
+                Some(parent),
+                ProcessAction::Start,
+                t + TimeDelta::milliseconds(10 * index),
+                &format!("C:\\Users\\alice\\AppData\\Local\\Temp\\t{index}.exe"),
+                None,
+            ));
+        }
+        let alerts = stage.scan(&batch, 64);
+        let notice = stage
+            .take_truncation_notice()
+            .expect("高频触发必须产生可观测的截断记录");
+        assert!(notice.dropped_ordinary > 0);
+        assert_eq!(notice.limit, 2);
+        assert!(notice.detail().contains("max_alerts_per_batch"));
+        assert_eq!(
+            alerts.len(),
+            notice.critical_kept + notice.ordinary_kept,
+            "返回的告警 = 保留的 Critical + 配额内普通告警"
+        );
+        let metrics = stage.metrics();
+        assert!(metrics.last_truncation_at_ms > 0, "截断时间戳必须登记");
+        assert_eq!(
+            metrics.alerts_dropped, notice.dropped_ordinary,
+            "alerts_dropped 与截断记录一致（Critical 不计入）"
+        );
+        // take 是一次性取走：再取应为空。
+        assert!(stage.take_truncation_notice().is_none());
     }
 }

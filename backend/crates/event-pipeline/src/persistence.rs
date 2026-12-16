@@ -32,7 +32,7 @@
 //! 这既避免"文件队列洪峰吃满整批"，也避免"高权重 lane 永久饿死低权重 lane"。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -102,6 +102,8 @@ pub struct SchedulerMetrics {
     pub alerts_generated: u64,
     /// 因单批上限被丢弃的告警数（计数，不无界增长）。
     pub alerts_dropped: u64,
+    /// 最近一次普通告警截断时间（Unix 毫秒；0 = 从未截断）。截断可追踪。
+    pub alerts_last_truncation_at_ms: i64,
     /// 检测引擎规则错误（隔离执行，不影响主链路）。
     pub detection_errors: u64,
     /// 已进入检测阶段的事件数（用于区分"未运行"与"运行但无命中"）。
@@ -141,6 +143,7 @@ struct SchedulerCounters {
     pending_batches: AtomicU64,
     alerts_generated: AtomicU64,
     alerts_dropped: AtomicU64,
+    alerts_last_truncation_at_ms: AtomicI64,
     detection_errors: AtomicU64,
     detection_events_scanned: AtomicU64,
     behavior_hits: AtomicU64,
@@ -287,6 +290,7 @@ impl SchedulerCounters {
             pending_batches: self.pending_batches.load(Relaxed),
             alerts_generated: self.alerts_generated.load(Relaxed),
             alerts_dropped: self.alerts_dropped.load(Relaxed),
+            alerts_last_truncation_at_ms: self.alerts_last_truncation_at_ms.load(Relaxed),
             detection_errors: self.detection_errors.load(Relaxed),
             detection_events_scanned: self.detection_events_scanned.load(Relaxed),
             behavior_hits: self.behavior_hits.load(Relaxed),
@@ -723,10 +727,33 @@ impl PersistenceScheduler {
                     .fetch_add(alerts.len() as u64, Relaxed);
                 events.extend(alerts);
             }
+            // 普通告警截断不再静默：写耐久丢弃记录（与聚合队列丢弃同一通道），
+            // Critical 告警始终无条件保留、不会出现在该记录里。
+            if let Some(notice) = detection.take_truncation_notice() {
+                if let Err(error) = self
+                    .sink
+                    .record_drop(
+                        "detection.batch_limit",
+                        "ordinary_truncated",
+                        notice.dropped_ordinary,
+                        &notice.detail(),
+                    )
+                    .await
+                {
+                    error!(
+                        count = notice.dropped_ordinary,
+                        %error,
+                        "durable drop record failed for detection truncation"
+                    );
+                }
+            }
             let metrics = detection.metrics();
             self.counters
                 .alerts_dropped
                 .store(metrics.alerts_dropped, Relaxed);
+            self.counters
+                .alerts_last_truncation_at_ms
+                .store(metrics.last_truncation_at_ms, Relaxed);
             self.counters
                 .detection_errors
                 .store(metrics.detection_errors, Relaxed);
