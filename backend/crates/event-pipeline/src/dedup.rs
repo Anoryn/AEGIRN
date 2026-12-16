@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
@@ -121,11 +122,23 @@ impl DedupStats {
     }
 }
 
+/// 单条缓存记录。
+///
+/// 以单调处理时钟记录首次出现时刻，并锁定该条目自身的去重窗口：
+/// - 事件时间可能乱序/迟到，不能作为窗口基准，否则时间差恒为负而被误判重复；
+/// - 各类型窗口不同（file/network/dns），清理时必须按条目自身窗口，
+///   不能用当前事件类型的窗口清掉其它类型仍在途的条目。
+#[derive(Debug, Clone, Copy)]
+struct CacheEntry {
+    inserted_at: Instant,
+    window: Duration,
+}
+
 /// 去重引擎。
 pub struct DedupEngine {
     config: Arc<RwLock<DedupConfig>>,
-    /// fingerprint -> 首次出现的时间戳（秒）
-    cache: Arc<RwLock<HashMap<String, i64>>>,
+    /// fingerprint -> 首次出现记录（单调插入时刻 + 该条目的窗口）
+    cache: Arc<RwLock<HashMap<String, CacheEntry>>>,
     stats: Arc<DedupStats>,
 }
 
@@ -217,18 +230,19 @@ impl DedupEngine {
         }
 
         let fingerprint = Self::fingerprint(event, &policy.payload_fields);
-        let now = event.event_time.timestamp();
+        // 单调处理时钟：与事件时间无关，乱序/迟到事件不能改变窗口判定。
+        let now = Instant::now();
         let mut cache = self.cache.write().await;
 
-        // 清理过期与超限
-        cache.retain(|_, ts| now - *ts < policy.window_sec as i64);
+        // 按各条目自身窗口清理，避免跨类型窗口错清在途条目。
+        cache.retain(|_, entry| now.duration_since(entry.inserted_at) < entry.window);
         if cache.len() >= config.max_entries {
             cache.clear();
             debug!("dedup cache cleared due to size limit");
         }
 
-        if let Some(first_seen) = cache.get(&fingerprint) {
-            if now - *first_seen < policy.window_sec as i64 {
+        if let Some(entry) = cache.get(&fingerprint) {
+            if now.duration_since(entry.inserted_at) < entry.window {
                 self.stats.duplicate.fetch_add(1, Ordering::Relaxed);
                 return DedupOutcome::Duplicate {
                     fingerprint: fingerprint.clone(),
@@ -236,25 +250,23 @@ impl DedupEngine {
             }
         }
 
-        cache.insert(fingerprint.clone(), now);
+        cache.insert(
+            fingerprint.clone(),
+            CacheEntry {
+                inserted_at: now,
+                window: Duration::from_secs(policy.window_sec),
+            },
+        );
         self.stats.unique.fetch_add(1, Ordering::Relaxed);
         DedupOutcome::Unique
     }
 
-    /// 清理过期缓存条目。使用最大窗口保守清理（保留仍可能有效的条目）。
+    /// 清理过期缓存条目。每条按自身窗口与单调处理时钟判定，避免跨类型窗口污染。
     pub async fn cleanup(&self) -> usize {
-        let config = self.config.read().await;
-        let max_window = config
-            .policies
-            .values()
-            .map(|p| p.window_sec)
-            .max()
-            .unwrap_or(0)
-            .max(config.default_policy.window_sec) as i64;
-        let now = chrono::Utc::now().timestamp();
+        let now = Instant::now();
         let mut cache = self.cache.write().await;
         let before = cache.len();
-        cache.retain(|_, ts| now - *ts < max_window);
+        cache.retain(|_, entry| now.duration_since(entry.inserted_at) < entry.window);
         before - cache.len()
     }
 }
@@ -262,7 +274,8 @@ impl DedupEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use std::time::{Duration, Instant};
+    use chrono::{TimeDelta, Utc};
     use aegirn_app_common::DeviceId;
     use aegirn_event_model::Severity;
 
@@ -402,5 +415,83 @@ mod tests {
         let f1 = DedupEngine::fingerprint(&e, &[]);
         let f2 = DedupEngine::fingerprint(&e, &[]);
         assert_eq!(f1, f2);
+    }
+
+    /// 乱序/迟到时间戳不得造成误去重：窗口基准是单调处理时钟，不是事件时间。
+    /// 首条带一个超前的 event_time，60 秒后（模拟）到达一条 event_time 远早于它
+    /// 的同指纹事件。旧实现按 `now - first_seen` 得到负值，恒 < window 而误判重复；
+    /// 修复后按插入时刻判定已过期，返回 Unique。
+    #[tokio::test]
+    async fn out_of_order_event_time_does_not_cause_false_duplicate() {
+        let mut config = DedupConfig::default();
+        config.policies.insert(
+            "network".to_string(),
+            DedupPolicy {
+                window_sec: 30,
+                ..Default::default()
+            },
+        );
+        let engine = DedupEngine::new(config).unwrap();
+        let mut future = event(
+            EventType::Network,
+            "wfp",
+            Severity::Low,
+            serde_json::json!({"remote_addr": "8.8.8.8"}),
+        );
+        future.event_time = Utc::now() + TimeDelta::hours(2);
+        assert_eq!(engine.check(&future).await, DedupOutcome::Unique);
+
+        // 将插入时刻回拨到 60 秒前：按 30s 窗口该记录已过期。
+        let fingerprint = DedupEngine::fingerprint(&future, &[]);
+        {
+            let mut cache = engine.cache.write().await;
+            if let Some(entry) = cache.get_mut(&fingerprint) {
+                entry.inserted_at = Instant::now() - Duration::from_secs(60);
+            }
+        }
+
+        // 乱序迟到事件：event_time 远早于首条，旧实现会因负时间差误判为重复。
+        let mut late = future.clone();
+        late.event_time = Utc::now() - TimeDelta::hours(2);
+        assert_eq!(engine.check(&late).await, DedupOutcome::Unique);
+    }
+
+    /// 跨类型窗口不污染：检查 network 事件（窗口 30s）时，
+    /// 不得用 30s 清掉仍在 120s 窗口内的 file 在途条目。
+    #[tokio::test]
+    async fn cross_type_windows_do_not_pollute_each_other() {
+        let engine = DedupEngine::new(DedupConfig::default()).unwrap();
+        let file = event(
+            EventType::File,
+            "fs",
+            Severity::Low,
+            serde_json::json!({"path": "/tmp/a"}),
+        );
+        assert_eq!(engine.check(&file).await, DedupOutcome::Unique);
+
+        let file_fp = DedupEngine::fingerprint(&file, &[]);
+        {
+            let mut cache = engine.cache.write().await;
+            if let Some(entry) = cache.get_mut(&file_fp) {
+                entry.inserted_at = Instant::now() - Duration::from_secs(60);
+            }
+        }
+
+        // 全新的 network 事件（窗口 30s）：触发清理但不得清掉 file 条目。
+        let net = event(
+            EventType::Network,
+            "wfp",
+            Severity::Low,
+            serde_json::json!({"remote_addr": "1.2.3.4"}),
+        );
+        assert_eq!(engine.check(&net).await, DedupOutcome::Unique);
+
+        assert_eq!(
+            engine.check(&file).await,
+            DedupOutcome::Duplicate {
+                fingerprint: file_fp
+            },
+            "file 条目必须仍按自身 120s 窗口存活"
+        );
     }
 }

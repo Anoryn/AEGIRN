@@ -17,6 +17,9 @@
 //!   `event_time = 周期起点`，两者都是确定性的，因此数据库主键 `(event_id, event_time)`
 //!   的 `INSERT IGNORE` 就是可靠的持久化幂等约束，不依赖进程内状态；
 //! - 单次触发（周期内只有一条命中）保持原始确定性 `event_id`，与 P2 完全一致；
+//!   例外：迟到的历史周期（周期终点早于当前处理时刻）即使只有一次命中，也必须以
+//!   聚合身份输出，否则原始 `event_id` 逐条不同、`emitted_ids` 无法收敛，同一
+//!   `rule × subject` 的历史告警会被反复写出；
 //! - 周期内生命周期两段：**首次输出段**（首个命中立即落地，不引入检测时延）与
 //!   **累积段**（后续命中只累积计数与证据，周期结束时输出一条汇总）。
 //!
@@ -221,6 +224,10 @@ struct Bucket {
     due_at: DateTime<Utc>,
     /// 本周期首条告警是否已输出（输出后剩余的命中进入累积段）。
     emitted_first: bool,
+    /// 创建时该周期是否已结束（迟到/历史周期）。
+    /// 此类周期必须以聚合身份输出，即便本周期只有一次触发，
+    /// 否则原始 event_id 逐条不同，`emitted_ids` 永远无法收敛。
+    late: bool,
 }
 
 /// 告警聚合器。每个阶段持有独立实例，全部状态有界。
@@ -370,6 +377,11 @@ impl AlertAggregator {
         }
 
         let start = cycle_start(cycle, cycle_secs);
+        // 周期终点由网格决定，不随到达时刻漂移。
+        let due_at = start + TimeDelta::seconds(cycle_secs as i64);
+        // 迟到/历史周期：周期终点早于当前处理时刻。此类周期无法再累积后续命中，
+        // 必须以「聚合身份 + 周期起点」确定性输出，才能保证 emitted_ids 收敛。
+        let late = due_at <= now;
         let mut bucket = Bucket {
             key: key.clone(),
             identity,
@@ -384,13 +396,12 @@ impl AlertAggregator {
             evidence_total: 1,
             suppressed: 0,
             template: alert.clone(),
-            // 周期终点由网格决定，不随到达时刻漂移。
-            due_at: start + TimeDelta::seconds(cycle_secs as i64),
+            due_at,
             emitted_first: false,
+            late,
         };
         merge_evidence(&mut bucket.evidence, &alert, self.config.max_evidence_ids);
         let in_delay_window = window_secs > 0;
-        let late = bucket.due_at <= now;
         self.buckets.insert(key.clone(), bucket);
 
         // 窗口为 0（默认）：首个命中立即输出，检测时延与 P2 完全一致；
@@ -447,6 +458,8 @@ impl AlertAggregator {
     /// 单次触发保留原始确定性 `event_id`（保持 P2 的严格重放幂等）；
     /// 多次触发使用「聚合身份 + 周期编号」派生的确定性 ID 与周期起点作为 `event_time`，
     /// 使数据库主键 `(event_id, event_time)` 成为真正的持久化幂等约束。
+    /// 迟到的历史周期即使只有一次触发也走聚合身份：原始 event_id 逐条不同会让
+    /// `emitted_ids` 失效，同一 rule × subject 的历史告警因此被反复输出。
     /// 首次输出后条目保留到周期结束；汇总输出后释放。
     fn emit(&mut self, bucket: Bucket, now: DateTime<Utc>, release: bool) -> Option<UnifiedEvent> {
         // 首条已输出且本周期没有新命中：周期结束只是释放条目，不产生空告警。
@@ -455,9 +468,11 @@ impl AlertAggregator {
         }
         let (window_secs, cooldown_secs) = self.config.window_for(bucket.template.severity);
         let mut alert = bucket.template.clone();
-        // 周期内已输出过首条告警时，本周期剩下的命中必须收敛为一条汇总告警；
-        // 否则（延迟窗口模式）当且仅当累积了多条时才聚合，单条保持 P2 的原始身份。
-        let aggregated = bucket.emitted_first || bucket.triggers > 1;
+        // 周期内已输出过首条告警、累积了多条、或属于迟到的历史周期时，
+        // 必须以「聚合身份 + 周期起点」确定性输出。
+        // 历史周期即使 triggers == 1 也不能沿用原始 event_id：否则每条历史
+        // 告警的身份都不同，emitted_ids 无法收敛，造成同 rule×subject 重复告警。
+        let aggregated = bucket.emitted_first || bucket.triggers > 1 || bucket.late;
         let mut bucket = bucket;
         bucket.emitted_count = bucket.emitted_count.saturating_add(1);
         let digest_seq = bucket.emitted_count.saturating_sub(1);
@@ -508,6 +523,7 @@ impl AlertAggregator {
                     template: bucket.template,
                     due_at: bucket.due_at,
                     emitted_first: true,
+                    late: bucket.late,
                 },
             );
         }
@@ -1068,6 +1084,58 @@ mod tests {
         assert_eq!(metrics_replay.raw_triggers, 100);
         assert_eq!(metrics_replay.alerts_emitted, 2);
         assert_eq!(metrics_replay.cooldown_suppressed, 99);
+    }
+
+    /// 迟到/历史告警批量聚合收敛：window_secs=0 默认配置下，同一 rule×subject
+    /// 的历史命中即使每条都因周期已结束而立即输出，也必须共享同一个确定性
+    /// 聚合身份（aggregate_id(identity,cycle) + cycle_start），
+    /// 由 emitted_ids 收敛为「每周期一条」，而不是逐条以原始 event_id 写出。
+    #[test]
+    fn late_historical_alerts_converge_to_one_aggregate_per_cycle() {
+        let instance = InstanceId::new();
+        let config = cfg();
+        let rule = "net.high_conn_rate";
+        let severity = Severity::Medium; // 窗口=0，周期长度取冷却期 180s
+        let identity = format!("{rule}|1.0.0|i:{instance}");
+        let mut agg = AlertAggregator::new(config.clone());
+
+        // 两个已经结束的历史周期，每个周期内有多条命中（同一 rule×subject）。
+        let (cycle0, cycle_secs) = config.cycle_of(severity, at(0));
+        let cycle1 = config
+            .cycle_of(severity, at(0) + TimeDelta::seconds(3 * cycle_secs as i64))
+            .0;
+        let now = at(100_000); // 远晚于两个周期的终点
+
+        let mut emitted: Vec<UnifiedEvent> = Vec::new();
+        for cycle in [cycle0, cycle1] {
+            let base = cycle_start(cycle, cycle_secs);
+            for k in 0..12i64 {
+                let when = base + TimeDelta::seconds(k);
+                let result = agg.offer(alert(rule, Some(instance), severity, when), now);
+                emitted.extend(result.closed);
+            }
+        }
+
+        assert_eq!(emitted.len(), 2, "每个历史周期只收敛为一条告警");
+        for (event, cycle) in emitted.iter().zip([cycle0, cycle1]) {
+            let expected_id = aggregate_id(&identity, cycle);
+            assert_eq!(event.event_id, expected_id, "triggers==1 的历史周期也用聚合身份");
+            assert_eq!(
+                event.event_time,
+                cycle_start(cycle, cycle_secs),
+                "输出时间取确定性周期起点"
+            );
+            assert!(
+                event
+                    .dedup_key
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with("alert:agg/"),
+                "历史告警必须携带聚合去重键"
+            );
+        }
+        assert_eq!(agg.metrics().dedup_suppressed, 22, "其余历史命中被幂等收敛");
+        assert_eq!(agg.metrics().alerts_emitted, 2);
     }
 }
 
