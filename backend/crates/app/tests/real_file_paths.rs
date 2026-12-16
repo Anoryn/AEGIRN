@@ -103,7 +103,7 @@ async fn real_file_read_write_events_resolve_paths_by_association() {
         rows
     }
 
-    async fn wait_for_io_rows(
+    async fn wait_for_read_rows(
         db: &Database,
         device: DeviceId,
         prefix: &str,
@@ -113,17 +113,15 @@ async fn real_file_read_write_events_resolve_paths_by_association() {
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
         loop {
             let rows = load_rows(db, device, prefix).await;
-            let has = |op: &str| {
-                rows.iter().any(|row| {
-                    row.payload.operation.as_str() == op
-                        && row
-                            .payload
-                            .path
-                            .to_lowercase()
-                            .ends_with(&name.to_lowercase())
-                })
-            };
-            if has("read") && has("write") {
+            let has_read = rows.iter().any(|row| {
+                row.payload.operation.as_str() == "read"
+                    && row
+                        .payload
+                        .path
+                        .to_lowercase()
+                        .ends_with(&name.to_lowercase())
+            });
+            if has_read {
                 return rows;
             }
             if std::time::Instant::now() > deadline {
@@ -191,40 +189,61 @@ async fn real_file_read_write_events_resolve_paths_by_association() {
     let content = std::fs::read_to_string(&probe).expect("read probe back");
     assert_eq!(content, "first second");
 
-    let rows = wait_for_io_rows(&db, device, &prefix, "rw-probe.txt").await;
-    let pick = |op: &str| {
+    let rows = wait_for_read_rows(&db, device, &prefix, "rw-probe.txt").await;
+    let read = rows
+        .iter()
+        .find(|row| {
+            row.payload.operation.as_str() == "read"
+                && row.payload.path.to_lowercase().ends_with("rw-probe.txt")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "缺少 read 事件: {:?}",
+                rows.iter()
+                    .map(|r| r.payload.operation.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
+
+    // 读写事件本身不带路径：Read 路径必须来自文件对象/文件键关联。
+    // （契约：Write 在分发层进入大文件聚合状态机，不逐条落库，因此这里只验收 Read。）
+    assert!(
+        read.payload.raw_path.is_none(),
+        "读事件不得声称自带路径: {read:?}"
+    );
+    assert!(
+        read.payload.path.to_lowercase().ends_with("rw-probe.txt"),
+        "关联出的路径必须是真实文件: {read:?}"
+    );
+    let source = read
+        .payload
+        .collector
+        .as_ref()
+        .and_then(|meta| meta.path_source.as_deref())
+        .unwrap_or_default();
+    assert!(
+        matches!(source, "file_object" | "file_key"),
+        "路径必须来自关联缓存而非事件字段: {read:?}"
+    );
+    // 小体量 Write 不得逐条落库（大文件阈值告警由采集器单测覆盖）。
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.payload.operation.as_str() == "write"),
+        "Write 应按当前契约聚合而非逐条落库: {:?}",
         rows.iter()
-            .find(|row| {
-                row.payload.operation.as_str() == op
-                    && row.payload.path.to_lowercase().ends_with("rw-probe.txt")
-            })
-            .unwrap_or_else(|| panic!("缺少 {op} 事件: {:?}", rows.iter().map(|r| r.payload.operation.as_str()).collect::<Vec<_>>()))
-    };
-    let write = pick("write");
-    let read = pick("read");
+            .map(|r| r.payload.operation.as_str())
+            .collect::<Vec<_>>()
+    );
 
-    // 读写事件本身不带路径：路径必须来自文件对象/文件键关联。
-    for row in [write, read] {
-        assert!(
-            row.payload.raw_path.is_none(),
-            "读写事件不得声称自带路径: {row:?}"
-        );
-        assert!(
-            row.payload.path.to_lowercase().ends_with("rw-probe.txt"),
-            "关联出的路径必须是真实文件: {row:?}"
-        );
-        let source = row
-            .payload
-            .collector
-            .as_ref()
-            .and_then(|meta| meta.path_source.as_deref())
-            .unwrap_or_default();
-        assert!(
-            matches!(source, "file_object" | "file_key"),
-            "路径必须来自关联缓存而非事件字段: {row:?}"
-        );
-    }
-
+    eprintln!(
+        "M2-B 路径关联: rows={} ops={:?} 指标={}",
+        rows.len(),
+        rows.iter()
+            .map(|r| r.payload.operation.as_str())
+            .collect::<Vec<_>>(),
+        collector.status().metrics.summary()
+    );
     collector.stop_collector().await.unwrap();
     assert!(
         !aegirn_collector_windows::session_exists_named(&config.file_collector.session_name),

@@ -432,8 +432,8 @@ impl EventRepository {
         // PID 与动作位于 payload 中：限定在时间窗口内扫描，不额外建立 JSON 索引。
         if let Some(pid) = filters.payload_pid {
             query
-                .push(" AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')) = ")
-                .push_bind(pid.to_string());
+                .push(" AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')) AS SIGNED) = ")
+                .push_bind(i64::from(pid));
         }
         if let Some(action) = filters.process_action.as_ref() {
             query
@@ -459,7 +459,7 @@ impl EventRepository {
             query
                 .push(" AND LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.path'))) LIKE LOWER(")
                 .push_bind(format!("{}%", escape_like(prefix)))
-                .push(")");
+                .push(") ESCAPE '!'");
         }
         // 网络连接维度（阶段 3 / M3）：等值比较不区分大小写，仅在 event_type=network 下生效。
         if let Some(protocol) = network.protocol.as_deref() {
@@ -482,8 +482,8 @@ impl EventRepository {
         }
         if let Some(port) = network.remote_port {
             query
-                .push(" AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_port')) = ")
-                .push_bind(port.to_string());
+                .push(" AND CAST(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_port')) AS SIGNED) = ")
+                .push_bind(i64::from(port));
         }
         // DNS 维度：域名只做等值与后缀匹配（`%.example.com`），禁止 `LIKE '%x%'`；
         // 用户输入中的 `%` / `_` / `\\` 先转义，避免被当成通配符。
@@ -494,7 +494,7 @@ impl EventRepository {
                 .push_bind(name.to_string())
                 .push(") OR LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name'))) LIKE LOWER(")
                 .push_bind(format!("%.{}", escape_like(name)))
-                .push("))");
+                .push(") ESCAPE '!')");
         }
         if let Some(query_type) = network.dns_query_type.as_deref() {
             query
@@ -535,14 +535,17 @@ impl EventRepository {
     }
 }
 
-/// `LIKE` 通配符转义，避免用户输入被当成模式匹配（`%`/`_`/`\\`）。
-fn escape_like(value: &str) -> String {
+/// `LIKE` 通配符转义，避免用户输入被当成模式匹配（`%`/`_`/`!`）。
+///
+/// 使用显式 `ESCAPE '!'`（MySQL 与 SQLite 通用），**不**转义反斜杠：
+/// SQLite 的 LIKE 没有默认转义字符，把 `\` 写成 `\\` 会让 Windows 路径前缀永远匹配失败。
+pub(super) fn escape_like(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 8);
     for character in value.chars() {
         match character {
-            '\\' => escaped.push_str("\\\\"),
-            '%' => escaped.push_str("\\%"),
-            '_' => escaped.push_str("\\_"),
+            '!' => escaped.push_str("!!"),
+            '%' => escaped.push_str("!%"),
+            '_' => escaped.push_str("!_"),
             other => escaped.push(other),
         }
     }
@@ -578,8 +581,8 @@ mod tests {
     #[test]
     fn like_wildcards_are_escaped() {
         assert_eq!(
-            escape_like("C:\\Temp\\100%\\a_b.txt"),
-            "C:\\\\Temp\\\\100\\%\\\\a\\_b.txt"
+            escape_like("C:\\Temp\\100%\\a_b.txt!"),
+            "C:\\Temp\\100!%\\a!_b.txt!!"
         );
         assert_eq!(escape_like("plain"), "plain");
     }
@@ -826,4 +829,107 @@ mod tests {
         db.close().await;
     }
 
+    /// 回归：SQLite 下数值型 JSON 过滤（pid / remote_port）与带反斜杠的路径前缀
+    /// 必须真实命中，不能因 JSON 整数与文本绑定类型不一致或 LIKE 反斜杠转义而恒为空。
+    #[tokio::test]
+    async fn sqlite_numeric_pid_port_and_backslash_path_prefix_filters_match() {
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("events.db")).await;
+        let time = chrono::Utc::now();
+        let time = time - chrono::Duration::microseconds(i64::from(time.timestamp_subsec_micros()));
+        let device = DeviceId::new();
+        let network = UnifiedEvent::new(
+            device,
+            EventType::Network,
+            time,
+            "etw.network",
+            Severity::Info,
+            serde_json::json!({
+                "protocol": "tcp",
+                "local_addr": "127.0.0.1",
+                "local_port": 50000,
+                "remote_addr": "127.0.0.1",
+                "remote_port": 443,
+                "direction": "outbound",
+                "bytes_sent": 0,
+                "bytes_recv": 0,
+                "state": "connect",
+                "pid": 4242,
+                "completeness": [],
+            }),
+        );
+        let file = UnifiedEvent::new(
+            device,
+            EventType::File,
+            time + chrono::Duration::microseconds(1),
+            "etw.kernel_file",
+            Severity::Info,
+            serde_json::json!({
+                "operation": "create",
+                "path": "D:\\AEGIRN-data\\temp\\.tmp123\\a.txt",
+                "pid": 4242,
+                "completeness": [],
+            }),
+        );
+        crate::BatchWriter::new(Default::default())
+            .expect("batch writer")
+            .write_batch(&db, &[network.clone(), file.clone()])
+            .await
+            .expect("write fixtures");
+
+        let window = |event_type: EventType| EventWindow {
+            start: time - chrono::Duration::minutes(1),
+            end: time + chrono::Duration::minutes(1),
+            event_type: Some(event_type),
+            severity: None,
+            device_id: Some(device.as_uuid()),
+            process_instance_id: None,
+            event_id: None,
+            payload_pid: Some(4242),
+            process_action: None,
+            file: FileEventFilter::default(),
+            order: EventOrder::Asc,
+            limit: 100,
+            after: None,
+        };
+        let rows = crate::EventRepository::page_with_network(
+            &db,
+            &window(EventType::Network),
+            &NetworkEventFilter::default(),
+        )
+        .await
+        .expect("pid query");
+        assert_eq!(rows.len(), 1, "payload_pid 必须命中数值型 JSON 字段");
+        assert_eq!(rows[0].event_id, network.event_id.to_string());
+
+        let rows = crate::EventRepository::page_with_network(
+            &db,
+            &window(EventType::Network),
+            &NetworkEventFilter {
+                remote_port: Some(443),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("port query");
+        assert_eq!(rows.len(), 1, "remote_port 必须命中数值型 JSON 字段");
+
+        let mut file_window = window(EventType::File);
+        file_window.file.path_prefix = Some("D:\\AEGIRN-data\\temp\\.tmp123".to_string());
+        let rows = crate::EventRepository::page(&db, &file_window)
+            .await
+            .expect("path prefix query");
+        assert_eq!(rows.len(), 1, "Windows 反斜杠路径前缀必须命中");
+        assert_eq!(rows[0].event_id, file.event_id.to_string());
+
+        file_window.payload_pid = Some(9999);
+        let rows = crate::EventRepository::page(&db, &file_window)
+            .await
+            .expect("pid miss query");
+        assert!(rows.is_empty(), "不存在的 PID 不得命中");
+        db.close().await;
+    }
 }

@@ -190,6 +190,12 @@ async fn real_process_events_reach_wal_sqlite_and_recover_after_restart() {
 
     // 2) 创建 + 退出事件必须进入 SQLite。
     let rows = wait_for_pair(&db, device, pid).await;
+    eprintln!(
+        "M1 进程事件: rows={} actions={:?} 指标={}",
+        rows.len(),
+        rows.iter().map(|row| row.action.as_str()).collect::<Vec<_>>(),
+        collector.status().metrics.summary()
+    );
     assert!(
         rows.iter().any(|row| row.action == "start"),
         "未捕获创建事件: {rows:?}"

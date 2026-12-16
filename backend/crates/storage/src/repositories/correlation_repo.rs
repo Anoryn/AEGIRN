@@ -792,7 +792,7 @@ pub async fn domain_timeline(
             ") OR LOWER(TRIM(TRAILING '.' FROM JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name')))) LIKE LOWER(",
         )
         .push_bind(format!("%.{}", escape_like(name)))
-        .push("))");
+        .push(") ESCAPE '!')");
     query
         .push(" AND event_time >= ")
         .push_bind(start)
@@ -1425,7 +1425,7 @@ pub async fn dns_events_for_correlation(
                 ") OR LOWER(TRIM(TRAILING '.' FROM JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name')))) LIKE LOWER(",
             )
             .push_bind(format!("%.{}", escape_like(name)))
-            .push("))");
+            .push(") ESCAPE '!')");
     }
     if let Some(status) = filter.query_status.as_deref() {
         query

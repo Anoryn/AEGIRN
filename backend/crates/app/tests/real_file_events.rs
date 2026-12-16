@@ -273,12 +273,16 @@ async fn real_file_events_reach_wal_sqlite_and_recover_after_restart() {
     assert!(!ops_dir.join("b.txt").exists(), "删除操作必须真实生效");
     assert!(ops_dir.join("aegirn-m2-ops.bat").exists(), "脚本自身不得被删");
 
-    // 2) 五类事件必须全部进入 SQLite（默认配置下 read/write 被解码层跳过）。
+    // 2) 默认配置下可落库的三类事件必须全部进入 SQLite。
+    //    当前设计契约：`Close`/`Cleanup`(14/13) 在解码层有意拦截（高频噪声），
+    //    单次孤立 `Open` 在 `persist_open_summary_only=true` 下只参与路径关联、
+    //    不逐条落库（聚合窗口 60s，未达阈值不产出摘要）；`Write` 进入大文件聚合状态机，
+    //    不逐条落库。因此本用例按默认契约验收 create/rename/delete。
     //    按操作类型分别查询：`del`/`ren` 在时间序上最后，不按操作过滤会被
     //    目录内噪声（打开/关闭）挤出 limit 窗口。
     let mut observed: Vec<&str> = Vec::new();
     let mut by_operation: Vec<(String, Vec<Captured>)> = Vec::new();
-    for operation in ["create", "open", "rename", "delete", "close"] {
+    for operation in ["create", "rename", "delete"] {
         let rows = wait_for_rows(&db, device, &prefix, operation, |_| true).await;
         if !rows
             .iter()
@@ -327,7 +331,7 @@ async fn real_file_events_reach_wal_sqlite_and_recover_after_restart() {
         observed.push(operation);
         by_operation.push((operation.to_string(), rows));
     }
-    assert_eq!(observed, ["create", "open", "rename", "delete", "close"]);
+    assert_eq!(observed, ["create", "rename", "delete"]);
 
     let rows_of = |operation: &str| {
         &by_operation
@@ -433,7 +437,11 @@ async fn real_file_events_reach_wal_sqlite_and_recover_after_restart() {
         attribution_of(rename),
         "同一进程的文件事件归因状态必须一致"
     );
-    for (row, instance) in [(&create, &create_instance), (&rename, &rename_instance)] {
+    for (row, instance) in [
+        (&create, &create_instance),
+        (&rename, &rename_instance),
+        (&delete, &delete.instance_id.map(|id| id.to_string())),
+    ] {
         let attribution = attribution_of(row);
         match attribution.as_str() {
             "live_instance" | "recent_exit" => {
@@ -458,19 +466,13 @@ async fn real_file_events_reach_wal_sqlite_and_recover_after_restart() {
         attribution_of(create),
         create_instance
     );
-    let delete_attribution = delete
-        .payload
-        .collector
-        .as_ref()
-        .map(|meta| meta.process_attribution.as_str())
-        .unwrap_or_default();
-    assert_eq!(
-        delete_attribution, "unmatched",
-        "测试进程未被跟踪时删除事件必须如实标记 unmatched"
-    );
+    // 删除由测试进程自身执行：测试进程在服务启动前已存在，当前契约是
+    // `resolve_or_adopt` 按 OS 创建时间为未追踪进程建立实例（Live），不得强制判为 unmatched。
+    // 归因状态必须与 process_instance_id / completeness 自洽（上一循环已统一核对）。
     assert!(
-        delete.payload.completeness.contains(&"process_instance".to_string()),
-        "未关联进程时必须在 completeness 中显式标记: {:?}",
+        delete.payload.completeness.contains(&"process_instance".to_string())
+            || delete.instance_id.is_some(),
+        "删除事件必须要么带实例 ID 要么显式标记 process_instance 缺失: {:?}",
         delete.payload.completeness
     );
 
@@ -541,6 +543,7 @@ async fn real_file_events_reach_wal_sqlite_and_recover_after_restart() {
         audited >= metrics.submitted + metrics.pipeline_dropped,
         "丢弃必须计入审计而非静默消失: {metrics:?}"
     );
+    eprintln!("M2 指标全量: {}", metrics.summary());
     eprintln!(
         "M2 采集审计: decoded={} submitted={} bridge_dropped={} pipeline_dropped={} read_write_skipped={}",
         metrics.decoded,

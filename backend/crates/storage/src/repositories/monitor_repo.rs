@@ -44,14 +44,17 @@ fn check_limit(limit: u16) -> Result<(), AEGIRNError> {
     Ok(())
 }
 
-/// `LIKE` 通配符转义（`%` / `_` / `\`），避免子串搜索的用户输入变成模式匹配。
+/// `LIKE` 通配符转义（`%` / `_` / `!`），配合 `ESCAPE '!'` 使用。
+///
+/// 反斜杠不转义：SQLite 的 LIKE 没有默认转义符，转义 `\` 会使 Windows 路径/转义域名
+/// 无法匹配；显式 `ESCAPE '!'` 在 MySQL 与 SQLite 下语义一致。
 pub(super) fn escape_like(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 8);
     for character in value.chars() {
         match character {
-            '\\' => escaped.push_str("\\\\"),
-            '%' => escaped.push_str("\\%"),
-            '_' => escaped.push_str("\\_"),
+            '!' => escaped.push_str("!!"),
+            '%' => escaped.push_str("!%"),
+            '_' => escaped.push_str("!_"),
             other => escaped.push(other),
         }
     }
@@ -243,7 +246,7 @@ fn push_process_having_sqlite(query: &mut crate::dialect::DialectQueryBuilder<Sq
         query
             .push(" AND LOWER(process_name) LIKE LOWER(")
             .push_bind(format!("%{}%", escape_like(name)))
-            .push(")");
+            .push(") ESCAPE '!'");
     }
     match filter.status {
         Some(ProcessStatus::Exited) => {
@@ -513,13 +516,13 @@ pub async fn network_events_page(
     }
     if let Some(port) = filter.remote_port {
         query
-            .push(" AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_port')), '') = ")
-            .push_bind(port.to_string());
+            .push(" AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.remote_port')), '') AS SIGNED) = ")
+            .push_bind(i64::from(port));
     }
     if let Some(pid) = filter.pid {
         query
-            .push(" AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') = ")
-            .push_bind(pid.to_string());
+            .push(" AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) = ")
+            .push_bind(i64::from(pid));
     }
     if let Some((time, id)) = filter.after {
         query
@@ -785,7 +788,7 @@ pub async fn dns_events_page(db: &Database, filter: &DnsRowFilter) -> AEGIRNResu
             .push_bind(name.to_string())
             .push(") OR LOWER(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.query_name'))) LIKE LOWER(")
             .push_bind(format!("%.{}", escape_like(name)))
-            .push("))");
+            .push(") ESCAPE '!')");
     }
     if let Some(query_type) = filter.query_type.as_deref() {
         query
@@ -801,8 +804,8 @@ pub async fn dns_events_page(db: &Database, filter: &DnsRowFilter) -> AEGIRNResu
     }
     if let Some(pid) = filter.pid {
         query
-            .push(" AND NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') = ")
-            .push_bind(pid.to_string());
+            .push(" AND CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(payload, '$.pid')), '') AS SIGNED) = ")
+            .push_bind(i64::from(pid));
     }
     if let Some((time, id)) = filter.after {
         query
@@ -902,7 +905,7 @@ mod tests {
 
     #[test]
     fn like_wildcards_are_escaped() {
-        assert_eq!(escape_like("a%b_c\\d"), "a\\%b\\_c\\\\d");
+        assert_eq!(escape_like("a%b_c!d\\e"), "a!%b!_c!!d\\e");
         assert_eq!(escape_like("plain.example"), "plain.example");
     }
 
