@@ -1141,4 +1141,38 @@ mod tests {
         let other = other_storage_bytes(&paths).unwrap();
         assert_eq!(other, 30 + 40 + 50, "no double counting and no SQLite duplication");
     }
+
+    /// N8 容量组成：目录口径必须递归计入子目录（如 wal_dir 下的 `dead_letter/`），
+    /// 不存在的根目录按 0 处理（不报错、不伪造占用）；SQLite 三件套仍被排除。
+    #[test]
+    fn other_storage_bytes_counts_subdirectories_and_skips_missing_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let var = root.join("var");
+        let wal = var.join("wal");
+        let log = var.join("log"); // 故意不创建：缺失根目录应跳过
+        let quarantine = root.join("quarantine");
+        std::fs::create_dir_all(wal.join("dead_letter")).unwrap();
+        std::fs::create_dir_all(&quarantine).unwrap();
+        let sqlite = var.join("aegirn.db");
+        std::fs::write(&sqlite, vec![0u8; 100]).unwrap();
+        std::fs::write(var.join("aegirn.db-wal"), vec![0u8; 20]).unwrap();
+        std::fs::write(wal.join("wal-0001.seg"), vec![0u8; 128]).unwrap();
+        std::fs::write(wal.join(".wal.lock"), vec![0u8; 8]).unwrap();
+        std::fs::write(wal.join("dead_letter").join("dead.seg"), vec![0u8; 32]).unwrap();
+        std::fs::write(quarantine.join("q.bin"), vec![0u8; 50]).unwrap();
+
+        let paths = ResolvedPaths {
+            data_root: root,
+            wal_dir: wal,
+            log_dir: log,
+            sqlite_path: sqlite,
+        };
+        let other = other_storage_bytes(&paths).unwrap();
+        assert_eq!(
+            other,
+            128 + 8 + 32 + 50,
+            "子目录递归计入、缺失目录跳过、SQLite 三件套排除"
+        );
+    }
 }

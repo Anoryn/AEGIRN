@@ -2116,4 +2116,124 @@ mod tests {
         assert_eq!(ref_count, 1, "refcount refreshed from reverse index");
         db.close().await;
     }
+
+    /// N8 容量组成闭合：`used_bytes` 必须恰好等于 `sqlite_file_bytes`（主库三件套）
+    /// 加上"其他存储"目录字节，逐字节吻合、不重复计算、不遗漏。
+    #[tokio::test]
+    async fn observe_capacity_used_equals_sqlite_trio_plus_other_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("events.db")).await;
+        // 写一行触发 WAL 侧车文件产生，保证三件套口径被真实覆盖。
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[mk(EventType::File, Severity::Low)])
+            .await
+            .unwrap();
+
+        let wal_dir = dir.path().join("wal");
+        std::fs::create_dir_all(wal_dir.join("dead_letter")).unwrap();
+        std::fs::write(wal_dir.join("wal-0001.seg"), vec![0u8; 128]).unwrap();
+        std::fs::write(wal_dir.join("dead_letter").join("dead.seg"), vec![0u8; 32]).unwrap();
+        let log_dir = dir.path().join("log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(log_dir.join("service.log"), vec![0u8; 64]).unwrap();
+        let other = 128 + 32 + 64;
+
+        let guard = CapacityGuard::new(0, 80);
+        let observation = observe_capacity(&db, &guard, Ok(other), None, 0).await;
+        assert!(observation.errors.is_empty(), "{:?}", observation.errors);
+        let trio = db.sqlite_file_bytes().unwrap();
+        let used = guard.used_bytes();
+        assert_eq!(
+            used,
+            trio + other,
+            "used_bytes 必须逐字节等于主库三件套 + 其他存储目录（含子目录）之和"
+        );
+        assert!(observation.used_bytes == Some(used));
+        db.close().await;
+    }
+
+    /// N8 硬上限后不无界增长 + 高危预留不被挤占：进入 Protect 后，重复提交
+    /// 普通事件批次（含在途大批次）不产生任何通过行；alert/高危/pinned 证据
+    /// 在任意超限深度下都完整保留。
+    #[test]
+    fn protect_hard_cap_keeps_zero_ordinary_and_full_reserved_across_repeated_batches() {
+        let guard = CapacityGuard::with_recovery(1_000, 80, 90);
+        guard.observe(10_000); // 深度超限：Protect
+        assert_eq!(guard.state(), CapacityState::Protect);
+
+        let mut total_dropped = 0usize;
+        let mut total_kept = 0usize;
+        for batch_index in 0..5 {
+            // 每批混合：2 条普通 + 1 条高危 + 1 条告警（模拟在途批次整体提交）。
+            let batch = vec![
+                mk(EventType::File, Severity::Low),
+                mk(EventType::Process, Severity::Medium),
+                mk(EventType::Process, Severity::High),
+                mk(EventType::Alert, Severity::Info),
+            ];
+            let (keep, dropped) = guard.admit(batch, None);
+            assert_eq!(
+                dropped, 2,
+                "第 {batch_index} 批的普通事件必须全部被容量保护丢弃"
+            );
+            assert_eq!(keep.len(), 2, "高危 + 告警必须完整保留");
+            assert!(keep.iter().all(|e| is_protected(
+                e.event_type.as_str(),
+                e.severity as i8
+            )));
+            total_dropped += dropped;
+            total_kept += keep.len();
+        }
+        assert_eq!(total_dropped, 10, "重复批次丢弃计数精确累计，无遗漏无重复");
+        assert_eq!(total_kept, 10, "预留席位不因超限深度被挤占");
+
+        // pinned 证据即便属于普通类型也必须保留（告警证据不悬空）。
+        use crate::evidence_pins::EvidencePinSet;
+        let pinned = mk(EventType::File, Severity::Low);
+        let pins = EvidencePinSet::default();
+        pins.pin_many([pinned.event_id]);
+        let (keep, dropped) = guard.admit(
+            vec![pinned.clone(), mk(EventType::File, Severity::Low)],
+            Some(&pins),
+        );
+        assert_eq!((keep.len(), dropped), (1, 1));
+        assert_eq!(keep[0].event_id, pinned.event_id);
+    }
+
+    /// N8 在途写入边界：批次是原子准入单位——同一批内的普通/保护事件在同一
+    /// 瞬间判定，不存在"半个批次通过"的中间态。
+    #[test]
+    fn inflight_batch_admission_is_atomic_per_batch() {
+        let guard = CapacityGuard::new(1_000, 80);
+        // Normal 态：整批通过。
+        let normal_batch = vec![
+            mk(EventType::File, Severity::Low),
+            mk(EventType::Alert, Severity::Info),
+        ];
+        let (keep, dropped) = guard.admit(normal_batch, None);
+        assert_eq!((keep.len(), dropped), (2, 0));
+
+        // 越限后同一批：整批重新判定，普通全部丢弃，保护全部保留，无部分通过。
+        guard.observe(5_000);
+        assert_eq!(guard.state(), CapacityState::Protect);
+        let inflight = vec![
+            mk(EventType::Network, Severity::Low),
+            mk(EventType::Dns, Severity::Low),
+            mk(EventType::File, Severity::Low),
+            mk(EventType::Security, Severity::Low),
+            mk(EventType::File, Severity::High),
+        ];
+        let (keep, dropped) = guard.admit(inflight, None);
+        assert_eq!(dropped, 3, "三条普通事件整体丢弃");
+        assert_eq!(keep.len(), 2, "security 类型 + 高危两条保护事件整体保留");
+        assert!(keep.iter().all(|e| is_protected(
+            e.event_type.as_str(),
+            e.severity as i8
+        )));
+        assert_eq!(guard.dropped_ordinary(), 3);
+        assert_eq!(guard.dropped_of("network"), 1);
+        assert_eq!(guard.dropped_of("dns"), 1);
+        assert_eq!(guard.dropped_of("file"), 1);
+    }
 }
