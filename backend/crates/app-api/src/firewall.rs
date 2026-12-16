@@ -47,6 +47,19 @@ fn default_rule_name(process_path: &str) -> String {
     format!("{RULE_NAME_PREFIX} {file_name}")
 }
 
+/// 校验规则名是否为本模块自有的阻断规则。
+///
+/// 规则名 trim 后必须以 [`RULE_NAME_PREFIX`] 开头，且前缀之后必须还有
+/// 非空的进程名部分（拒绝纯前缀），防止持有网络处置权限的调用方删除或
+/// 覆盖第三方、系统创建的防火墙规则。
+fn validate_rule_name(rule_name: &str) -> bool {
+    let trimmed = rule_name.trim();
+    match trimmed.strip_prefix(RULE_NAME_PREFIX) {
+        Some(rest) => !rest.trim().is_empty(),
+        None => false,
+    }
+}
+
 /// POST /api/v1/response/block
 ///
 /// 为指定进程添加出站 Block 规则。同名规则已存在时先移除再添加（幂等）。
@@ -69,6 +82,16 @@ pub async fn block_handler(
         .rule_name
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| default_rule_name(&request.process_path));
+    if !validate_rule_name(&rule_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ResponseActionResult {
+                ok: false,
+                rule_name: String::new(),
+            }),
+        )
+            .into_response();
+    }
     let target = format!("{}|{}", request.process_path.trim(), rule_name);
     let action = "firewall.block";
     if let Err(failure) = crate::audit::begin(&state, &request_id.0, action, &target).await {
@@ -113,6 +136,16 @@ pub async fn unblock_handler(
     Extension(request_id): Extension<crate::audit::RequestId>,
     Json(request): Json<UnblockRequest>,
 ) -> Response {
+    if !validate_rule_name(&request.rule_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ResponseActionResult {
+                ok: false,
+                rule_name: String::new(),
+            }),
+        )
+            .into_response();
+    }
     let target = request.rule_name.clone();
     let action = "firewall.unblock";
     if let Err(failure) = crate::audit::begin(&state, &request_id.0, action, &target).await {
@@ -182,6 +215,9 @@ mod imp {
 
     /// 为进程添加出站 Block 规则。同名规则已存在时先移除再重建（幂等）。
     pub fn block_process_network(process_path: &str, rule_name: &str) -> Result<(), String> {
+        if !super::validate_rule_name(rule_name) {
+            return Err(format!("refusing invalid rule name '{rule_name}'"));
+        }
         let firewall = firewall_policy()?;
         let rules = unsafe { firewall.Rules() }
             .map_err(|error| format!("cannot enumerate firewall rules: {error}"))?;
@@ -219,6 +255,9 @@ mod imp {
 
     /// 按规则名移除阻断规则。规则不存在时返回错误。
     pub fn unblock_process_network(rule_name: &str) -> Result<(), String> {
+        if !super::validate_rule_name(rule_name) {
+            return Err(format!("refusing invalid rule name '{rule_name}'"));
+        }
         let firewall = firewall_policy()?;
         let rules = unsafe { firewall.Rules() }
             .map_err(|error| format!("cannot enumerate firewall rules: {error}"))?;
@@ -243,7 +282,7 @@ pub fn unblock_process_network(_rule_name: &str) -> Result<(), String> {
     Err("firewall blocking is only supported on Windows".to_string())
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -252,5 +291,33 @@ mod tests {
         let name = default_rule_name(r"C:\Windows\System32\evil.exe");
         assert_eq!(name, "AEGIRN block evil.exe");
         assert!(name.starts_with(RULE_NAME_PREFIX));
+    }
+
+    #[test]
+    fn validate_rule_name_accepts_default_name() {
+        assert!(validate_rule_name(&default_rule_name(
+            r"C:\Windows\System32\evil.exe"
+        )));
+    }
+
+    #[test]
+    fn validate_rule_name_accepts_custom_name() {
+        assert!(validate_rule_name("AEGIRN block custom-tool.exe"));
+        assert!(validate_rule_name("  AEGIRN block padded.exe  "));
+    }
+
+    #[test]
+    fn validate_rule_name_rejects_third_party_name() {
+        assert!(!validate_rule_name("ThirdParty Firewall Rule"));
+        assert!(!validate_rule_name("Block inbound"));
+        assert!(!validate_rule_name("AEGIRN-Allow evil.exe"));
+    }
+
+    #[test]
+    fn validate_rule_name_rejects_empty_and_prefix_only() {
+        assert!(!validate_rule_name(""));
+        assert!(!validate_rule_name("   "));
+        assert!(!validate_rule_name(RULE_NAME_PREFIX));
+        assert!(!validate_rule_name("  AEGIRN block   "));
     }
 }
