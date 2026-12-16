@@ -214,6 +214,8 @@ unsafe fn decode_record(record: &EVENT_RECORD, context: &NetworkCallbackContext)
         bytes_sent: None,
         bytes_recv: None,
         conn_id,
+        // 稳定连接 ID 由分发任务的连接缓存（连接纪元/generation 管理）分配。
+        stable_conn_id: None,
         timestamp: RawNetworkEvent::truncate_to_micros(timestamp),
         missing,
     };
@@ -294,6 +296,7 @@ mod tests {
             bytes_sent: None,
             bytes_recv: None,
             conn_id: None,
+            stable_conn_id: None,
             timestamp: chrono::Utc::now(),
             missing: Vec::new(),
         };

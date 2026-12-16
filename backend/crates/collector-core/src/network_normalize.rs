@@ -196,7 +196,10 @@ impl NetworkEventNormalizer {
                 provider: ETW_NETWORK_PROVIDER.to_string(),
                 event_id: raw.event_id,
                 event_version: raw.event_version,
-                conn_id: raw.conn_id.map(|id| id.to_string()),
+                conn_id: raw
+                .stable_conn_id
+                .clone()
+                .or_else(|| raw.conn_id.map(|id| id.to_string())),
                 attribution: resolved.process.as_str().to_string(),
             }),
         }
@@ -230,6 +233,7 @@ mod tests {
             bytes_sent: None,
             bytes_recv: None,
             conn_id: Some(conn_id),
+            stable_conn_id: None,
             timestamp: Utc.with_ymd_and_hms(2026, 12, 11, 10, 0, 0).unwrap(),
             missing: Vec::new(),
         }
@@ -248,6 +252,25 @@ mod tests {
         assert_eq!(first.event_type, EventType::Network);
         let payload: NetworkPayload = serde_json::from_value(first.payload).unwrap();
         assert_eq!(payload.local_addr, "127.0.0.1");
+        assert_eq!(payload.collector.unwrap().conn_id.as_deref(), Some("100"));
+    }
+
+    #[test]
+    fn collector_stable_conn_id_takes_precedence_and_fallback_keeps_legacy() {
+        let normalizer = NetworkEventNormalizer::new(DeviceId::new());
+        // 采集器已分配稳定 ID：payload 使用稳定 ID（含纪元与 generation）。
+        let mut assigned = raw(100);
+        assigned.stable_conn_id = Some("18f3a2b1c4d5-100-2".to_string());
+        let payload: NetworkPayload =
+            serde_json::from_value(normalizer.normalize(assigned, None).unwrap().payload).unwrap();
+        assert_eq!(
+            payload.collector.as_ref().unwrap().conn_id.as_deref(),
+            Some("18f3a2b1c4d5-100-2")
+        );
+        // 兼容路径：未经采集器分配（stable_conn_id 为 None）时回退内核原值，与现状一致。
+        let legacy = raw(100);
+        let payload: NetworkPayload =
+            serde_json::from_value(normalizer.normalize(legacy, None).unwrap().payload).unwrap();
         assert_eq!(payload.collector.unwrap().conn_id.as_deref(), Some("100"));
     }
 

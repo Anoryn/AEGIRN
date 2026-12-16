@@ -75,7 +75,12 @@ pub struct RawNetworkEvent {
     /// 分发任务按 connid 归并后的累计值（仅启用 SEND/RECV 时存在）。
     pub bytes_sent: Option<u64>,
     pub bytes_recv: Option<u64>,
+    /// 内核 ETW `connid` 原值；缺失（未解码）时为 `None`。
     pub conn_id: Option<u64>,
+    /// 采集器侧生命周期管理后的稳定连接标识 `<epoch>-<connid>[-<generation>]`。
+    /// 由分发任务的连接缓存分配；`None` 表示未经采集器分配（如直接构造的事件），
+    /// 标准化时回退到内核原值。
+    pub stable_conn_id: Option<String>,
     pub timestamp: DateTime<Utc>,
     pub missing: Vec<&'static str>,
 }

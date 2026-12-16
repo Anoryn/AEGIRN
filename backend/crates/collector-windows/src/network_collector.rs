@@ -1,11 +1,12 @@
 //! Windows 网络事件采集器：独立 ETW 会话、单线程分发、连接字节归并。
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
@@ -23,6 +24,35 @@ use crate::session::{probe, ProbeReport};
 use crate::{session_exists_named, CollectorState, NetworkCollectorStatus};
 
 const CONNECTION_CACHE_CAPACITY: usize = 16_384;
+
+/// 关闭（event 13）后的复用宽限窗：该时长内迟到的同 `connid` 事件仍归属原连接
+/// 实例；宽限窗过后同 `connid` 再次出现才推进 generation。固定时长、不随迟到
+/// 事件延长，墓碑随 LRU 淘汰，保证跟踪表有界。
+const CONNECTION_REUSE_GRACE: TimeDelta = TimeDelta::seconds(15);
+
+/// 进程内纪元序号：保证同进程内两次构建的连接缓存纪元必不相同
+///（采集器 stop/start 重启也会得到新纪元）。
+static EPOCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// 会话纪元：系统启动以来的纳秒数 XOR 进程内递增序号。跨进程重启纳秒必不同；
+/// 同进程重启序号必不同。最终 ID 形如 `<epoch:x>-<connid>[-<generation>]`。
+fn new_session_epoch() -> u64 {
+    let sequence = EPOCH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ sequence.rotate_left(32)
+}
+
+/// 稳定连接标识：generation 0 省略后缀，复用代从 1 起显式携带。
+fn stable_conn_id(epoch: u64, conn_id: u64, generation: u32) -> String {
+    if generation == 0 {
+        format!("{epoch:x}-{conn_id}")
+    } else {
+        format!("{epoch:x}-{conn_id}-{generation}")
+    }
+}
 
 pub struct WindowsNetworkCollector {
     config: NetworkCollectorConfig,
@@ -268,58 +298,109 @@ impl Module for WindowsNetworkCollector {
 struct ConnectionBytes {
     sent: u64,
     recv: u64,
-    last_seen: Option<DateTime<Utc>>,
 }
 
-/// 有界连接归并表。仅跟踪 connid，不以五元组猜测连接身份。
+/// 单个内核 `connid` 的连接实例状态。`closed_at` 为 `None` 表示活跃；
+/// 关闭后保留墓碑（含 generation）以容纳宽限窗内迟到的同连接事件。
+#[derive(Debug)]
+struct ConnectionEntry {
+    generation: u32,
+    bytes: ConnectionBytes,
+    closed_at: Option<DateTime<Utc>>,
+    /// 最近一次事件时间，作为 LRU 淘汰键（活跃与墓碑共用）。
+    activity: DateTime<Utc>,
+}
+
+/// 有界连接归并表 + 稳定连接 ID 生命周期管理。仅跟踪内核 `connid`，
+/// 不以五元组或 PID 猜测连接身份：纪元隔离采集器重启，generation 隔离
+/// 同一 `connid` 在关闭后被内核复用。
 #[derive(Debug)]
 struct ConnectionCache {
-    entries: HashMap<u64, ConnectionBytes>,
+    epoch: u64,
+    entries: HashMap<u64, ConnectionEntry>,
     eviction_order: BTreeSet<(DateTime<Utc>, u64)>,
     capacity: usize,
 }
 
 impl ConnectionCache {
     fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            eviction_order: BTreeSet::new(),
-            capacity: CONNECTION_CACHE_CAPACITY,
-        }
+        Self::with_epoch_and_capacity(new_session_epoch(), CONNECTION_CACHE_CAPACITY)
     }
 
-    #[cfg(test)]
-    fn with_capacity(capacity: usize) -> Self {
+    fn with_epoch_and_capacity(epoch: u64, capacity: usize) -> Self {
         Self {
+            epoch,
             entries: HashMap::new(),
             eviction_order: BTreeSet::new(),
             capacity,
         }
     }
 
+    #[cfg(test)]
+    fn with_epoch(epoch: u64) -> Self {
+        Self::with_epoch_and_capacity(epoch, CONNECTION_CACHE_CAPACITY)
+    }
+
+    #[cfg(test)]
+    fn with_capacity(capacity: usize) -> Self {
+        Self::with_epoch_and_capacity(new_session_epoch(), capacity)
+    }
+
     fn observe(&mut self, event: &mut RawNetworkEvent, include_send_recv: bool) {
         let Some(conn_id) = event.conn_id else { return };
         let now = event.timestamp;
-        if let Some(last_seen) = self
-            .entries
-            .get(&conn_id)
-            .and_then(|entry| entry.last_seen)
-        {
-            self.eviction_order.remove(&(last_seen, conn_id));
-        } else if self.entries.len() >= self.capacity {
-            if let Some(oldest) = self.eviction_order.pop_first() {
-                self.entries.remove(&oldest.1);
+        // 两个分支（存量条目 / 新建条目）都会在读取前为 generation 赋值。
+        let mut generation;
+        let mut previous_key = None;
+        match self.entries.get(&conn_id) {
+            Some(entry) => {
+                previous_key = Some((entry.activity, conn_id));
+                generation = entry.generation;
+                if let Some(closed_at) = entry.closed_at {
+                    if now - closed_at > CONNECTION_REUSE_GRACE {
+                        // 宽限窗过后同 `connid` 再次出现：内核复用，推进 generation。
+                        generation = entry.generation.checked_add(1).unwrap_or(u32::MAX);
+                        let entry = self.entries.get_mut(&conn_id).expect("entry checked above");
+                        entry.generation = generation;
+                        entry.closed_at = None;
+                        entry.bytes = ConnectionBytes::default();
+                    }
+                }
+            }
+            None => {
+                if self.entries.len() >= self.capacity {
+                    if let Some(oldest) = self.eviction_order.pop_first() {
+                        self.entries.remove(&oldest.1);
+                    }
+                }
+                self.entries.insert(
+                    conn_id,
+                    ConnectionEntry {
+                        generation: 0,
+                        bytes: ConnectionBytes::default(),
+                        closed_at: None,
+                        activity: now,
+                    },
+                );
+                generation = 0;
             }
         }
-        let entry = self.entries.entry(conn_id).or_default();
+        if let Some(key) = previous_key {
+            self.eviction_order.remove(&key);
+        }
+        let entry = self.entries.get_mut(&conn_id).expect("entry present");
         if include_send_recv {
             match event.direction {
-                NetworkDirection::Outbound => entry.sent = entry.sent.saturating_add(event.bytes),
-                NetworkDirection::Inbound => entry.recv = entry.recv.saturating_add(event.bytes),
+                NetworkDirection::Outbound => {
+                    entry.bytes.sent = entry.bytes.sent.saturating_add(event.bytes)
+                }
+                NetworkDirection::Inbound => {
+                    entry.bytes.recv = entry.bytes.recv.saturating_add(event.bytes)
+                }
                 _ => {}
             }
-            event.bytes_sent = Some(entry.sent);
-            event.bytes_recv = Some(entry.recv);
+            event.bytes_sent = Some(entry.bytes.sent);
+            event.bytes_recv = Some(entry.bytes.recv);
             event
                 .missing
                 .retain(|field| *field != network_fields::BYTES);
@@ -331,11 +412,17 @@ impl ConnectionCache {
                 event.missing.push(network_fields::BYTES);
             }
         }
-        entry.last_seen = Some(now);
+        entry.activity = now;
+        event.stable_conn_id = Some(stable_conn_id(self.epoch, conn_id, generation));
         self.eviction_order.insert((now, conn_id));
         if event.event_id == 13 {
-            self.entries.remove(&conn_id);
-            self.eviction_order.remove(&(now, conn_id));
+            // 关闭：保留墓碑与 generation，宽限窗内迟到的同连接事件仍归属原 ID；
+            // 重复关闭事件不延长宽限窗。墓碑参与 LRU 淘汰，表仍有界。
+            if let Some(entry) = self.entries.get_mut(&conn_id) {
+                if entry.closed_at.is_none() {
+                    entry.closed_at = Some(now);
+                }
+            }
         }
     }
 }
@@ -428,6 +515,7 @@ mod tests {
             bytes_sent: None,
             bytes_recv: None,
             conn_id: Some(conn_id),
+            stable_conn_id: None,
             timestamp: DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z")
                 .unwrap()
                 .with_timezone(&Utc),
@@ -461,8 +549,10 @@ mod tests {
         close.event_id = 13;
         cache.observe(&mut close, true);
         assert_eq!((close.bytes_sent, close.bytes_recv), (Some(5), Some(0)));
-        assert!(cache.entries.is_empty());
-        assert!(cache.eviction_order.is_empty());
+        // 关闭保留墓碑（generation 记账），宽限窗内迟到事件仍归属原连接实例。
+        let tombstone = cache.entries.get(&9).expect("tombstone kept for grace");
+        assert!(tombstone.closed_at.is_some());
+        assert_eq!(cache.eviction_order.len(), 1);
     }
 
     #[test]
@@ -481,6 +571,121 @@ mod tests {
         assert!(cache.entries.contains_key(&3));
         assert_eq!(cache.entries.len(), 2);
         assert_eq!(cache.eviction_order.len(), 2);
+    }
+
+    #[test]
+    fn stable_conn_id_is_stable_within_connection_lifecycle() {
+        const EPOCH: u64 = 0x18f3_a2b1_c4d5;
+        let mut cache = ConnectionCache::with_epoch(EPOCH);
+        let mut first = event(77, NetworkDirection::Outbound, 10);
+        cache.observe(&mut first, true);
+        let mut second = event(77, NetworkDirection::Inbound, 4);
+        second.timestamp = event_at(77, 5).timestamp;
+        cache.observe(&mut second, true);
+        // 同一连接生命周期内 ID 稳定，且格式为 `<epoch:x>-<connid>`（generation 0 省略）。
+        let expected = format!("{EPOCH:x}-77");
+        assert_eq!(first.stable_conn_id.as_deref(), Some(expected.as_str()));
+        assert_eq!(second.stable_conn_id, first.stable_conn_id);
+    }
+
+    #[test]
+    fn reused_conn_id_after_close_gets_new_generation() {
+        const EPOCH: u64 = 0xabcd;
+        let mut cache = ConnectionCache::with_epoch(EPOCH);
+        let mut open = event(55, NetworkDirection::Outbound, 10);
+        cache.observe(&mut open, true);
+        let original = open.stable_conn_id.clone().unwrap();
+        let mut close = event(55, NetworkDirection::Other, 0);
+        close.event_id = 13;
+        cache.observe(&mut close, true);
+
+        // 宽限窗外同 connid 复用：generation 前进，最终 ID 必须不同。
+        let mut reused = event_at(55, 20); // 关闭后 20s > 15s 宽限窗
+        cache.observe(&mut reused, true);
+        let expected = format!("{EPOCH:x}-55-1");
+        assert_ne!(reused.stable_conn_id.as_deref(), Some(original.as_str()));
+        assert_eq!(reused.stable_conn_id.as_deref(), Some(expected.as_str()));
+        // 复用连接的字节数从零重新累计（本事件 bytes=0），不串到旧实例。
+        assert_eq!((reused.bytes_sent, reused.bytes_recv), (Some(0), Some(0)));
+
+        // 再次关闭 + 再次复用：generation 继续前进。
+        let mut close2 = event(55, NetworkDirection::Other, 0);
+        close2.event_id = 13;
+        close2.timestamp = reused.timestamp;
+        cache.observe(&mut close2, true);
+        let mut reused_again = event_at(55, 40);
+        cache.observe(&mut reused_again, true);
+        assert_eq!(
+            reused_again.stable_conn_id.as_deref(),
+            Some(format!("{EPOCH:x}-55-2").as_str())
+        );
+    }
+
+    #[test]
+    fn late_events_within_grace_keep_original_id() {
+        const EPOCH: u64 = 0xabcd;
+        let mut cache = ConnectionCache::with_epoch(EPOCH);
+        let mut open = event(55, NetworkDirection::Outbound, 10);
+        cache.observe(&mut open, true);
+        let original = open.stable_conn_id.clone().unwrap();
+        let mut close = event(55, NetworkDirection::Other, 0);
+        close.event_id = 13;
+        cache.observe(&mut close, true);
+
+        // 关闭后 15s（边界内）迟到的同连接事件：仍归属原 ID，不触发 generation 前进。
+        let mut late = event_at(55, 15);
+        late.direction = NetworkDirection::Inbound;
+        late.bytes = 7;
+        cache.observe(&mut late, true);
+        assert_eq!(late.stable_conn_id.as_deref(), Some(original.as_str()));
+        // 迟到事件的字节数仍计入同一连接实例。
+        assert_eq!((late.bytes_sent, late.bytes_recv), (Some(10), Some(7)));
+
+        // 边界之后才前进 generation。
+        let mut after_grace = event_at(55, 16);
+        cache.observe(&mut after_grace, true);
+        assert_eq!(
+            after_grace.stable_conn_id.as_deref(),
+            Some(format!("{EPOCH:x}-55-1").as_str())
+        );
+    }
+
+    #[test]
+    fn connection_cache_with_tombstones_stays_bounded() {
+        let mut cache = ConnectionCache::with_capacity(2);
+        // conn 1 活跃，conn 2 关闭成墓碑，conn 3/4 进来后总数仍不超容量。
+        cache.observe(&mut event(1, NetworkDirection::Outbound, 0), false);
+        let mut close = event(2, NetworkDirection::Other, 0);
+        close.event_id = 13;
+        cache.observe(&mut close, false);
+        cache.observe(&mut event_at(3, 1), false);
+        assert_eq!(cache.entries.len(), 2);
+        cache.observe(&mut event_at(4, 2), false);
+        assert!(cache.entries.len() <= 2);
+        assert!(cache.eviction_order.len() <= 2);
+        // 最旧的活跃条目与墓碑都按 LRU 淘汰。
+        assert!(!cache.entries.contains_key(&1));
+        assert!(!cache.entries.contains_key(&2));
+    }
+
+    #[test]
+    fn collector_restart_produces_fresh_epoch_and_ids() {
+        let mut first = ConnectionCache::new();
+        let mut second = ConnectionCache::new();
+        let mut left = event(9, NetworkDirection::Outbound, 1);
+        first.observe(&mut left, true);
+        let mut right = event(9, NetworkDirection::Outbound, 1);
+        second.observe(&mut right, true);
+        // 同进程内重启（重建缓存）：纪元必不同，同 connid 的最终 ID 不复用。
+        assert_ne!(first.epoch, second.epoch);
+        assert_ne!(left.stable_conn_id, right.stable_conn_id);
+        // 两条 ID 都含纪元前缀且 generation 为 0 时省略后缀。
+        for id in [left.stable_conn_id.as_deref(), right.stable_conn_id.as_deref()] {
+            let id = id.expect("stable id assigned");
+            let (epoch, conn) = id.rsplit_once('-').expect("epoch-connid format");
+            assert_eq!(conn, "9");
+            assert!(epoch.chars().all(|c| c.is_ascii_hexdigit()));
+        }
     }
 
     fn event_at(conn_id: u64, second: u32) -> RawNetworkEvent {
