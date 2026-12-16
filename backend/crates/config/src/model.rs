@@ -124,6 +124,11 @@ pub struct MaintenanceConfig {
     pub binlog_protect_bytes: u64,
     /// 单轮保留清理的时间预算（毫秒）：到期结束本轮，下一轮续删。
     pub cleanup_time_budget_ms: u64,
+    /// 独立容量观测任务的采样间隔（秒）。
+    ///
+    /// 容量观测与 Retention 删除是两个独立机制：观测任务无论 `enabled` 与否
+    /// 都会按此间隔运行（只测量文件大小并刷新容量状态，绝不删除）。
+    pub capacity_interval_sec: u64,
 }
 
 impl Default for MaintenanceConfig {
@@ -157,6 +162,9 @@ impl Default for MaintenanceConfig {
             binlog_protect_bytes: 0,
             // 单轮清理 120s 上限，避免长时间占用数据库。
             cleanup_time_budget_ms: 120_000,
+            // 容量观测 30s 一次：只做文件 stat，成本可忽略；保证 Protect 判定
+            // 不依赖 Retention 调度（maintenance.enabled=false 时仍然生效）。
+            capacity_interval_sec: 30,
         }
     }
 }
@@ -196,6 +204,11 @@ impl MaintenanceConfig {
         if self.log_max_total_bytes < 1024 * 1024 {
             return Err(AEGIRNError::Config(
                 "maintenance.log_max_total_bytes must be >= 1MiB".to_string(),
+            ));
+        }
+        if !(5..=3600).contains(&self.capacity_interval_sec) {
+            return Err(AEGIRNError::Config(
+                "maintenance.capacity_interval_sec must be in 5..=3600".to_string(),
             ));
         }
         Ok(())
@@ -551,7 +564,11 @@ mod tests {
         assert_eq!(cfg.file_collector.session_name, "AEGIRN-FileCollector");
         assert_eq!(
             serde_json::to_value(&cfg).unwrap()["file_collector"]["bridge_capacity"],
-            16_384
+            32_768
+        );
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap()["file_collector"]["path_cache_capacity"],
+            65_536
         );
     }
 

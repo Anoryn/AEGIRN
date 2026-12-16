@@ -8,7 +8,7 @@ use serde::Serialize;
 use tower_http::cors::CorsLayer;
 use tower_http::timeout::TimeoutLayer;
 use aegirn_auth::Permission;
-use aegirn_diagnostics::{HealthReport, OverallStatus};
+use aegirn_diagnostics::{HealthReport, ModuleHealth, OverallStatus};
 
 use crate::error::{ApiFailure, ErrorCode};
 use crate::middleware::authenticate;
@@ -50,6 +50,8 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
     match (method.as_str(), path) {
         ("GET", "/api/v1/health") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/metrics") => Some(Permission::ReadHealth),
+        ("GET", "/api/v1/maintenance/retention/status") => Some(Permission::ReadHealth),
+        ("POST", "/api/v1/maintenance/retention/run") => Some(Permission::DeleteData),
         ("GET", "/api/v1/pipeline/status" | "/api/v1/pipeline/metrics") => {
             Some(Permission::ReadHealth)
         }
@@ -191,6 +193,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/pipeline/metrics", get(pipeline_metrics))
         .route("/api/v1/version", get(version_handler))
         .route("/api/v1/system/status", get(system_status_handler))
+        .route(
+            "/api/v1/maintenance/retention/run",
+            post(crate::maintenance::retention_run_handler),
+        )
+        .route(
+            "/api/v1/maintenance/retention/status",
+            get(crate::maintenance::retention_status_handler),
+        )
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             state.request_timeout,
@@ -328,10 +338,52 @@ async fn health_handler(State(state): State<AppState>) -> Response {
         _ => OverallStatus::Degraded,
     };
 
+    // 容量监控自身的健康：观测失联（观测失败或从未成功）时如实降级，
+    // 不能因为 maintenance.enabled=false 就把容量盲区伪装成 healthy。
+    let mut modules = report.modules;
+    let capacity_metrics = snapshot
+        .as_ref()
+        .filter(|snapshot| !snapshot.expired())
+        .map(|snapshot| snapshot.metrics.capacity.as_ref());
+    let capacity_module = capacity_metrics.flatten().map(|capacity| {
+        let (status, message) = if capacity.observation_stale {
+            (
+                aegirn_diagnostics::HealthStatus::Degraded,
+                Some(format!(
+                    "capacity observation stale: failures={}, last_observed_at={:?}; used_bytes/capacity_state may be outdated",
+                    capacity.observation_failures, capacity.last_observed_at
+                )),
+            )
+        } else {
+            (
+                aegirn_diagnostics::HealthStatus::Healthy,
+                Some(format!(
+                    "observation ok: used_bytes={} percent={:?} last_observed_at={:?}",
+                    capacity.used_bytes, capacity.percent_used, capacity.last_observed_at
+                )),
+            )
+        };
+        ModuleHealth::new("capacity-monitor", status).with_message(
+            message.unwrap_or_default(),
+        )
+    });
+    if let Some(module) = capacity_module {
+        modules.push(module);
+    }
+    let status = if capacity_metrics
+        .flatten()
+        .is_some_and(|capacity| capacity.observation_stale)
+        && status == OverallStatus::Healthy
+    {
+        OverallStatus::Degraded
+    } else {
+        status
+    };
+
     Json(HealthResponse {
         status,
         generated_at: report.generated_at,
-        modules: report.modules,
+        modules,
         database_ok,
         pipeline,
         version: version(),

@@ -37,8 +37,10 @@ pub use migrate::run_migrations;
 pub use trust::{filter_trusted_alerts, TrustEntry, TrustKind};
 pub use repositories::{EventRepository, IngestStatRepository, ProcessRepository, ProcessTreeNode};
 pub use retention::{
-    evaluate_capacity, is_protected, next_capacity_state, CapacityGuard, CapacityState, CycleReport,
-    FailureCounters, RetentionParams, DEFAULT_RECOVERY_PCT,
+    evaluate_capacity, is_protected, next_capacity_state, observe_capacity, run_manual_retention,
+    CapacityGuard, CapacityObservation, CapacityState, CycleReport, FailureCounters,
+    ManualRetentionReport, RetentionParams, MANUAL_RETENTION_MAX_ROUNDS, MAX_ROWS_PER_CYCLE,
+    DEFAULT_RECOVERY_PCT,
 };
 pub use wal::{FlushPolicy, WalConfig, WalError, WalStatus};
 

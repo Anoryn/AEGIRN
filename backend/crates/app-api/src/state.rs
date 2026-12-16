@@ -27,6 +27,8 @@ pub struct AppState {
     pub monitoring: Option<MonitoringReceiver>,
     /// 数据根目录，用于解析隔离区目录。
     pub data_root: Option<PathBuf>,
+    /// 手动 Retention 触发控制（bootstrap 注入；None 时手动入口不可用）。
+    pub manual_retention: Option<Arc<crate::maintenance::ManualRetentionControl>>,
 }
 
 impl AppState {
@@ -48,12 +50,22 @@ impl AppState {
             request_timeout,
             monitoring: None,
             data_root: None,
+            manual_retention: None,
         }
     }
 
     /// 配置桌面壳受限令牌校验器（仅在服务启动时调用）。
     pub fn with_desktop_verifier(mut self, verifier: TokenVerifier) -> Self {
         self.desktop_verifier = Some(Arc::new(verifier));
+        self
+    }
+
+    /// 绑定手动 Retention 控制块（仅服务启动时调用一次）。
+    pub fn with_manual_retention(
+        mut self,
+        control: crate::maintenance::ManualRetentionControl,
+    ) -> Self {
+        self.manual_retention = Some(Arc::new(control));
         self
     }
 

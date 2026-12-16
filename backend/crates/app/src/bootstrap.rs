@@ -203,6 +203,45 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
         Duration::from_millis(config.server.request_timeout_ms),
     )
     .with_data_root(paths.data_root.clone());
+    // 手动 Retention 入口：无论自动调度是否启用，运维都可以显式触发
+    // （POST /api/v1/maintenance/retention/run）；每次最多 3 轮、每轮最多
+    // 100,000 行的硬限制由 storage 层与本入口共同保证。
+    if let Some(db) = monitor.database() {
+        let retention_params = aegirn_storage::RetentionParams {
+            delete_batch_size: config.maintenance.delete_batch_size,
+            max_batches_per_cycle: config.maintenance.max_batches_per_cycle,
+            event_retention_days: config.maintenance.event_retention_days,
+            event_retention_hours: config.maintenance.event_retention_hours,
+            protected_retention_days: config.maintenance.protected_retention_days,
+            process_retention_days: config.maintenance.process_retention_days,
+            stat_retention_days: config.maintenance.stat_retention_days,
+            max_consecutive_failures: config.maintenance.max_consecutive_failures,
+            disk_free_floor_bytes: config.maintenance.disk_free_floor_bytes,
+            cleanup_time_budget_ms: config.maintenance.cleanup_time_budget_ms,
+            max_rows_per_cycle: aegirn_storage::MAX_ROWS_PER_CYCLE,
+        };
+        let probe_paths = paths.clone();
+        let other_storage_probe: aegirn_app_api::maintenance::OtherStorageProbe = Arc::new(move || {
+            crate::monitoring::storage_directory_bytes(&probe_paths.wal_dir)
+                .and_then(|wal| {
+                    crate::monitoring::storage_directory_bytes(&probe_paths.log_dir)
+                        .map(|logs| wal.saturating_add(logs))
+                })
+                .and_then(|bytes| {
+                    crate::monitoring::storage_directory_bytes(&probe_paths.data_root.join("quarantine"))
+                        .map(|quarantine| bytes.saturating_add(quarantine))
+                })
+                .map_err(|error| format!("storage directory size: {error}"))
+        });
+        state = state.with_manual_retention(aegirn_app_api::maintenance::ManualRetentionControl::new(
+            db,
+            monitor.capacity_guard(),
+            monitor.evidence_pins(),
+            retention_params,
+            paths.clone(),
+            other_storage_probe,
+        ));
+    }
     if let Ok(desktop_token) = std::env::var("AEGIRN_DESKTOP_TOKEN") {
         let desktop_token = desktop_token.trim().to_string();
         if !desktop_token.is_empty() {

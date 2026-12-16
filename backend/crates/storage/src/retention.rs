@@ -77,6 +77,14 @@ pub const DEFAULT_BINLOG_BUDGET_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 /// 单轮清理默认时间预算：120 秒。超过即结束本轮，下一轮继续（幂等、可续）。
 pub const DEFAULT_CLEANUP_TIME_BUDGET_MS: u64 = 120_000;
 
+/// 单个清理周期（含人工触发的一轮）允许删除的最大总行数。
+///
+/// 依据：`delete_batch_size=500 × max_batches_per_cycle=200 = 100_000`，
+/// 与「每轮最多删除 100,000 行」的运维约束一致；代码层硬限制确保任何配置
+/// 组合（或未来新增清理目标）都无法绕过该上限。人工触发最多 3 轮由
+/// API 层的 [`crate::retention`] 手动入口控制（见 `run_manual_retention`）。
+pub const MAX_ROWS_PER_CYCLE: u64 = 100_000;
+
 /// 由占用字节数与预算计算容量状态。`capacity_bytes == 0` 表示不启用上限。
 ///
 /// 这是**无状态**判定（只看当前占用），滞回迁移由 [`CapacityGuard::observe`] 负责。
@@ -161,6 +169,13 @@ pub struct CapacityGuard {
     binlog_pressure: AtomicBool,
     /// 最近一次实测的 binlog 总占用（字节）。
     binlog_bytes: AtomicU64,
+    /// 最近一次**成功**容量观测的 Unix 毫秒时间戳（0 = 从未成功观测）。
+    last_observed_ms: AtomicI64,
+    /// 容量观测连续失败次数（累计；失败不清零 used_bytes，也不伪造 Normal）。
+    observation_failures: AtomicU64,
+    /// 容量观测是否处于失联状态：true 表示最近一次观测失败，
+    /// used_bytes/capacity_state 是旧数据，不得当作实时值解读。
+    observation_stale: AtomicBool,
 }
 
 impl CapacityGuard {
@@ -190,6 +205,9 @@ impl CapacityGuard {
             disk_free_bytes: AtomicU64::new(0),
             binlog_pressure: AtomicBool::new(false),
             binlog_bytes: AtomicU64::new(0),
+            last_observed_ms: AtomicI64::new(0),
+            observation_failures: AtomicU64::new(0),
+            observation_stale: AtomicBool::new(true),
         }
     }
 
@@ -272,6 +290,31 @@ impl CapacityGuard {
         self.used_bytes.load(Relaxed)
     }
 
+    /// 最近一次成功容量观测的时间；从未成功观测时返回 None。
+    pub fn last_observed_at(&self) -> Option<DateTime<Utc>> {
+        let millis = self.last_observed_ms.load(Relaxed);
+        (millis != 0)
+            .then(|| DateTime::from_timestamp_millis(millis))
+            .flatten()
+    }
+
+    /// 容量观测累计失败次数。
+    pub fn observation_failures(&self) -> u64 {
+        self.observation_failures.load(Relaxed)
+    }
+
+    /// 容量观测是否失联（最近一次观测失败或从未成功）。
+    pub fn observation_stale(&self) -> bool {
+        self.observation_stale.load(Relaxed)
+    }
+
+    /// 容量观测失败登记：只记录失败与失联状态，**绝不**修改 used_bytes、
+    /// capacity_state 或 Protect 判定——旧的有效数据保持不变，也不伪造 Normal。
+    pub fn observe_failed(&self) {
+        self.observation_failures.fetch_add(1, Relaxed);
+        self.observation_stale.store(true, Relaxed);
+    }
+
     pub fn capacity_bytes(&self) -> u64 {
         self.capacity_bytes
     }
@@ -310,7 +353,8 @@ impl CapacityGuard {
             .flatten()
     }
 
-    /// 由维护任务用实测占用刷新状态。返回状态变化（旧, 新），未变化返回 None。
+    /// 由维护任务或独立容量观测任务用实测占用刷新状态。
+    /// 返回状态变化（旧, 新），未变化返回 None。
     pub fn observe(&self, used_bytes: u64) -> Option<(CapacityState, CapacityState)> {
         let previous = self.state();
         let next = next_capacity_state(
@@ -321,6 +365,9 @@ impl CapacityGuard {
             self.recovery_pct,
         );
         self.used_bytes.store(used_bytes, Relaxed);
+        self.last_observed_ms
+            .store(Utc::now().timestamp_millis(), Relaxed);
+        self.observation_stale.store(false, Relaxed);
         if next == previous {
             return None;
         }
@@ -397,6 +444,8 @@ pub struct RetentionParams {
     pub disk_free_floor_bytes: u64,
     /// 单轮清理的时间预算（毫秒）：防止一次清理长期占用数据库。
     pub cleanup_time_budget_ms: u64,
+    /// 单周期删除总行数硬预算（跨所有清理目标）。超出即结束本轮。
+    pub max_rows_per_cycle: u64,
 }
 
 impl Default for RetentionParams {
@@ -412,6 +461,7 @@ impl Default for RetentionParams {
             max_consecutive_failures: 3,
             disk_free_floor_bytes: DEFAULT_DISK_FREE_FLOOR_BYTES,
             cleanup_time_budget_ms: DEFAULT_CLEANUP_TIME_BUDGET_MS,
+            max_rows_per_cycle: MAX_ROWS_PER_CYCLE,
         }
     }
 }
@@ -472,6 +522,12 @@ pub async fn run_cycle(
     // 到期只是结束本轮，下一轮接着删（分批删除天然幂等、可续）。
     let deadline = started
         + Duration::from_millis(params.cleanup_time_budget_ms.clamp(1_000, 3_600_000));
+    // 周期总行数硬预算：无论配置如何组合，单周期删除总量不得超过 MAX_ROWS_PER_CYCLE。
+    // 该预算跨所有清理目标共享，先到者生效（时间预算、批次上限、行数预算三者取最严）。
+    let mut row_budget = params
+        .max_rows_per_cycle
+        .max(1)
+        .min(MAX_ROWS_PER_CYCLE);
 
     // 1) 容量刷新（清理任务不受写入保护影响）。
     let storage_bytes = |other: u64| db.sqlite_file_bytes().map(|value| value.saturating_add(other));
@@ -578,6 +634,7 @@ pub async fn run_cycle(
             params,
             &exemptions,
             deadline,
+            &mut row_budget,
         )
         .await
         {
@@ -609,6 +666,7 @@ pub async fn run_cycle(
             params,
             &[],
             deadline,
+            &mut row_budget,
         )
         .await
         {
@@ -631,7 +689,7 @@ pub async fn run_cycle(
         && failures.process < params.max_consecutive_failures
     {
         let cutoff = cutoff(now, params.process_retention_days);
-        match delete_batches(db, "process_instance", "1=1", cutoff, params, &[], deadline).await {
+        match delete_batches(db, "process_instance", "1=1", cutoff, params, &[], deadline, &mut row_budget).await {
             Ok(n) => {
                 failures.process = 0;
                 report.processes_deleted = n;
@@ -651,7 +709,7 @@ pub async fn run_cycle(
         && failures.stat < params.max_consecutive_failures
     {
         let cutoff = cutoff(now, params.stat_retention_days);
-        match delete_batches(db, "system_ingest_stat", "1=1", cutoff, params, &[], deadline).await
+        match delete_batches(db, "system_ingest_stat", "1=1", cutoff, params, &[], deadline, &mut row_budget).await
         {
             Ok(n) => {
                 failures.stat = 0;
@@ -709,6 +767,168 @@ fn cutoff(now: DateTime<Utc>, days: u32) -> DateTime<Utc> {
     now - TimeDelta::days(i64::from(days))
 }
 
+/// 独立容量观测结果：只测量与刷新，不包含任何删除动作。
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct CapacityObservation {
+    /// 实测的容量预算占用（主库 + WAL/SHM + 其他纳入预算的目录）；
+    /// 测量失败时为 None（此时 guard 保留最近一次有效值，不重置为 0）。
+    pub used_bytes: Option<u64>,
+    /// 实测的卷剩余空间；探测失败时为 None。
+    pub disk_free_bytes: Option<u64>,
+    /// 本次观测产生的容量状态迁移（旧, 新）。
+    pub transitions: Vec<(CapacityState, CapacityState)>,
+    /// 观测错误明细（非空即代表本次结果不可信，guard 已标记 stale）。
+    pub errors: Vec<String>,
+}
+
+/// 独立容量观测：与 Retention 删除**完全解耦**的只读测量。
+///
+/// - 与 `run_cycle` 复用同一套口径（`sqlite_file_bytes` + 其他存储目录 +
+///   `data_volume_free_bytes`），避免两套统计；
+/// - 只调用 `CapacityGuard::observe` / `observe_disk`，**绝不**执行删除、
+///   VACUUM、incremental_vacuum 或 WAL 强制清理；
+/// - 测量失败时调用 `observe_failed()`：不重置 used_bytes、不伪造 Normal，
+///   只累计失败并标记失联，由 health 端如实暴露；
+/// - 只做文件元数据 stat 与卷剩余空间查询，不获取 SQLite 连接/事务，
+///   与写入、checkpoint 无锁竞争。
+pub async fn observe_capacity(
+    db: &Database,
+    guard: &CapacityGuard,
+    other_storage_bytes: Result<u64, String>,
+    disk_free_bytes: Option<u64>,
+    disk_floor_bytes: u64,
+) -> CapacityObservation {
+    let mut result = CapacityObservation::default();
+    let storage_bytes =
+        |other: u64| db.sqlite_file_bytes().map(|value| value.saturating_add(other));
+    let capacity = other_storage_bytes.as_ref().map_err(Clone::clone)
+        .and_then(|other| storage_bytes(*other).map_err(|error| error.to_string()));
+    match capacity {
+        Ok(bytes) => {
+            result.used_bytes = Some(bytes);
+            if let Some((from, to)) = guard.observe(bytes) {
+                match to {
+                    CapacityState::Protect => warn!(
+                        used = bytes,
+                        capacity = guard.capacity_bytes(),
+                        percent = guard.percent_used(),
+                        "capacity observer: storage capacity limit reached; ordinary event writes are protected"
+                    ),
+                    CapacityState::Recovery => info!(
+                        used = bytes,
+                        percent = guard.percent_used(),
+                        "capacity observer: storage capacity dropped below the recovery line; ordinary writes resumed"
+                    ),
+                    CapacityState::Warning => warn!(
+                        used = bytes,
+                        "capacity observer: storage capacity above warning threshold"
+                    ),
+                    CapacityState::Normal => info!(
+                        used = bytes,
+                        from = ?from,
+                        "capacity observer: storage capacity back to normal"
+                    ),
+                }
+                result.transitions.push((from, to));
+            }
+        }
+        Err(error) => {
+            guard.observe_failed();
+            result
+                .errors
+                .push(format!("capacity probe failed: {error}"));
+            warn!(error = %error, "capacity observation failed; keeping last known values");
+        }
+    }
+    if let Some(free) = disk_free_bytes {
+        result.disk_free_bytes = Some(free);
+        if let Some((from, to)) = guard.observe_disk(free, disk_floor_bytes) {
+            if to {
+                warn!(
+                    free,
+                    floor = disk_floor_bytes,
+                    "capacity observer: disk free space below the safety floor; ordinary event writes are protected"
+                );
+            } else {
+                info!(free, from, "capacity observer: disk free space recovered above the safety floor");
+            }
+            result.transitions.push((guard.state(), guard.state()));
+        }
+    }
+    result
+}
+
+/// 人工触发 Retention 的轮数上限：每次触发最多 3 轮，第 3 轮结束后必须停止，
+/// 不允许自动第 4 轮。轮内每轮仍受 `MAX_ROWS_PER_CYCLE` 与时间预算约束。
+pub const MANUAL_RETENTION_MAX_ROUNDS: u32 = 3;
+
+/// 人工 Retention 触发结果（日志与 API 响应用）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ManualRetentionReport {
+    /// 实际执行的轮数（≤ MANUAL_RETENTION_MAX_ROUNDS）。
+    pub rounds: u32,
+    /// 每轮的周期报告。
+    pub cycles: Vec<CycleReport>,
+    /// 累计删除行数。
+    pub total_deleted: u64,
+}
+
+/// 人工触发保留清理：最多执行 [`MANUAL_RETENTION_MAX_ROUNDS`] 轮并停止。
+///
+/// 该函数是唯一的人工入口：没有定时器、重试或补跑逻辑；轮数用完即返回，
+/// 调用方（API handler）也不得在响应后再续跑。`manual_rounds` 允许调用方
+/// 请求更少轮数（1..=3），超出范围一律收敛到 3。
+pub async fn run_manual_retention(
+    db: &Database,
+    guard: &CapacityGuard,
+    params: &RetentionParams,
+    pins: Option<&EvidencePinSet>,
+    disk_free_bytes: Option<u64>,
+    other_storage_bytes: Result<u64, String>,
+    manual_rounds: u32,
+) -> ManualRetentionReport {
+    let rounds = manual_rounds.clamp(1, MANUAL_RETENTION_MAX_ROUNDS);
+    let mut report = ManualRetentionReport {
+        rounds: 0,
+        cycles: Vec::new(),
+        total_deleted: 0,
+    };
+    for _ in 0..rounds {
+        // 每轮使用独立的 FailureCounters：人工触发不受上一次会话失败暂停状态影响，
+        // 但单目标连续失败仍受 max_consecutive_failures 约束，不会无限重试。
+        let mut failures = FailureCounters::default();
+        let cycle = run_cycle(
+            db,
+            guard,
+            params,
+            &mut failures,
+            pins,
+            disk_free_bytes,
+            other_storage_bytes.clone(),
+        )
+        .await;
+        report.total_deleted += cycle.ordinary_events_deleted
+            + cycle.protected_events_deleted
+            + cycle.processes_deleted
+            + cycle.stats_deleted;
+        report.rounds += 1;
+        let done = cycle.ordinary_events_deleted == 0
+            && cycle.protected_events_deleted == 0
+            && cycle.processes_deleted == 0
+            && cycle.stats_deleted == 0;
+        report.cycles.push(cycle);
+        if done {
+            break;
+        }
+    }
+    info!(
+        rounds = report.rounds,
+        total_deleted = report.total_deleted,
+        "manual retention finished (max 3 rounds per trigger)"
+    );
+    report
+}
+
 fn ordinary_filter_sql() -> &'static str {
     // 与 `is_protected` 互为补集：可删除 = 普通类型 且 严重级别 < 3。
     "event_type IN ('process','file','network','dns') AND severity < 3"
@@ -727,7 +947,8 @@ fn time_column(table: &str) -> &'static str {
     }
 }
 
-/// 分批 DELETE：每批 `delete_batch_size` 行，批间让出调度，最多 `max_batches_per_cycle` 批。
+/// 分批 DELETE：每批 `delete_batch_size` 行，批间让出调度，最多 `max_batches_per_cycle` 批，
+/// 且受调用方传入的**周期总行数预算**硬约束（跨清理目标共享，先到者生效）。
 /// 返回累计删除行数。单批失败即返回错误（由调用方计入连续失败）。
 async fn delete_batches(
     db: &Database,
@@ -737,24 +958,30 @@ async fn delete_batches(
     params: &RetentionParams,
     exemptions: &[Uuid],
     deadline: Instant,
+    row_budget: &mut u64,
 ) -> Result<u64, String> {
     let mut total = 0u64;
     for _ in 0..params.max_batches_per_cycle {
-        // 时间预算优先于批次上限：两者都是硬边界，先到者生效。
-        if Instant::now() >= deadline {
+        // 时间预算与总行数预算优先于批次上限：三者都是硬边界，先到者生效。
+        if Instant::now() >= deadline || *row_budget == 0 {
             break;
         }
+        // 单批行数不得超过剩余预算，保证跨目标总量不超过 max_rows_per_cycle。
+        let batch_limit = params
+            .delete_batch_size
+            .min((*row_budget).min(u64::from(u32::MAX)) as u32);
         let deleted = delete_one_batch(
             db,
             table,
             filter_sql,
             cutoff,
-            params.delete_batch_size,
+            batch_limit,
             exemptions,
         )
         .await?;
         total += deleted;
-        if deleted < u64::from(params.delete_batch_size) {
+        *row_budget = row_budget.saturating_sub(deleted);
+        if deleted < u64::from(batch_limit) {
             break;
         }
         // 批间短暂让出，避免长事务与长时间锁表，不影响采集写入。
@@ -1249,6 +1476,152 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(map_rows, 0, "零引用且过安全窗的字典条目应被回收");
+        db.close().await;
+    }
+
+    /// 独立容量观测：maintenance 关闭时也持续刷新 used_bytes / capacity_state。
+    #[tokio::test]
+    async fn observe_capacity_refreshes_guard_without_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("events.db")).await;
+        let guard = CapacityGuard::new(10, 80); // 预算 10 字节：写入即超限
+        assert!(guard.observation_stale(), "从未观测前应处于失联态");
+        assert_eq!(guard.used_bytes(), 0);
+        assert!(guard.last_observed_at().is_none());
+
+        let observation = observe_capacity(&db, &guard, Ok(0), Some(1 << 30), 0).await;
+        assert!(
+            observation.errors.is_empty(),
+            "unexpected errors: {:?}",
+            observation.errors
+        );
+        let used = observation.used_bytes.expect("sqlite file must be measurable");
+        assert!(used > 0, "观测必须得到非零实测占用");
+        assert_eq!(guard.used_bytes(), used);
+        assert!(!guard.observation_stale());
+        assert!(guard.last_observed_at().is_some());
+        assert_eq!(guard.state(), CapacityState::Protect, "used >= 预算即 Protect");
+
+        // 观测绝不删除：表行数与观测前一致。
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event")
+                .fetch_one(db.sqlite_pool().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(rows, 0, "容量观测不得触碰任何数据行");
+        db.close().await;
+    }
+
+    /// 观测失败：不得重置 used_bytes 为 0，也不得伪报 Normal，只标记失联。
+    #[tokio::test]
+    async fn observe_failure_keeps_last_values_and_marks_stale() {
+        let guard = CapacityGuard::new(1_000, 80);
+        guard.observe(900); // 成功观测：Warning（>= 80%）
+        assert_eq!(guard.state(), CapacityState::Warning);
+        assert!(!guard.observation_stale());
+
+        let before = guard.used_bytes();
+        guard.observe_failed();
+        assert_eq!(guard.used_bytes(), before, "失败不得清零 used_bytes");
+        assert_eq!(guard.state(), CapacityState::Warning, "失败不得伪报 Normal");
+        assert!(guard.observation_stale());
+        assert_eq!(guard.observation_failures(), 1);
+
+        // 恢复：成功观测清除失联态。
+        guard.observe(100);
+        assert!(!guard.observation_stale());
+        assert_eq!(guard.state(), CapacityState::Normal);
+    }
+
+    /// 周期总行数硬预算：单周期删除不得超过 max_rows_per_cycle（≤ 100,000）。
+    #[tokio::test]
+    async fn run_cycle_respects_global_row_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("events.db")).await;
+        let mut events = Vec::new();
+        let now = Utc::now();
+        for _ in 0..250 {
+            let mut event = mk(EventType::File, Severity::Low);
+            event.event_time = now - TimeDelta::hours(48);
+            events.push(event);
+        }
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &events)
+            .await
+            .unwrap();
+
+        let guard = CapacityGuard::new(0, 80);
+        let mut failures = FailureCounters::default();
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            // 预算 100 行 < 事件总数 250：预算先于批次上限生效。
+            delete_batch_size: 60,
+            max_batches_per_cycle: 100,
+            max_rows_per_cycle: 100,
+            ..Default::default()
+        };
+        let report = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            report.ordinary_events_deleted, 100,
+            "单周期删除必须被行数预算截断在 100"
+        );
+
+        // 下一周期继续删除剩余 150 行（预算内）。
+        let mut failures2 = FailureCounters::default();
+        let params2 = RetentionParams {
+            event_retention_hours: Some(1),
+            delete_batch_size: 60,
+            max_batches_per_cycle: 100,
+            max_rows_per_cycle: MAX_ROWS_PER_CYCLE,
+            ..Default::default()
+        };
+        let second = run_cycle(&db, &guard, &params2, &mut failures2, None, None, Ok(0)).await;
+        assert_eq!(second.ordinary_events_deleted, 150);
+        db.close().await;
+    }
+
+    /// 人工触发：最多 3 轮，第 3 轮后必须停止，不允许第 4 轮。
+    #[tokio::test]
+    async fn manual_retention_runs_at_most_three_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("events.db")).await;
+        let mut events = Vec::new();
+        let now = Utc::now();
+        for _ in 0..500 {
+            let mut event = mk(EventType::Process, Severity::Low);
+            event.event_time = now - TimeDelta::hours(48);
+            events.push(event);
+        }
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &events)
+            .await
+            .unwrap();
+
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            delete_batch_size: 60,
+            max_batches_per_cycle: 100,
+            ..Default::default()
+        };
+        let report = run_manual_retention(&db, &guard, &params, None, None, Ok(0), 3).await;
+        assert!(report.rounds <= MANUAL_RETENTION_MAX_ROUNDS);
+        assert!(
+            report.total_deleted <= MANUAL_RETENTION_MAX_ROUNDS as u64 * MAX_ROWS_PER_CYCLE,
+            "3 轮 × 每轮 100,000 行硬上限"
+        );
+        // 全部 500 行在预算内删完；轮数不超过 3（空轮提前停止）。
+        assert_eq!(report.total_deleted, 500);
+        assert!(report.rounds <= 3);
+        assert_eq!(report.cycles.len(), report.rounds as usize);
+
+        // 请求超过 3 轮也收敛到 3；无数据可删时空轮提前停止（执行 1 轮即止）。
+        let report2 = run_manual_retention(&db, &guard, &params, None, None, Ok(0), 99).await;
+        assert_eq!(report2.rounds, 1, "无数据可删时首轮即停止，不空转 3 轮");
+        assert_eq!(report2.total_deleted, 0);
         db.close().await;
     }
 }

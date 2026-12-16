@@ -5,6 +5,7 @@
 
 pub mod audit;
 pub mod firewall;
+pub mod maintenance;
 pub mod middleware;
 pub mod process_kill;
 pub mod routes;

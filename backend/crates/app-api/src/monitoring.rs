@@ -87,6 +87,13 @@ pub struct CapacityMetrics {
     pub protecting: bool,
     /// 实测 binlog 总占用（探测失败为空，不伪造 0）。
     pub binlog_bytes: Option<u64>,
+    /// 最近一次**成功**容量观测时间（从未成功为空）。观测与 Retention 删除
+    /// 解耦后，该时间戳持续更新；长时间不更新说明容量监控失效。
+    pub last_observed_at: Option<DateTime<Utc>>,
+    /// 容量观测累计失败次数。
+    pub observation_failures: u64,
+    /// 容量观测是否失联：true 时 used_bytes/state 是旧数据，health 应降级呈现。
+    pub observation_stale: bool,
 }
 
 /// 单个采集器的健康状态：与持久化健康分开呈现，避免"总队列正常"掩盖单点问题。
@@ -498,6 +505,7 @@ mod tests {
             pending_batches: 0,
             alerts_generated: 0,
             alerts_dropped: 0,
+            alerts_last_truncation_at_ms: 0,
             detection_errors: 0,
             detection_events_scanned: 0,
             behavior_hits: 0,

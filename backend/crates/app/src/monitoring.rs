@@ -90,6 +90,9 @@ pub struct RuntimeMonitor {
     replay: Option<JoinHandle<()>>,
     maintenance: Option<JoinHandle<()>>,
     retention: Option<JoinHandle<()>>,
+    /// 独立容量观测任务：与 Retention 删除完全解耦，无论 maintenance.enabled
+    /// 与否都持续刷新容量状态。随 shutdown 一起停止。
+    capacity_observer: Option<JoinHandle<()>>,
     alert_evidence_backfill: Option<JoinHandle<()>>,
 }
 
@@ -278,7 +281,17 @@ impl RuntimeMonitor {
         });
         // 数据保留清理与容量治理（阶段 3）：周期刷新容量状态、分批清理过期数据、
         // 回收过期日志。随 RuntimeMonitor::shutdown 一起停止，不影响退出。
+        // 注意：该任务只在 maintenance.enabled=true 时启动；容量观测由下方
+        // 独立的 capacity_observer 任务承担，两者共享同一 CapacityGuard 口径。
         let retention_task = spawn_retention_task(
+            db_for_retention.clone(),
+            capacity_guard.clone(),
+            evidence_pins.clone(),
+            config.maintenance.clone(),
+            paths.clone(),
+        );
+        // 独立容量观测：只测量、只刷新，绝不删除。与 Retention 是否启用无关。
+        let capacity_observer = spawn_capacity_observer_task(
             db_for_retention,
             capacity_guard,
             evidence_pins,
@@ -300,10 +313,26 @@ impl RuntimeMonitor {
                 replay,
                 maintenance,
                 retention: retention_task,
+                capacity_observer,
                 alert_evidence_backfill: None,
             },
             receiver,
         ))
+    }
+
+    /// 容量写入保护守卫（手动 Retention 触发入口需要同一实例）。
+    pub fn capacity_guard(&self) -> Arc<CapacityGuard> {
+        self.sources.capacity.clone()
+    }
+
+    /// 告警证据固定集合（手动 Retention 触发入口需要同一实例）。
+    pub fn evidence_pins(&self) -> Arc<aegirn_storage::EvidencePinSet> {
+        self.sources.evidence_pins.clone()
+    }
+
+    /// 数据库连接（手动 Retention 触发入口需要同一实例）。
+    pub fn database(&self) -> Option<Arc<Database>> {
+        self.sources.database.clone()
     }
 
     pub fn start_alert_evidence_backfill(&mut self) {
@@ -369,7 +398,7 @@ impl RuntimeMonitor {
                 tracing::error!(code = error.code(), "pipeline failed to drain");
             }
         }
-        for task in [self.replay, self.maintenance, self.retention]
+        for task in [self.replay, self.maintenance, self.retention, self.capacity_observer]
             .into_iter()
             .flatten()
         {
@@ -404,10 +433,14 @@ fn capacity_metrics(guard: &CapacityGuard) -> CapacityMetrics {
         binlog_pressure: guard.binlog_pressure(),
         protecting: guard.protecting(),
         binlog_bytes: guard.binlog_bytes(),
+        last_observed_at: guard.last_observed_at(),
+        observation_failures: guard.observation_failures(),
+        observation_stale: guard.observation_stale(),
     }
 }
 
-fn storage_directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+/// 递归统计目录总字节数（容量预算的“其他存储”口径，供 bootstrap 与观测任务共用）。
+pub(crate) fn storage_directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
     let entries = match std::fs::read_dir(path) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -431,6 +464,73 @@ fn storage_directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
         total = total.saturating_add(bytes);
     }
     Ok(total)
+}
+
+/// 启动独立容量观测任务。
+///
+/// 设计约束（与 Retention 彻底解耦）：
+/// - **无条件启动**（只要有数据库连接），不受 `maintenance.enabled` 影响；
+///   `maintenance.enabled=false` 时这是容量状态与 Protect 判定的唯一刷新来源；
+/// - 只测量、只刷新：绝不执行删除、Retention、VACUUM 或 WAL 强制清理；
+/// - 采样间隔 `maintenance.capacity_interval_sec`（默认 30s，校验 5..=3600）；
+/// - 启动延迟 10s，避开 WAL 恢复重放与预热窗口；
+/// - 探测失败时保留最近一次有效值（不重置 used_bytes、不伪造 Normal），
+///   guard 标记失联并由 health 如实暴露；观测持续失败按间隔重试（自带恢复）；
+/// - 资源上限：单次观测只做几次文件 stat 与一次卷剩余空间查询，无连接/事务，
+///   与 SQLite 写入及 checkpoint 无锁竞争；abort 随生命周期停止。
+#[allow(clippy::too_many_arguments)]
+fn spawn_capacity_observer_task(
+    database: Option<Arc<Database>>,
+    guard: Arc<CapacityGuard>,
+    _pins: Arc<aegirn_storage::EvidencePinSet>,
+    config: MaintenanceConfig,
+    paths: ResolvedPaths,
+) -> Option<JoinHandle<()>> {
+    let database = database?;
+    let interval = Duration::from_secs(config.capacity_interval_sec.clamp(5, 3600));
+    let disk_floor = config.disk_free_floor_bytes;
+    Some(tokio::spawn(async move {
+        // 启动延迟：等 WAL 恢复与首轮写入稳定后再开始测量。
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut failures = 0u64;
+        loop {
+            // 物理磁盘探测：失败不伪造数值（None），只按逻辑预算判定。
+            let disk_free = match database.data_volume_free_bytes().await {
+                Ok(free) => Some(free),
+                Err(error) => {
+                    tracing::warn!(%error, "capacity observer: disk free-space probe failed");
+                    None
+                }
+            };
+            let other_bytes = storage_directory_bytes(&paths.wal_dir)
+                .and_then(|wal| storage_directory_bytes(&paths.log_dir).map(|logs| wal.saturating_add(logs)))
+                .and_then(|bytes| storage_directory_bytes(&paths.data_root.join("quarantine"))
+                    .map(|quarantine| bytes.saturating_add(quarantine)))
+                .map_err(|error| format!("storage directory size: {error}"));
+            let observation = retention::observe_capacity(
+                &database,
+                &guard,
+                other_bytes,
+                disk_free,
+                disk_floor,
+            )
+            .await;
+            if observation.errors.is_empty() {
+                if failures > 0 {
+                    tracing::info!(recovered_after = failures, "capacity observer recovered");
+                }
+                failures = 0;
+            } else {
+                failures += 1;
+                tracing::warn!(
+                    errors = ?observation.errors,
+                    consecutive_failures = failures,
+                    "capacity observation failed; last known values kept"
+                );
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }))
 }
 
 /// 启动数据保留清理与容量治理任务。
@@ -459,6 +559,8 @@ fn spawn_retention_task(
         max_consecutive_failures: config.max_consecutive_failures,
         disk_free_floor_bytes: config.disk_free_floor_bytes,
         cleanup_time_budget_ms: config.cleanup_time_budget_ms,
+        // 周期总行数硬预算：任何配置组合下单周期删除不超过 100,000 行。
+        max_rows_per_cycle: aegirn_storage::MAX_ROWS_PER_CYCLE,
     };
     let interval = Duration::from_secs(config.interval_sec);
     let log_retention_days = config.log_retention_days;
