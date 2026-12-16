@@ -76,6 +76,16 @@ pub enum ProcessAction {
 #[serde(rename_all = "snake_case")]
 pub struct FilePayload {
     pub operation: FileOperation,
+    /// Open 聚合摘要（仅 `operation = Open` 且该窗口重复打开过时存在）。
+    ///
+    /// 取证声明（F2）：由 Windows 文件采集器的 `OpenTracker` 按
+    /// (进程实例, 标准化路径) × 60s 窗口聚合产出；摘要事件本身复用窗口内
+    /// **首条** Open 的归因（`process_instance_id` / `collector.process_attribution` /
+    /// `object_id`），`count/first_at/last_at` 是窗口聚合事实而非单事件属性。
+    /// 消费者清单：**当前无任何检测/关联规则消费此字段**（detection 仅覆盖
+    /// Network/Dns/Process），唯一去向是随 payload JSON 持久化到事件存储，
+    /// 供事后按 `operation=open` 查询取证。回放等价性：重放同一批原始事件
+    /// 产出相同 event_id 与相同摘要载荷，由存储层幂等吸收，不重复计数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_summary: Option<FileOpenSummary>,
     /// 标准化路径（Win32）。无法确定时为空串，并在 `completeness` 标记 `path`。
@@ -108,6 +118,9 @@ pub struct FilePayload {
 }
 
 /// 同一进程实例和路径在一个窗口内的 Open 记录。
+///
+/// 窗口参数与对账口径见采集器配置 `persist_open_summary_only` 的文档；
+/// `count` 是该窗口内折叠的原始 Open 事件数（不含被 excluded_paths 过滤者）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FileOpenSummary {
     pub count: u64,

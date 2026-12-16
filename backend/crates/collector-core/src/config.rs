@@ -117,7 +117,18 @@ pub struct FileCollectorConfig {
     /// Open 事件落库策略：仅落库"聚合摘要"（窗口内同一进程对同一路径重复打开过）的 Open，
     /// 单次孤立 Open 只参与路径关联、不逐条落库。Open 不进任何检测规则，路径关联在解码/
     /// 分发期已完成，因此该策略不影响检测与告警，仅减少文件访问历史的逐条存储量。
-    /// 设为 `false` 可恢复逐条落库。默认 `true`。
+    ///
+    /// 采样计划（固定常量，非配置）：聚合窗口 60 秒（按分发时刻）、单窗口阈值 128 次
+    /// （达到即提前产出摘要）、跟踪表容量 4096 个 (进程实例, 路径) 键（超出按最早
+    /// 截止时间淘汰并立即产出该窗口摘要）。摘要事件复用窗口内**首条** Open 事件的
+    /// 路径/进程归因/文件对象与确定性 event_id，`open_summary.count/first_at/last_at`
+    /// 记录窗口聚合事实；同一批事件重放得到相同 event_id，由数据库 `INSERT IGNORE`
+    /// 幂等吸收，不重复计数。注意两点边界：(1) 无论本开关取值，Open 都按窗口聚合，
+    /// `false` 只是让每个窗口（含单次窗口）都落库，并非逐条落库；(2) 跟踪表仅在
+    /// 分发任务内存中存在，进程崩溃/分发任务异常退出时未到期的窗口随之中断，
+    /// 窗口内未产出的摘要不恢复（单次 Open 本就不落库，重复打开史最多丢失一个窗口）。
+    /// 抑制与聚合计数通过 `opens_suppressed` / `open_summaries` / `opens_summarized`
+    /// 指标对账。默认 `true`。
     #[serde(default = "default_persist_open_summary_only")]
     pub persist_open_summary_only: bool,
 }

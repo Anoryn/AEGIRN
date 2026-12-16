@@ -279,6 +279,42 @@ mod tests {
         assert_eq!(payload.operation.as_str(), "write");
     }
 
+    /// F2：Open 摘要事件的关联与回放等价——payload 必须携带窗口聚合事实
+    /// （count/first_at/last_at）并保留进程实例关联；同一输入重建必须得到同一
+    /// event_id（存储层 `INSERT IGNORE` 幂等吸收重放的基础）。
+    #[test]
+    fn open_summary_payload_preserves_window_facts_and_process_link() {
+        use aegirn_event_model::payloads::FileOpenSummary;
+
+        let normalizer = FileEventNormalizer::new(DeviceId::new());
+        let mut event = resolved(1);
+        event.kind = FileEventKind::Open;
+        event.raw.kind = FileEventKind::Open;
+        event.raw.provider_event_id = 12;
+        let at = Utc.with_ymd_and_hms(2026, 12, 15, 8, 0, 0).unwrap();
+        event.open_summary = Some(FileOpenSummary {
+            count: 7,
+            first_at: at,
+            last_at: at + chrono::Duration::seconds(30),
+        });
+
+        let built = normalizer.build(&event).unwrap();
+        assert_eq!(
+            built.process_instance_id,
+            event.process.instance_id(),
+            "摘要事件必须保留窗口首条 Open 的进程实例关联"
+        );
+        let payload: FilePayload = serde_json::from_value(built.payload.clone()).unwrap();
+        assert_eq!(payload.operation.as_str(), "open");
+        let summary = payload.open_summary.expect("摘要必须随 payload 持久化");
+        assert_eq!(summary.count, 7);
+        assert_eq!(summary.first_at, at);
+        assert_eq!(summary.last_at, at + chrono::Duration::seconds(30));
+
+        let rebuilt = normalizer.build(&event).unwrap();
+        assert_eq!(built.event_id, rebuilt.event_id, "重放必须得到同一事件 ID");
+    }
+
     /// 测试用落地告警构造器。
     fn drop_alert(kind: FileAlertKind, path: &str, sha256: Option<&str>) -> FileAlert {
         FileAlert {

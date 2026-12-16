@@ -37,8 +37,18 @@ pub struct FileCollectorMetrics {
     pub read_write_skipped: AtomicU64,
     /// 路径命中黑名单被丢弃的事件数（有意过滤，不计为丢失）。
     pub path_filtered: AtomicU64,
+    /// 已提交（交给 sink）且携带 Open 聚合摘要的事件数（每窗口至多一条）。
+    ///
+    /// 对账口径：`open_summaries` 只在事件携带 `open_summary` 且进入投递路径时递增，
+    /// 与抑制路径无关（抑制统一计入 `opens_suppressed`）。
     pub open_summaries: AtomicU64,
+    /// 被折叠进已提交摘要的原始 Open 事件总数（各摘要 `count` 之和）。
     pub opens_summarized: AtomicU64,
+    /// `persist_open_summary_only=true` 时被抑制、不投递的 Open 事件数
+    /// （单次孤立 Open、窗口过期时仍为单次、无法聚合的未归因/未解析 Open）。
+    /// 有意过滤，不计为丢失；与 `opens_summarized`、`path_filtered`（Open 部分）
+    /// 共同闭合 Open 事件的总账。
+    pub opens_suppressed: AtomicU64,
 }
 
 impl FileCollectorMetrics {
@@ -69,6 +79,7 @@ impl FileCollectorMetrics {
             path_filtered: self.path_filtered.load(Relaxed),
             open_summaries: self.open_summaries.load(Relaxed),
             opens_summarized: self.opens_summarized.load(Relaxed),
+            opens_suppressed: self.opens_suppressed.load(Relaxed),
             path_cache: cache,
         }
     }
@@ -95,6 +106,8 @@ pub struct FileMetricsSnapshot {
     pub path_filtered: u64,
     pub open_summaries: u64,
     pub opens_summarized: u64,
+    /// summary_only 模式下被抑制不投递的 Open 事件数（有意过滤）。
+    pub opens_suppressed: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_cache: Option<PathCacheStats>,
 }
@@ -114,7 +127,7 @@ impl FileMetricsSnapshot {
     /// 供健康消息使用的紧凑描述（不含路径等敏感内容）。
     pub fn summary(&self) -> String {
         format!(
-            "decoded={} submitted={} etw_lost={} bridge_dropped={} pipeline_dropped={} invalid={} decode_failed={} path_unresolved={} process_unmatched={} read_write_skipped={} path_filtered={} open_summaries={} opens_summarized={}",
+            "decoded={} submitted={} etw_lost={} bridge_dropped={} pipeline_dropped={} invalid={} decode_failed={} path_unresolved={} process_unmatched={} read_write_skipped={} path_filtered={} open_summaries={} opens_summarized={} opens_suppressed={}",
             self.decoded,
             self.submitted,
             self.etw_events_lost,
@@ -126,9 +139,10 @@ impl FileMetricsSnapshot {
             self.process_unmatched,
             self.read_write_skipped,
             self.path_filtered,
-            self.open_summaries,
-            self.opens_summarized
-        )
+                self.open_summaries,
+                self.opens_summarized,
+                self.opens_suppressed
+            )
     }
 }
 
@@ -157,5 +171,21 @@ mod tests {
         FileCollectorMetrics::inc(&metrics.path_unresolved);
         FileCollectorMetrics::inc(&metrics.process_unmatched);
         assert!(!metrics.snapshot(None).has_loss());
+    }
+
+    /// F2 对账口径：摘要计数（open_summaries/opens_summarized）与抑制计数
+    /// （opens_suppressed）必须分离且如实进入快照与健康摘要。
+    #[test]
+    fn open_counters_distinguish_summaries_from_suppression() {
+        let metrics = FileCollectorMetrics::default();
+        FileCollectorMetrics::inc(&metrics.open_summaries);
+        metrics.opens_summarized.fetch_add(12, Relaxed);
+        FileCollectorMetrics::inc(&metrics.opens_suppressed);
+        let snapshot = metrics.snapshot(None);
+        assert_eq!(snapshot.open_summaries, 1);
+        assert_eq!(snapshot.opens_summarized, 12);
+        assert_eq!(snapshot.opens_suppressed, 1);
+        assert!(!snapshot.has_loss(), "有意抑制不计为丢失");
+        assert!(snapshot.summary().contains("opens_suppressed=1"));
     }
 }

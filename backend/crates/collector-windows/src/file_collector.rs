@@ -742,6 +742,7 @@ async fn dispatch_loop(
             _ = flush.tick() => {
                 for summary in opens.drain_ready(Some(tokio::time::Instant::now())) {
                     if suppress_single_open(&summary, persist_open_summary_only) {
+                        FileCollectorMetrics::inc(&metrics.opens_suppressed);
                         continue;
                     }
                     if !submit_file_event(&sink, &metrics, summary, &mut drop_log_count, &mut last_drop_log).await {
@@ -754,6 +755,7 @@ async fn dispatch_loop(
         let Some(signal) = signal else {
             for summary in opens.drain_ready(None) {
                 if suppress_single_open(&summary, persist_open_summary_only) {
+                    FileCollectorMetrics::inc(&metrics.opens_suppressed);
                     continue;
                 }
                 if !submit_file_event(&sink, &metrics, summary, &mut drop_log_count, &mut last_drop_log).await {
@@ -932,9 +934,10 @@ async fn dispatch_loop(
         if let Some(event) = ready {
             // Open 不进任何检测规则，路径关联已在 resolve() 完成。summary_only 模式下，
             // 仅落库确实重复打开过的聚合摘要（count >= 2）；单次孤立 Open 不逐条持久化，
-            // 以从源头削减文件访问历史的存储量。设为 false 时保持逐条落库。
+            // 以从源头削减文件访问历史的存储量。设为 false 时每个窗口至少落一条
+            // （含单次窗口），仍按窗口聚合。抑制统一计入 opens_suppressed。
             if suppress_single_open(&event, persist_open_summary_only) {
-                FileCollectorMetrics::inc(&metrics.open_summaries);
+                FileCollectorMetrics::inc(&metrics.opens_suppressed);
                 continue;
             }
             if !submit_file_event(&sink, &metrics, event, &mut drop_log_count, &mut last_drop_log).await {
@@ -2079,5 +2082,232 @@ mod tests {
         assert!(default_mode.logical_event_bytes < filtered.logical_event_bytes);
         assert!(filtered.sqlite_bytes < baseline.sqlite_bytes);
         assert!(default_mode.sqlite_bytes < filtered.sqlite_bytes);
+    }
+
+    // ---- F2：Open 摘要对账与回放等价 ---------------------------------------------
+
+    /// F2 固定输入跑一遍分发（可选排除目录与 summary_only），返回捕获事件与指标。
+    async fn run_f2_dispatch(
+        input: &[RawFileEvent],
+        excluded_paths: Vec<String>,
+        persist_open_summary_only: bool,
+        device: DeviceId,
+        process_start: &aegirn_collector_core::RawProcessEvent,
+    ) -> (Vec<ResolvedFileEvent>, Arc<FileCollectorMetrics>) {
+        let tracker = Arc::new(Mutex::new(InstanceTracker::new(device, 128)));
+        tracker.lock().unwrap().on_start(process_start);
+        let (bridge, receiver) = channel::<FileSignal>(4096);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(CaptureSink {
+            events: captured.clone(),
+        });
+        let metrics = Arc::new(FileCollectorMetrics::default());
+        let handle = tokio::spawn(dispatch_loop(
+            receiver,
+            Arc::new(Mutex::new(FilePathCache::new(512, 120))),
+            Arc::new(Mutex::new(WriteTracker::new())),
+            Arc::new(HashBlacklist::default()),
+            Some(tracker),
+            sink,
+            metrics.clone(),
+            excluded_paths,
+            persist_open_summary_only,
+        ));
+        for event in input {
+            assert_eq!(
+                bridge.try_offer(FileSignal::Event(event.clone())),
+                aegirn_collector_core::BridgeOffer::Accepted
+            );
+        }
+        drop(bridge);
+        handle.await.unwrap();
+        let events = captured.lock().unwrap().clone();
+        (events, metrics)
+    }
+
+    /// F2：过滤（excluded_paths）+ 抑制（summary_only）+ 聚合（OpenTracker）之后，
+    /// Open 事件计数必须精确闭合：输入 Open 数 = path_filtered + opens_suppressed
+    /// + opens_summarized；open_summaries == 携带摘要的已提交事件数；
+    /// 每条摘要保留进程实例关联且 count 与折叠数一致。
+    #[tokio::test]
+    async fn open_counts_reconcile_after_filter_and_suppression() {
+        use aegirn_collector_core::{ProcessEventKind, RawProcessEvent};
+
+        let base = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let created = base - chrono::Duration::seconds(10);
+        let process_start = RawProcessEvent {
+            kind: ProcessEventKind::Start,
+            recorded_at: RawProcessEvent::truncate_to_micros(created),
+            pid: 4242,
+            parent_pid: None,
+            image_name: None,
+            image_path: None,
+            command_line: None,
+            user_sid: None,
+            user_name: None,
+            session_id: None,
+            exit_status: None,
+            process_exit_time: None,
+            process_create_time: Some(created),
+            provider_event_id: 1,
+            provider_event_version: 4,
+            missing: Vec::new(),
+        };
+
+        let mut input = Vec::new();
+        let mut object = 0x8000u64;
+        // 6 条排除目录内的 Open：分发层过滤，不进入聚合。
+        for i in 0..6u32 {
+            object += 1;
+            input.push(fixed_raw_event(
+                FileEventKind::Open,
+                object,
+                Some(r"D:\proj\target\release\tool.exe"),
+                None,
+                base + chrono::Duration::milliseconds(i as i64),
+            ));
+        }
+        // 4 条允许目录内的单次 Open（路径互不相同）：关闭时仍为单次窗口，被抑制。
+        for i in 0..4u32 {
+            object += 1;
+            input.push(fixed_raw_event(
+                FileEventKind::Open,
+                object,
+                Some(&format!(r"D:\work\single{i}.doc")),
+                None,
+                base + chrono::Duration::seconds(1),
+            ));
+        }
+        // 3 个路径 × 4 次重复 Open：聚合为 3 条摘要（count=4）。
+        for repeat in 0..4u32 {
+            for i in 0..3 {
+                object += 1;
+                input.push(fixed_raw_event(
+                    FileEventKind::Open,
+                    object,
+                    Some(&format!(r"D:\work\src\mod{i}.rs")),
+                    None,
+                    base + chrono::Duration::seconds(repeat as i64),
+                ));
+            }
+        }
+        let total_opens = input.len() as u64;
+
+        let (resolved, metrics) = run_f2_dispatch(
+            &input,
+            vec![r"\target\release\".to_string()],
+            true,
+            DeviceId::new(),
+            &process_start,
+        )
+        .await;
+        let snapshot = metrics.snapshot(None);
+
+        assert_eq!(resolved.len(), 3, "只有 3 条重复 Open 摘要被提交");
+        for event in &resolved {
+            let summary = event.open_summary.expect("重复 Open 必须携带摘要");
+            assert_eq!(summary.count, 4);
+            assert!(event.process.instance_id().is_some(), "摘要必须保留进程实例关联");
+            assert!(event.path.as_deref().unwrap().starts_with(r"D:\work\src\"));
+        }
+        assert_eq!(snapshot.path_filtered, 6, "排除目录 Open 全部被过滤");
+        assert_eq!(snapshot.opens_suppressed, 4, "单次 Open 全部被抑制");
+        assert_eq!(snapshot.open_summaries, 3, "提交的摘要事件数");
+        assert_eq!(snapshot.opens_summarized, 12, "折叠进摘要的原始 Open 数");
+        assert_eq!(snapshot.submitted, 3);
+        assert!(
+            !snapshot.has_loss(),
+            "过滤/抑制均为有意行为，不得计为丢失: {snapshot:?}"
+        );
+        // 精确闭合：输入 = 过滤 + 抑制 + 折入摘要。
+        assert_eq!(
+            total_opens,
+            snapshot.path_filtered + snapshot.opens_suppressed + snapshot.opens_summarized,
+            "Open 计数必须闭合: {snapshot:?}"
+        );
+    }
+
+    /// F2：摘要回放等价——同一批固定输入重复走两遍分发 + 标准化，产出完全相同的
+    /// event_id 集合（存储层幂等吸收重放的基础），且单次运行内无重复事件 ID、
+    /// 无摘要丢失；event_id 不依赖随机进程实例标识。
+    #[tokio::test]
+    async fn open_summary_replay_yields_identical_event_ids() {
+        use aegirn_collector_core::{FileEventNormalizer, ProcessEventKind, RawProcessEvent};
+
+        let base = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let created = base - chrono::Duration::seconds(10);
+        let process_start = RawProcessEvent {
+            kind: ProcessEventKind::Start,
+            recorded_at: RawProcessEvent::truncate_to_micros(created),
+            pid: 4242,
+            parent_pid: None,
+            image_name: None,
+            image_path: None,
+            command_line: None,
+            user_sid: None,
+            user_name: None,
+            session_id: None,
+            exit_status: None,
+            process_exit_time: None,
+            process_create_time: Some(created),
+            provider_event_id: 1,
+            provider_event_version: 4,
+            missing: Vec::new(),
+        };
+        let device = DeviceId::new();
+
+        let mut input = Vec::new();
+        let mut object = 0x9000u64;
+        // 2 条单次 Open：summary_only 下被抑制，两遍运行都必须同样抑制（不丢不重）。
+        for i in 0..2 {
+            object += 1;
+            input.push(fixed_raw_event(
+                FileEventKind::Open,
+                object,
+                Some(&format!(r"D:\work\note{i}.txt")),
+                None,
+                base,
+            ));
+        }
+        // 3 个路径 × 5 次重复 Open：各聚合为 1 条摘要。
+        for repeat in 0..5u32 {
+            for i in 0..3 {
+                object += 1;
+                input.push(fixed_raw_event(
+                    FileEventKind::Open,
+                    object,
+                    Some(&format!(r"D:\work\src\lib{i}.rs")),
+                    None,
+                    base + chrono::Duration::seconds(repeat as i64),
+                ));
+            }
+        }
+
+        let run = || async {
+            let (resolved, _) = run_f2_dispatch(&input, Vec::new(), true, device, &process_start)
+                .await;
+            let normalizer = FileEventNormalizer::new(device);
+            let mut ids: Vec<_> = resolved
+                .iter()
+                .map(|event| normalizer.build(event).expect("normalize").event_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let first = run().await;
+        let second = run().await;
+        assert_eq!(first.len(), 3, "3 个路径各产 1 条摘要；单次 Open 被抑制");
+        let mut deduped = first.clone();
+        deduped.dedup();
+        assert_eq!(deduped.len(), first.len(), "单次运行内不得出现重复事件 ID");
+        assert_eq!(
+            first, second,
+            "同一批事件重放必须得到完全相同的 event_id 集合"
+        );
     }
 }
