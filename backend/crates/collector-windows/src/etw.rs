@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use tracing::{debug, error, info, warn};
@@ -308,6 +308,99 @@ fn stale_recovery_decision(session_name: &str) -> StaleRecovery {
     }
 }
 
+/// `StartTraceW` 返回 ERROR_ALREADY_EXISTS 时的竞争处置（N7 防误停）。
+///
+/// 启动前的恢复检查（`stale_recovery_decision`）与 StartTraceW 之间又冒出同名会话，
+/// 几乎必然是**并发启动的另一进程**所有；而本进程刚写入的归属标记（见 `start_with`）
+/// 并不能证明该会话归本进程。为避免误停他人会话，一律拒绝接管、绝不调用
+/// `ControlTraceW(STOP)`；仅当标记明确属于仍存活的外部进程时保留该标记，
+/// 否则清理本进程刚写入（或不可靠）的标记。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RaceDecision {
+    /// 拒绝接管：标记属于存活的外部进程，不得删除其标记。
+    RefuseForeignOwner { owner_pid: u32 },
+    /// 拒绝接管：标记为本进程写入或不可靠，可安全删除本进程标记。
+    RefuseAndDropOwnMarker,
+}
+
+fn race_decision(marker: Option<&OwnerMarker>, owner_alive: bool) -> RaceDecision {
+    match marker {
+        Some(m) if owner_alive && m.pid != std::process::id() => {
+            RaceDecision::RefuseForeignOwner { owner_pid: m.pid }
+        }
+        _ => RaceDecision::RefuseAndDropOwnMarker,
+    }
+}
+
+// ---- 关闭/回收阶段的有界兜底 ----
+
+/// 消费线程回收超时：CloseTrace 失败时 ProcessTrace 可能永不返回，
+/// 主线程最多等待该时长，避免 shutdown 无限挂起。
+const ETW_CONSUMER_JOIN_TIMEOUT_MS: u64 = 2000;
+/// 轮询 `JoinHandle::is_finished` 的间隔。
+const ETW_CONSUMER_JOIN_POLL_MS: u64 = 5;
+
+/// 是否允许调用 CloseTrace：每个 trace 句柄至多一次，重试路径不得重复唤醒消费者。
+/// 抽成纯函数便于单测锁定“至多一次”不变量。
+fn should_close_trace(already_closed: bool) -> bool {
+    !already_closed
+}
+
+/// CloseTrace 返回码对应的兜底决策（纯函数）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ConsumerShutdown {
+    /// CloseTrace 成功：ProcessTrace 预计自行返回。
+    Closed,
+    /// CloseTrace 失败：记 ERROR 日志，依赖有界 ControlTraceW(STOP) 与有界 join 兜底。
+    CloseFailed { code: u32 },
+}
+
+fn consumer_shutdown_decision(close_code: u32) -> ConsumerShutdown {
+    if close_code == ERROR_SUCCESS {
+        ConsumerShutdown::Closed
+    } else {
+        ConsumerShutdown::CloseFailed { code: close_code }
+    }
+}
+
+/// 消费线程回收结果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ConsumerJoin {
+    /// 线程已结束（`panicked` 表示 panic）；`returned_code` 为 ProcessTrace 返回码。
+    Finished { returned_code: u32, panicked: bool },
+    /// 超时未结束：句柄已 detach，调用方不再阻塞。
+    TimedOut,
+}
+
+/// 有界回收消费线程：轮询 `is_finished`，确认结束后才 `join`（此时不会阻塞）；
+/// 超时则 detach 线程并返回 `TimedOut`，保证 shutdown 不挂死。
+///
+/// 限制：Rust std 无法强制终止线程。若 ProcessTrace 真的卡死，该线程（及其可能持有的
+/// 回调上下文指针）会残留，直到系统关闭；但本函数的等待有明确上界，且 detach 后
+/// 后续 stop()/Drop 不会再对该线程二次 join 或二次 CloseTrace。
+fn join_thread_bounded(thread: JoinHandle<u32>, timeout: Duration, poll: Duration) -> ConsumerJoin {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if thread.is_finished() {
+            return match thread.join() {
+                Ok(returned_code) => ConsumerJoin::Finished {
+                    returned_code,
+                    panicked: false,
+                },
+                Err(_) => ConsumerJoin::Finished {
+                    returned_code: 0,
+                    panicked: true,
+                },
+            };
+        }
+        if Instant::now() >= deadline {
+            drop(thread); // detach：绝不阻塞等待可能卡死的线程
+            return ConsumerJoin::TimedOut;
+        }
+        std::thread::sleep(poll);
+    }
+}
+
 /// 实时 ETW 会话。句柄只在本结构内部使用，`Send` 是为了允许在异步任务中持有。
 pub struct EtwSession {
     trace_handle: PROCESSTRACE_HANDLE,
@@ -399,16 +492,29 @@ impl EtwSession {
 
         let mut properties = TraceProperties::new(&name);
         let mut session_handle = CONTROLTRACE_HANDLE { Value: 0 };
-        let mut code = control.start(&name, properties.as_mut(), &mut session_handle);
+        let code = control.start(&name, properties.as_mut(), &mut session_handle);
         if code == ERROR_ALREADY_EXISTS {
-            // 恢复检查与 StartTrace 之间被插入同名会话：再给一次有界清理机会。
-            let stop_code = stop_session_bounded(control.as_ref(), &name);
-            if !is_stop_success(stop_code) {
-                delete_owner_marker(session_name);
-                return Err(map_start_error(code, session_name));
+            // 恢复检查与 StartTrace 之间被插入同名会话：几乎必然是并发启动。
+            // 绝不再盲目 stop_session_bounded（那会误停他人会话）；复核归属标记后拒绝接管。
+            let marker = read_owner_marker(session_name);
+            let owner_alive = marker.as_ref().map_or(false, owner_process_alive);
+            match race_decision(marker.as_ref(), owner_alive) {
+                RaceDecision::RefuseForeignOwner { owner_pid } => {
+                    warn!(
+                        session = %session_name,
+                        owner_pid,
+                        "same-named ETW session appeared concurrently and is owned by a live process; keeping its marker and refusing to take over"
+                    );
+                    // 他人的归属标记不得删除。
+                }
+                RaceDecision::RefuseAndDropOwnMarker => {
+                    // 本进程刚写入的标记（或无标记）：清理后拒绝接管。
+                    delete_owner_marker(session_name);
+                }
             }
-            let mut retry = TraceProperties::new(&name);
-            code = control.start(&name, retry.as_mut(), &mut session_handle);
+            return Err(AEGIRNError::Windows(format!(
+                "session '{session_name}' appeared concurrently (StartTraceW=ERROR_ALREADY_EXISTS); refusing to take over to avoid stopping another process's session"
+            )));
         }
         if code != ERROR_SUCCESS {
             delete_owner_marker(session_name);
@@ -505,32 +611,63 @@ impl EtwSession {
     /// - `stopped` 只在会话确认消失后置位——停止失败时本方法返回 `Err` 且保持可重试，
     ///   后续再次 `stop()`（含 `Drop` 兜底）会继续有界重试，不会因标志位提前短路；
     /// - 重试有界（`ETW_STOP_MAX_ATTEMPTS` 次，短退避），最终失败记 ERROR 日志、不 panic；
-    /// - 幂等：已成功停止后重复调用直接成功，无副作用。
+    /// - 幂等：已成功停止后重复调用直接成功，无副作用；
+    /// - `CloseTrace` 返回值必检且每个句柄至多调用一次；失败记 ERROR 并依赖有界
+    ///   `ControlTraceW(STOP)` + 有界 join 兜底；消费者线程回收有超时保护，shutdown 不挂死。
     pub fn stop(&mut self) -> AEGIRNResult<()> {
         if self.stopped {
             return Ok(());
         }
         self.provider_enabled = false;
 
-        // 唤醒消费者（只做一次；重试路径不得重复 CloseTrace）。
-        if !self.consumer_closed {
-            unsafe {
-                CloseTrace(self.trace_handle);
-            }
+        // 唤醒消费者：CloseTrace 最多一次；返回值必须检查，失败要记日志并走有界兜底。
+        // 重试路径（含 Drop 兜底）不得重复 CloseTrace 同一句柄。
+        let close_code = if should_close_trace(self.consumer_closed) {
+            let code = unsafe { CloseTrace(self.trace_handle) };
             self.consumer_closed = true;
+            code
+        } else {
+            ERROR_SUCCESS
+        };
+        match consumer_shutdown_decision(close_code) {
+            ConsumerShutdown::Closed => {}
+            ConsumerShutdown::CloseFailed { code } => {
+                error!(
+                    session = %self.session_name,
+                    code,
+                    "CloseTrace failed; ProcessTrace may not wake up, relying on bounded ControlTraceW(STOP) fallback and bounded join"
+                );
+            }
         }
 
         // 有界重试关闭会话；任一次成功（或确认会话已不存在）即完成。
+        // 该步骤同时是有界兜底：即便 CloseTrace 失败，ControlTraceW(STOP) 也可能唤醒 ProcessTrace。
         let code = stop_session_bounded(self.control.as_ref(), &self.name);
 
-        // 无论会话关闭结果如何都回收消费者线程，避免悬挂线程。
+        // 无论会话关闭结果如何都回收消费者线程，但回收必须有超时保护，避免 shutdown 挂死。
         if let Some(thread) = self.thread.take() {
-            match thread.join() {
-                Ok(process_trace_code) => debug!(
-                    code = process_trace_code,
-                    "ETW ProcessTrace consumer returned"
-                ),
-                Err(_) => error!("ETW consumer thread panicked during shutdown"),
+            match join_thread_bounded(
+                thread,
+                Duration::from_millis(ETW_CONSUMER_JOIN_TIMEOUT_MS),
+                Duration::from_millis(ETW_CONSUMER_JOIN_POLL_MS),
+            ) {
+                ConsumerJoin::Finished {
+                    returned_code,
+                    panicked,
+                } => {
+                    if panicked {
+                        error!("ETW consumer thread panicked during shutdown");
+                    } else {
+                        debug!(code = returned_code, "ETW ProcessTrace consumer returned");
+                    }
+                }
+                ConsumerJoin::TimedOut => {
+                    error!(
+                        session = %self.session_name,
+                        timeout_ms = ETW_CONSUMER_JOIN_TIMEOUT_MS,
+                        "ETW consumer thread did not exit within bound; detaching to avoid shutdown hang"
+                    );
+                }
             }
         }
         // 释放回调上下文，关闭桥接队列生产端，通知分发任务排空退出。
@@ -867,6 +1004,87 @@ mod tests {
         );
     }
 
+    // ---- CloseTrace 返回值检查 / 消费者线程有界回收 ----
+
+    #[test]
+    fn close_trace_is_attempted_at_most_once() {
+        // 至多一次：首次允许，已关闭后（含重试/Drop 兜底）不得再次 CloseTrace。
+        assert!(should_close_trace(false));
+        assert!(!should_close_trace(true));
+    }
+
+    #[test]
+    fn consumer_shutdown_decision_requires_fallback_on_close_failure() {
+        assert_eq!(
+            consumer_shutdown_decision(ERROR_SUCCESS),
+            ConsumerShutdown::Closed
+        );
+        assert_eq!(
+            consumer_shutdown_decision(87),
+            ConsumerShutdown::CloseFailed { code: 87 }
+        );
+        assert_eq!(
+            consumer_shutdown_decision(ERROR_WMI_INSTANCE_NOT_FOUND),
+            ConsumerShutdown::CloseFailed {
+                code: ERROR_WMI_INSTANCE_NOT_FOUND
+            }
+        );
+    }
+
+    #[test]
+    fn join_thread_bounded_returns_for_finished_thread() {
+        let handle = std::thread::spawn(|| 42u32);
+        let outcome = join_thread_bounded(
+            handle,
+            Duration::from_millis(1000),
+            Duration::from_millis(1),
+        );
+        assert_eq!(
+            outcome,
+            ConsumerJoin::Finished {
+                returned_code: 42,
+                panicked: false
+            }
+        );
+    }
+
+    #[test]
+    fn join_thread_bounded_detects_panic_without_hanging() {
+        let handle = std::thread::spawn(|| -> u32 { panic!("test panic") });
+        let outcome = join_thread_bounded(
+            handle,
+            Duration::from_millis(1000),
+            Duration::from_millis(1),
+        );
+        assert_eq!(
+            outcome,
+            ConsumerJoin::Finished {
+                returned_code: 0,
+                panicked: true
+            }
+        );
+    }
+
+    #[test]
+    fn join_thread_bounded_times_out_instead_of_hanging() {
+        // 模拟 CloseTrace 失败导致 ProcessTrace 不返回：短超时的 join 必须及时返回。
+        let handle = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(600));
+            0u32
+        });
+        let started = Instant::now();
+        let outcome = join_thread_bounded(
+            handle,
+            Duration::from_millis(20),
+            Duration::from_millis(2),
+        );
+        assert_eq!(outcome, ConsumerJoin::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "join 必须在超时上界附近返回，不得挂死"
+        );
+    }
+
     // ---- 部分初始化失败回滚（N7：StartTrace 成功后的失败不留会话） ----
 
     #[test]
@@ -1012,6 +1230,81 @@ mod tests {
 
         assert!(format!("{error}").contains("refusing to start"));
         assert_eq!(control.stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    // ---- ERROR_ALREADY_EXISTS 竞争分支：复核 owner / 拒绝接管并清理标记 ----
+
+    #[test]
+    fn race_decision_keeps_live_foreign_owner_marker() {
+        // owner_alive 由调用方复核后传入：存活的外部归属 → 保留其标记。
+        let foreign_pid = std::process::id().wrapping_add(1000).max(2);
+        let marker = OwnerMarker {
+            pid: foreign_pid,
+            created_at: Some(Utc::now()),
+        };
+        assert_eq!(
+            race_decision(Some(&marker), true),
+            RaceDecision::RefuseForeignOwner {
+                owner_pid: foreign_pid
+            }
+        );
+    }
+
+    #[test]
+    fn race_decision_drops_own_or_unreliable_marker() {
+        let own = OwnerMarker {
+            pid: std::process::id(),
+            created_at: Some(Utc::now()),
+        };
+        // 本进程标记：即使调用方误报 alive，也不得当作外部归属。
+        assert_eq!(
+            race_decision(Some(&own), true),
+            RaceDecision::RefuseAndDropOwnMarker
+        );
+        // 归属进程已退出 / 无标记：一律拒绝接管并清理本进程标记。
+        let dead = OwnerMarker {
+            pid: std::process::id().wrapping_add(1000).max(2),
+            created_at: Some(Utc::now()),
+        };
+        assert_eq!(
+            race_decision(Some(&dead), false),
+            RaceDecision::RefuseAndDropOwnMarker
+        );
+        assert_eq!(race_decision(None, false), RaceDecision::RefuseAndDropOwnMarker);
+    }
+
+    #[test]
+    fn already_exists_during_start_refuses_takeover_and_never_stops_peer() {
+        let name = unique_session_name("RaceAlreadyExists");
+        delete_owner_marker(&name);
+        // query 默认“不存在”，跳过启动前接管；StartTrace 首次即返回 ERROR_ALREADY_EXISTS。
+        let control = Arc::new(MockControl::scripted(
+            vec![ERROR_ALREADY_EXISTS],
+            vec![],
+            vec![],
+            vec![],
+        ));
+        let providers = [ProviderSpec::new(1, "mock-provider", 0x1)];
+        let error = match EtwSession::start_with(control.clone(), &name, &providers, Arc::new(Noop)) {
+            Ok(_) => panic!("concurrent same-named session must be refused"),
+            Err(error) => error,
+        };
+
+        assert!(
+            format!("{error}").contains("refusing to take over"),
+            "unexpected: {error}"
+        );
+        assert_eq!(
+            control.stop_calls.load(Ordering::SeqCst),
+            0,
+            "竞争会话绝不能被 stop_session_bounded 误停"
+        );
+        assert_eq!(control.start_calls.load(Ordering::SeqCst), 1, "不得重试 StartTrace 接管");
+        assert!(
+            !owner_marker_path(&name).exists(),
+            "拒绝接管时必须清理本进程刚写入的归属标记"
+        );
+        delete_owner_marker(&name);
     }
 
     // ---- 归属标记与存活判定（纯函数单测） ----
