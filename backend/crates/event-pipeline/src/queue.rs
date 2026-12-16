@@ -125,16 +125,22 @@ pub(crate) async fn enqueue_event(
     use std::sync::atomic::Ordering::Relaxed;
 
     let received_at = Instant::now();
-    state.received.fetch_add(1, Relaxed);
 
+    // 先判定关闭再计数：关闭后到途的事件不属于 received，
+    // 否则破坏 received = accepted + dropped + protection_failures 恒等式。
     if tx.is_closed() {
         return SendOutcome::Closed;
     }
+    state.received.fetch_add(1, Relaxed);
 
     match policy {
         QueueFullPolicy::Block => match tx.reserve().await {
             Ok(permit) => commit_permit(permit, event, received_at, state, capacity, bp),
-            Err(_) => SendOutcome::Closed,
+            Err(_) => {
+                // reserve 等待期间通道关闭：回滚 received，保持恒等式。
+                state.received.fetch_sub(1, Relaxed);
+                SendOutcome::Closed
+            }
         },
         QueueFullPolicy::Reject => {
             let watermark = state
@@ -195,7 +201,11 @@ pub(crate) async fn enqueue_event(
                         }
                     }
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => SendOutcome::Closed,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    // try_reserve 与关闭信号竞态：回滚 received，保持恒等式。
+                    state.received.fetch_sub(1, Relaxed);
+                    SendOutcome::Closed
+                }
             }
         }
     }
@@ -409,6 +419,29 @@ mod tests {
             (a1 + a2) as u64 + health.dropped + health.protection_failures
         );
         assert_eq!(health.enqueued, (a1 + a2) as u64);
+    }
+
+    #[tokio::test]
+    async fn closed_channel_events_do_not_break_received_identity() {
+        let state = Arc::new(PipelineState::default());
+        let (producer, rx) = producer_with(4, state.clone());
+
+        // 一条正常接收，建立 received = enqueued 基线。
+        assert!(producer.send(sample_event()).await.is_accepted());
+
+        // 关闭接收端：后续到途事件一律 Closed，不得计入 received。
+        drop(rx);
+        assert!(producer.is_closed());
+        for _ in 0..3 {
+            assert_eq!(producer.send(sample_event()).await, SendOutcome::Closed);
+        }
+
+        assert_eq!(state.received.load(SeqCst), 1);
+        let health = state.snapshot(4, &BackpressureConfig::default());
+        assert_eq!(
+            health.received,
+            health.enqueued + health.dropped + health.protection_failures
+        );
     }
 
     #[tokio::test]

@@ -52,6 +52,10 @@ use crate::isolation::{
 };
 use crate::queue::QueuedEvent;
 
+/// 单批 commit 的最大尝试次数。DB 永久故障时也必须有限次退出，
+/// 否则重试循环无上限会卡住shutdown；放弃的批次如实计入 pending_batches。
+const MAX_COMMIT_ATTEMPTS: u32 = 8;
+
 /// 批量端口定义在 event-model（与 `EventSink` 同层），此处 re-export 保持
 /// `aegirn_event_pipeline::persistence::*` 的既有路径可用。
 pub use aegirn_event_model::{BatchEventSink, BatchPersistOutcome, StagedBatch};
@@ -875,6 +879,16 @@ impl PersistenceScheduler {
         let mut staged_chunks = Vec::with_capacity(chunks.len());
         for chunk in &chunks {
             let Some(staged) = self.stage_with_retry(chunk, &metadata).await else {
+                // 跨批 stage 中途放弃：此前已 stage 进 WAL 但尚未 commit 的批次
+                // 同样没有落库，必须一并计入 pending_batches，否则 shutdown 误报干净。
+                self.counters
+                    .pending_batches
+                    .fetch_add(staged_chunks.len() as u64, Relaxed);
+                error!(
+                    staged = staged_chunks.len(),
+                    total = chunks.len(),
+                    "cross-batch stage abandoned; staged batches left uncommitted"
+                );
                 return;
             };
             self.counters
@@ -894,13 +908,27 @@ impl PersistenceScheduler {
             let mut backoff = self.config.retry_backoff_ms;
             let outcome = loop {
                 match self.sink.commit(staged, chunk).await {
-                    Ok(outcome) => break outcome,
+                    Ok(outcome) => break Some(outcome),
                     Err(error) => {
                         attempt += 1;
                         total_attempt += 1;
                         self.counters.persist_failures.fetch_add(1, Relaxed);
                         for lane in distinct_lanes(&metadata) {
                             self.lane_counters(lane).failures.fetch_add(1, Relaxed);
+                        }
+                        let closing = *self.close.borrow();
+                        if closing || attempt >= MAX_COMMIT_ATTEMPTS {
+                            // 关闭信号到达或重试耗尽：事件仍在 WAL，但本进程未提交，
+                            // 如实计入 pending，避免无限重试卡住 shutdown。
+                            self.counters.pending_batches.fetch_add(1, Relaxed);
+                            error!(
+                                code = error.code(),
+                                attempt,
+                                closing,
+                                events = chunk.len(),
+                                "batch commit abandoned; events remain in WAL for replay"
+                            );
+                            break None;
                         }
                         warn!(
                             code = error.code(),
@@ -914,16 +942,18 @@ impl PersistenceScheduler {
                     }
                 }
             };
-            total_persisted += outcome.persisted;
-            total_duplicates += outcome.duplicates;
-            total_quarantined += outcome.quarantined;
-            self.counters.batches.fetch_add(1, Relaxed);
-            self.counters
-                .events_persisted
-                .fetch_add(outcome.persisted, Relaxed);
-            self.counters
-                .events_quarantined
-                .fetch_add(outcome.quarantined, Relaxed);
+            if let Some(outcome) = outcome {
+                total_persisted += outcome.persisted;
+                total_duplicates += outcome.duplicates;
+                total_quarantined += outcome.quarantined;
+                self.counters.batches.fetch_add(1, Relaxed);
+                self.counters
+                    .events_persisted
+                    .fetch_add(outcome.persisted, Relaxed);
+                self.counters
+                    .events_quarantined
+                    .fetch_add(outcome.quarantined, Relaxed);
+            }
         }
         let elapsed = started.elapsed();
         self.counters.persist.record(elapsed);
@@ -2118,5 +2148,103 @@ mod tests {
         assert_eq!(metrics.batches, 0);
         assert_eq!(sink.stage_calls.load(SeqCst), 0);
         pipeline.shutdown().await.unwrap();
+    }
+
+    /// stage 在第 N 次调用时失败，其余透传：用于验证跨批 stage 中途放弃的 pending 记账。
+    struct FailStageAtSink {
+        inner: CaptureSink,
+        fail_at: u64,
+        stage_calls: AtomicU64,
+    }
+
+    impl FailStageAtSink {
+        fn new(fail_at: u64) -> Self {
+            Self {
+                inner: CaptureSink::new(),
+                fail_at,
+                stage_calls: AtomicU64::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BatchEventSink for FailStageAtSink {
+        async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
+            let call = self.stage_calls.fetch_add(1, SeqCst) + 1;
+            if call == self.fail_at {
+                return Err(AEGIRNError::Database("wal unavailable".to_string()));
+            }
+            self.inner.stage(events).await
+        }
+
+        async fn commit(
+            &self,
+            staged: &StagedBatch,
+            events: &[UnifiedEvent],
+        ) -> AEGIRNResult<BatchPersistOutcome> {
+            self.inner.commit(staged, events).await
+        }
+
+        fn name(&self) -> &'static str {
+            "fail-stage-at-sink"
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_retries_are_bounded_and_record_pending_on_exhaustion() {
+        let sink = Arc::new(TestSink::new(0, u64::MAX));
+        let mut scheduler = overflow_scheduler(sink.clone(), 8, 0, Vec::new());
+        scheduler.persist_batch(vec![pending_source(1)]).await;
+
+        // commit 永久失败：必须有限次尝试后退出，不无限重试。
+        assert_eq!(
+            sink.commit_calls.load(SeqCst),
+            MAX_COMMIT_ATTEMPTS as u64,
+            "commit retries must be bounded"
+        );
+        let metrics = scheduler.counters.snapshot(&[], true);
+        assert_eq!(metrics.persist_failures, MAX_COMMIT_ATTEMPTS as u64);
+        assert_eq!(
+            metrics.pending_batches, 1,
+            "abandoned batch must be counted as pending"
+        );
+        assert_eq!(metrics.events_persisted, 0);
+    }
+
+    #[tokio::test]
+    async fn commit_stops_retrying_on_shutdown_signal() {
+        let sink = Arc::new(TestSink::new(0, u64::MAX));
+        let mut scheduler = overflow_scheduler(sink.clone(), 8, 0, Vec::new());
+        // 关闭信号已在首次 commit 失败前到达：失败后应立即放弃，不再重试。
+        scheduler.close.send_replace(true);
+        scheduler.persist_batch(vec![pending_source(1)]).await;
+
+        assert_eq!(
+            sink.commit_calls.load(SeqCst),
+            1,
+            "close signal must stop commit retries after the first failure"
+        );
+        let metrics = scheduler.counters.snapshot(&[], true);
+        assert_eq!(metrics.persist_failures, 1);
+        assert_eq!(metrics.pending_batches, 1);
+    }
+
+    #[tokio::test]
+    async fn aborted_cross_batch_stage_counts_staged_batches_as_pending() {
+        let sink = Arc::new(FailStageAtSink::new(2));
+        let mut scheduler = overflow_scheduler(sink.clone(), 2, 0, Vec::new());
+        // batch_size=2、告警预算=0 → chunk_size=4；9 条源事件切成 3 批，
+        // 第 2 批 stage 时遇关闭信号而放弃。
+        scheduler.close.send_replace(true);
+        let batch: Vec<_> = (1..=9).map(pending_source).collect();
+        scheduler.persist_batch(batch).await;
+
+        let metrics = scheduler.counters.snapshot(&[], true);
+        // 第 1 批已 stage 未 commit + 第 2 批 stage 失败 = 2 个 pending。
+        assert_eq!(
+            metrics.pending_batches, 2,
+            "staged-but-uncommitted batches must be counted alongside the failed stage"
+        );
+        assert_eq!(sink.inner.committed_count(), 0, "no batch reached commit");
     }
 }
