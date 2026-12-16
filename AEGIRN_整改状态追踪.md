@@ -1,11 +1,11 @@
 # AEGIRN 整改状态追踪（依据《AEGIRN_实施前最终技术复核》）
 
-- 代码基线：`950471d`（2026-12-16 下午三轮整改基线：遗留 F7/G5/N5 提交 `7a90ee9`；R3-7 `3b511de`、R3-12 `61b56ce`、G2 `df9c2f9`；R5-6 `72bdee0`、F2 `c44c157`、G7 `964ce91`；R5-6 稳定连接 ID 增强 `f7cfb8b`。前序基线 `9446d59`/`ef19d58` 等，见顶部清理记录）。
+- 代码基线：`43c8cfd`（2026-12-16 整改基线。下午批次：遗留 F7/G5/N5 提交 `7a90ee9`；R3-7 `3b511de`、R3-12 `61b56ce`、G2 `df9c2f9`；R5-6 `72bdee0`、F2 `c44c157`、G7 `964ce91`；R5-6 稳定连接 ID 增强 `f7cfb8b`。晚间批次：G7 门禁边界自测 `a77fcb3`、R2-5 WAL 测量补强 `120a577`、G5 运行账本核实 `01f9537`、N5 路径缓存指标 `663063e`。前序基线 `9446d59`/`ef19d58` 等，见顶部清理记录）。
 - 已完成清理（原编号）：B3、B4、R1-1、R1-2、R3-2、R3-3、R3-4、R3-5、R3-6、R3-8、R3-9、R3-10、R3-13、R3-15、R4-3、R4-6、R5-2、R5-5、F3、F5、F6、G1、N1、N2、N3、N4、N9、N10、N11、N12、F7、G5、N5、R3-7、R3-12、R5-6、F2、G7。这些条目已彻底完成并通过测试/验收，按要求从本追踪文档移除；原有未完成、部分修复、待现场验证与不适用条目保留。
 - 工作区备注（2026-12-16 20:05 更新）：Git 工作区干净，无未提交修改。`backend/config.json` 的容量/采集参数（`maintenance.enabled=false`、`capacity_interval_sec=30`、file_collector `bridge_capacity=32768`/`path_cache_capacity=65536`/`path_cache_ttl_sec=300`）已随 `73eebec` 提交，但需下次服务重启方可实际生效。
 - 状态取值限定：**部分修复** / **不适用-拟议设计** / **待现场验证** / **未处理**（彻底完成的「已修复/已完成」条目已从本文档清理）。
 - 验收基准更新（2026-12-16 15:0x）：服务 RUNNING（PID 21544），运行二进制 SHA256 `71E9BF9E…2A0090`，迁移 1–8，capacity-monitor 观测正常运行（maintenance.enabled=false 下 used_bytes 持续刷新）。
-- 仓库现状（2026-12-16 20:05）：迁移脚本 0001–0009（`0009_evidence_pin_allocator` 已入库，生产库仍为 1–8，**0009 需现场审批后执行**，见 `docs/measurement/r3-12-0009-migration-review.md`）；新增证据文档 `docs/measurement/g2-longrun-stability.md`（G2 现场验收缺口）与发布门禁 `scripts/release-gate.ps1` + `docs/release-gate.md`（R1/R7/R6 联合发布，需部署机验证）；R5-6 排除策略与稳定 `conn_id`（会话纪元+generation）已入库，内核 connid 复用行为待真机观察。
+- 仓库现状（2026-12-16 20:18）：迁移脚本 0001–0009（`0009_evidence_pin_allocator` 已入库，生产库仍为 1–8，**0009 需现场审批后执行**，见 `docs/measurement/r3-12-0009-migration-review.md`）；证据文档 `docs/measurement/g2-longrun-stability.md`（G2 现场验收缺口）、`docs/measurement/r2-5-wal-quota.md`（§4–§6 边界语义）；发布门禁 `scripts/release-gate.ps1` + `docs/release-gate.md`（selftest 18 用例全过，GATE-01/02/03 与服务探测需部署机）；R5-6 排除策略与稳定 `conn_id`（会话纪元+generation）已入库，内核 connid 复用行为待真机观察。G5 运行账本恒等式已核实闭合、`metrics.run_ledger` 发布真实累计值；**已登记跨 crate 接线缺口**：ETW EventsLost 未接入账本（bootstrap 持有 collector 句柄可接）、保护丢弃 CapacityGuard 与平衡恒等式未实现；N5 已修复同时间戳覆盖误淘汰与双缺失虚增 insertion 两缺陷，真实 ETW 负载下命中率/淘汰率基线待现场采集。
 
 ## 一、§2 容量与增长口径（B1–B4）
 
