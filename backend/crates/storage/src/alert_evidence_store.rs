@@ -406,13 +406,15 @@ pub async fn gc_unreferenced_pins(
 /// 证据字典/引用/反向索引/状态/分配器的对账报告。
 ///
 /// 只读检查，不做任何静默修正或删除；调用方（Retention/运维）据 `blocks_deletion()`
-/// 决定是否暂停危险删除。
+/// 决定是否暂停危险删除。有界扫描截断时未扫描部分无法证明引用完整，
+/// `blocks_deletion()` 同样返回 true。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct EvidenceReconcileReport {
     pub map_rows: u64,
     pub ref_bundles: u64,
     pub index_rows: u64,
     pub scanned_bundles: u64,
+    /// 引用束扫描被上限截断。
     pub scan_truncated: bool,
     /// 字典条目缺少 `evidence_pin_state` 行。
     pub missing_pin_states: u64,
@@ -465,8 +467,13 @@ pub struct EvidenceReconcileReport {
 impl EvidenceReconcileReport {
     /// 是否存在结构性不一致：此时必须阻止证据/事件清理与 GC，
     /// 而不是静默修正或继续删除。
+    ///
+    /// 有界扫描被截断（`scan_truncated` / `alert_scan_truncated`）时，无法证明
+    /// 未扫描部分没有遗漏告警证据引用，同样必须阻断删除，避免误删证据引用。
     pub fn blocks_deletion(&self) -> bool {
-        self.corrupt_bundles > 0
+        self.scan_truncated
+            || self.alert_scan_truncated
+            || self.corrupt_bundles > 0
             || self.dangling_ref_pins > 0
             || self.orphan_index_map > 0
             || self.orphan_index_alert > 0
@@ -500,7 +507,8 @@ impl EvidenceReconcileReport {
 /// 全量/有界只读对账：检查缺失引用、孤儿记录、计数不一致与不可恢复的缺失证据。
 ///
 /// `max_bundles` 限制扫描的引用束数量（`usize::MAX` 表示全量）；被截断时
-/// `scan_truncated=true`，未扫描部分的逐告警反向索引比对不参与结论。
+/// `scan_truncated=true`（告警快照截断时为 `alert_scan_truncated=true`），
+/// 未扫描部分的逐告警反向索引比对不参与结论，因此报告会阻断删除。
 pub async fn reconcile_evidence_integrity(
     pool: &SqlitePool,
     max_bundles: usize,
@@ -780,6 +788,22 @@ mod tests {
     use aegirn_app_common::DeviceId;
     use aegirn_event_model::{EventType, Severity, UnifiedEvent};
     use chrono::Utc;
+
+    #[test]
+    fn bounded_scan_truncation_blocks_deletion() {
+        assert!(
+            !EvidenceReconcileReport::default().blocks_deletion(),
+            "默认报告不阻断删除"
+        );
+
+        let mut report = EvidenceReconcileReport::default();
+        report.scan_truncated = true;
+        assert!(report.blocks_deletion(), "引用束扫描截断必须阻断删除");
+
+        let mut report = EvidenceReconcileReport::default();
+        report.alert_scan_truncated = true;
+        assert!(report.blocks_deletion(), "告警快照扫描截断必须阻断删除");
+    }
 
     #[tokio::test]
     async fn dictionary_store_keeps_both_directions_and_cascade() {
