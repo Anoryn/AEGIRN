@@ -5,7 +5,7 @@
 //! 阻断以独立命名规则落地（前缀 `AEGIRN`），解除阻断时按规则名移除，
 //! 不触碰用户或其他软件创建的规则。
 
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -51,7 +51,8 @@ fn default_rule_name(process_path: &str) -> String {
 ///
 /// 为指定进程添加出站 Block 规则。同名规则已存在时先移除再添加（幂等）。
 pub async fn block_handler(
-    State(_state): State<crate::AppState>,
+    State(state): State<crate::AppState>,
+    Extension(request_id): Extension<crate::audit::RequestId>,
     Json(request): Json<BlockRequest>,
 ) -> Response {
     if request.process_path.trim().is_empty() {
@@ -68,17 +69,30 @@ pub async fn block_handler(
         .rule_name
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| default_rule_name(&request.process_path));
+    let target = format!("{}|{}", request.process_path.trim(), rule_name);
+    let action = "firewall.block";
+    if let Err(failure) = crate::audit::begin(&state, &request_id.0, action, &target).await {
+        return failure.into_response();
+    }
     match block_process_network(&request.process_path, &rule_name) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(ResponseActionResult {
-                ok: true,
-                rule_name,
-            }),
-        )
-            .into_response(),
+        Ok(()) => {
+            if let Err(failure) =
+                crate::audit::finish(&state, &request_id.0, action, &target, "success").await
+            {
+                return failure.into_response();
+            }
+            (
+                StatusCode::OK,
+                Json(ResponseActionResult {
+                    ok: true,
+                    rule_name,
+                }),
+            )
+                .into_response()
+        }
         Err(error) => {
             tracing::warn!(rule = %rule_name, path = %request.process_path, %error, "firewall block failed");
+            crate::audit::finish_failure(&state, &request_id.0, action, &target, "failed").await;
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ResponseActionResult {
@@ -95,20 +109,34 @@ pub async fn block_handler(
 ///
 /// 按规则名移除先前添加的防火墙阻断规则。
 pub async fn unblock_handler(
-    State(_state): State<crate::AppState>,
+    State(state): State<crate::AppState>,
+    Extension(request_id): Extension<crate::audit::RequestId>,
     Json(request): Json<UnblockRequest>,
 ) -> Response {
+    let target = request.rule_name.clone();
+    let action = "firewall.unblock";
+    if let Err(failure) = crate::audit::begin(&state, &request_id.0, action, &target).await {
+        return failure.into_response();
+    }
     match unblock_process_network(&request.rule_name) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(ResponseActionResult {
-                ok: true,
-                rule_name: request.rule_name,
-            }),
-        )
-            .into_response(),
+        Ok(()) => {
+            if let Err(failure) =
+                crate::audit::finish(&state, &request_id.0, action, &target, "success").await
+            {
+                return failure.into_response();
+            }
+            (
+                StatusCode::OK,
+                Json(ResponseActionResult {
+                    ok: true,
+                    rule_name: request.rule_name,
+                }),
+            )
+                .into_response()
+        }
         Err(error) => {
             tracing::warn!(rule = %request.rule_name, %error, "firewall unblock failed");
+            crate::audit::finish_failure(&state, &request_id.0, action, &target, "failed").await;
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ResponseActionResult {

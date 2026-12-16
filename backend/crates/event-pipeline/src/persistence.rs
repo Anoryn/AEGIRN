@@ -342,8 +342,14 @@ struct PendingEvent {
     received_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct DropNotice {
+    count: u64,
+    detail: String,
+}
+
 /// 统一持久化调度器。
-pub struct PersistenceScheduler {
+pub(crate) struct PersistenceScheduler {
     readers: Vec<LaneReader>,
     config: SchedulerConfig,
     preprocessor: Arc<dyn EventPreprocessor>,
@@ -438,8 +444,13 @@ impl PersistenceScheduler {
     /// `capacity` 是本批事件总数的硬上限（`batch_size` + 告警预算），三个来源共享：
     /// 先补发上一批暂存，再直接把到期告警放入本批，放不下的进入暂存队列
     /// （队列上限为批大小，队列也满时计数丢弃 —— 有界降级，可观测）。
-    fn collect_aggregated_alerts(&mut self, events: &mut Vec<UnifiedEvent>, capacity: usize) {
+    fn collect_aggregated_alerts(
+        &mut self,
+        events: &mut Vec<UnifiedEvent>,
+        capacity: usize,
+    ) -> Vec<DropNotice> {
         let queue_cap = self.config.batch_size;
+        let mut notices: Vec<DropNotice> = Vec::new();
         while events.len() < capacity {
             let Some(alert) = self.deferred_alerts.pop_front() else {
                 break;
@@ -464,9 +475,20 @@ impl PersistenceScheduler {
                 self.deferred_alerts.push_back(alert);
             } else {
                 self.counters.alerts_dropped.fetch_add(1, Relaxed);
-                warn!("aggregated alert deferred queue is full; alert dropped");
+                // 不再仅记日志静默丢弃：返回丢弃通知，由 persist_batch 写耐久记录。
+                if let Some(notice) = notices.first_mut() {
+                    notice.count += 1;
+                } else {
+                    notices.push(DropNotice {
+                        count: 1,
+                        detail: format!(
+                            "aggregated alert deferred queue full (capacity={queue_cap})"
+                        ),
+                    });
+                }
             }
         }
+        notices
     }
 
     async fn run(&mut self, mut close: watch::Receiver<bool>) {
@@ -667,7 +689,25 @@ impl PersistenceScheduler {
         let (detection_budget, behavior_budget) = self.alert_budget();
         let detection_limit = self.config.batch_size.saturating_add(detection_budget);
         let hard_limit = detection_limit.saturating_add(behavior_budget);
-        self.collect_aggregated_alerts(&mut events, hard_limit);
+        let drop_notices = self.collect_aggregated_alerts(&mut events, hard_limit);
+        for notice in drop_notices {
+            if let Err(error) = self
+                .sink
+                .record_drop(
+                    "persistence.deferred_alerts",
+                    "queue_full",
+                    notice.count,
+                    &notice.detail,
+                )
+                .await
+            {
+                error!(
+                    count = notice.count,
+                    %error,
+                    "durable drop record failed for deferred alert drop"
+                );
+            }
+        }
         if events.is_empty() {
             return;
         }

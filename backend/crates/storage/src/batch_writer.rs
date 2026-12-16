@@ -6,6 +6,7 @@
 #![allow(non_snake_case)]
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,8 +17,9 @@ use sqlx::{Sqlite, Transaction};
 use tracing::{debug, warn};
 use aegirn_app_common::metrics::{LatencyHistogram, LatencySnapshot};
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
-use aegirn_event_model::{EventType, ProcessPayload, UnifiedEvent};
+use aegirn_event_model::{EventType, ProcessPayload, Severity, UnifiedEvent};
 
+use crate::alert_evidence_store::{persist_alert_references, AlertReferenceBatch};
 use crate::database::Database;
 use crate::evidence_pins::EvidencePinSet;
 use crate::repositories::ProcessRepository;
@@ -79,6 +81,12 @@ pub struct BatchWriteResult {
     pub dropped_by_capacity: u64,
     /// 命中信任名单被抑制的告警数。
     pub suppressed_by_trust: u64,
+    /// 持久化层冷却抑制的低/中危重复告警数。
+    pub suppressed_by_alert_cooldown: u64,
+    /// 因旧版本/已删除墓碑被抑制的告警数。
+    pub suppressed_stale: u64,
+    /// 同版本不同内容被隔离并记录的告警数。
+    pub version_conflicts: u64,
 }
 
 /// 批量写入器。
@@ -91,16 +99,125 @@ pub struct BatchWriter {
     /// Protect 态容量告警限流状态：持续保护下每 [`CAPACITY_LOG_INTERVAL`]
     /// 最多一条 WARN，聚合期间累计丢弃量，避免逐批刷屏。
     capacity_log: Mutex<CapacityLogState>,
+    /// 低/中危告警的持久化冷却状态（规则 + 主体）。
+    alert_cooldown: Mutex<AlertCooldownState>,
 }
 
 /// 容量保护 WARN 的最小间隔。
 const CAPACITY_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// 新写入告警在 `source_event_ids` 中保留的引用上限。
+///
+/// 依据：证据完整性核对本身以 64 条为上限（`MAX_REFS_PER_ALERT`），
+/// 聚合器默认上限为 32。超过该值的引用仍完整写入字典化引用存储，
+/// 仅压缩告警载荷中的副本，并在载荷中显式记录原始总数与截断事实。
+pub const MAX_PERSISTED_ALERT_REFERENCES: usize = 64;
+
+/// 将超限的告警证据引用压缩到有界载荷，并返回需要完整持久化的引用集合。
+///
+/// 该函数只影响**新写入**的事件；历史数据不会被重写。完整引用写入
+/// `alert_evidence_store`，载荷保留前 `MAX_PERSISTED_ALERT_REFERENCES` 条并显式
+/// 标注总数与截断状态，避免「告警留下、证据被丢弃」或把截断伪装成完整。
+fn compact_alert_payloads(
+    events: &[UnifiedEvent],
+) -> (Cow<'_, [UnifiedEvent]>, Vec<AlertReferenceBatch>) {
+    let mut compacted: Option<Vec<UnifiedEvent>> = None;
+    let mut reference_batches = Vec::new();
+
+    for (index, event) in events.iter().enumerate() {
+        if event.event_type != EventType::Alert {
+            continue;
+        }
+        let Some(ids) = event
+            .payload
+            .get("source_event_ids")
+            .and_then(|value| value.as_array())
+        else {
+            continue;
+        };
+        if event.payload.as_object().is_none() {
+            continue;
+        }
+
+        let mut unique = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for value in ids {
+            let Some(text) = value.as_str() else { continue };
+            let id = text.trim().to_ascii_lowercase();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            unique.push(id);
+        }
+        if unique.len() <= MAX_PERSISTED_ALERT_REFERENCES {
+            // 未超限的载荷保持原样，但引用仍需进入字典与反向索引，
+            // 否则保留期清理无法识别被告警保护的证据。
+            reference_batches.push(AlertReferenceBatch {
+                alert_id: event.event_id.to_string(),
+                alert_time: event.event_time,
+                evidence_ids: unique,
+            });
+            continue;
+        }
+
+        let mut replaced = event.clone();
+        let object = replaced
+            .payload
+            .as_object_mut()
+            .expect("alert payload object checked above");
+        object.insert(
+            "source_event_ids".to_string(),
+            serde_json::Value::Array(
+                unique
+                    .iter()
+                    .take(MAX_PERSISTED_ALERT_REFERENCES)
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+        object.insert(
+            "source_event_ids_total".to_string(),
+            serde_json::Value::from(unique.len()),
+        );
+        object.insert(
+            "source_event_ids_truncated".to_string(),
+            serde_json::Value::Bool(true),
+        );
+
+        if compacted.is_none() {
+            compacted = Some(events.to_vec());
+        }
+        compacted.as_mut().expect("compacted vector initialized")[index] = replaced;
+        reference_batches.push(AlertReferenceBatch {
+            alert_id: event.event_id.to_string(),
+            alert_time: event.event_time,
+            evidence_ids: unique,
+        });
+    }
+
+    let events = match compacted {
+        Some(owned) => Cow::Owned(owned),
+        None => Cow::Borrowed(events),
+    };
+    (events, reference_batches)
+}
 
 #[derive(Default)]
 struct CapacityLogState {
     last_log_at: Option<Instant>,
     dropped_since_log: u64,
     batches_since_log: u64,
+}
+
+/// 持久化层告警冷却间隔。检测仍逐条运行，只抑制低/中危重复告警的落库。
+const ALERT_PERSIST_COOLDOWN_SECS: i64 = 180;
+/// 冷却键硬上限；达到后整表清空，避免无界增长。
+const MAX_ALERT_COOLDOWN_KEYS: usize = 4096;
+
+#[derive(Default)]
+struct AlertCooldownState {
+    last_seen: HashMap<String, (DateTime<Utc>, uuid::Uuid)>,
 }
 
 /// 将进程事件投影到 `process_instance`：启动写入、退出按 instance_id 幂等更新。
@@ -172,6 +289,7 @@ struct BatchOperations {
     failed_events: AtomicU64,
     retries: AtomicU64,
     dropped_by_capacity: AtomicU64,
+    alert_cooldown_suppressed: AtomicU64,
     last_success: AtomicI64,
     last_failure: AtomicI64,
     write_latency: LatencyHistogram,
@@ -185,6 +303,8 @@ pub struct BatchMetrics {
     pub duplicate_rows: u64,
     /// 容量保护丢弃的普通事件数。
     pub dropped_by_capacity: u64,
+    /// 持久化层冷却抑制的低/中危重复告警数。
+    pub alert_cooldown_suppressed: u64,
     pub batches_submitted: u64,
     pub batches_succeeded: u64,
     pub batches_failed: u64,
@@ -204,6 +324,7 @@ impl BatchWriter {
             capacity_guard: None,
             evidence_pins: None,
             capacity_log: Mutex::new(CapacityLogState::default()),
+            alert_cooldown: Mutex::new(AlertCooldownState::default()),
         })
     }
 
@@ -222,6 +343,48 @@ impl BatchWriter {
     /// 连接池健康检查。
     pub async fn health_check(db: &Database) -> AEGIRNResult<()> {
         db.health_check().await
+    }
+
+    /// 持久化层告警冷却：只抑制低/中危、非聚合摘要的重复告警。
+    ///
+    /// 检测、关联、证据固定均在调用本函数之前完成，因此该冷却不降低检测能力；
+    /// 高危与聚合器产出的摘要告警一律保留，避免丢掉升级信号。
+    fn apply_alert_cooldown(&self, events: Vec<UnifiedEvent>) -> (Vec<UnifiedEvent>, u64) {
+        let mut state = self.alert_cooldown.lock().expect("alert cooldown lock");
+        let now = Utc::now();
+        let window = chrono::Duration::seconds(ALERT_PERSIST_COOLDOWN_SECS);
+        state.last_seen.retain(|_, (seen, _)| now - *seen < window);
+        if state.last_seen.len() >= MAX_ALERT_COOLDOWN_KEYS {
+            state.last_seen.clear();
+        }
+
+        let mut kept = Vec::with_capacity(events.len());
+        let mut suppressed = 0u64;
+        for event in events {
+            let should_check = event.event_type == EventType::Alert
+                && event.severity < Severity::High
+                && event.payload.get("aggregation").is_none();
+            if should_check {
+                if let Some(rule_id) = event.payload.get("rule_id").and_then(|value| value.as_str()) {
+                    let subject = event
+                        .process_instance_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| event.device_id.to_string());
+                    let key = format!("{rule_id}|{subject}");
+                    if let Some((seen, seen_id)) = state.last_seen.get(&key) {
+                        if now - *seen < window && *seen_id != event.event_id {
+                            suppressed += 1;
+                            continue;
+                        }
+                    }
+                    state
+                        .last_seen
+                        .insert(key, (now, event.event_id));
+                }
+            }
+            kept.push(event);
+        }
+        (kept, suppressed)
     }
 
     /// 写入前准入：固定告警证据，并在 Protect 态下按优先级过滤。
@@ -299,6 +462,7 @@ impl BatchWriter {
             event_retry: ops.retries.load(Relaxed),
             duplicate_rows: ops.duplicates.load(Relaxed),
             dropped_by_capacity: ops.dropped_by_capacity.load(Relaxed),
+            alert_cooldown_suppressed: ops.alert_cooldown_suppressed.load(Relaxed),
             batches_submitted: submitted,
             batches_succeeded: succeeded,
             batches_failed: failed,
@@ -348,15 +512,32 @@ impl BatchWriter {
         } else {
             (events.to_vec(), 0)
         };
-        let events = trusted_filtered.as_slice();
+        // 持久化冷却：检测已完成，这里只减少重复低/中危告警的落库量。
+        let (cooldown_filtered, suppressed_by_alert_cooldown) =
+            self.apply_alert_cooldown(trusted_filtered);
+        if suppressed_by_alert_cooldown > 0 {
+            self.operations
+                .alert_cooldown_suppressed
+                .fetch_add(suppressed_by_alert_cooldown, Relaxed);
+        }
+        let events = cooldown_filtered.as_slice();
 
         // 证据固定与容量准入：告警引用的原始事件先登记，再进入准入 —— 否则同批到达的
         // 证据会被 Protect 先丢掉，形成「告警留下了、证据不见了」的悬空引用。
-        let (events, capacity_dropped) = self.screen(events);
-        let events = events.as_ref();
-        if events.is_empty() {
-            // 整批被保护丢弃：不视为失败，采集聚合会记为已处理。
+        let (screened, capacity_dropped) = self.screen(events);
+        let screened = screened.as_ref();
+        if screened.is_empty() {
+            // 整批被保护丢弃：丢弃事实必须先耐久记录，记录失败则明确返回错误，
+            // 不得以 Ok 静默丢弃。
             if capacity_dropped > 0 {
+                record_drop_durable(
+                    db,
+                    "batch_writer.protect",
+                    "capacity_protect",
+                    capacity_dropped as u64,
+                    "entire batch dropped by capacity protection",
+                )
+                .await?;
                 self.operations
                     .dropped_by_capacity
                     .fetch_add(capacity_dropped as u64, Relaxed);
@@ -364,13 +545,21 @@ impl BatchWriter {
             return Ok(BatchWriteResult {
                 dropped_by_capacity: capacity_dropped as u64,
                 suppressed_by_trust,
+                suppressed_by_alert_cooldown,
                 ..BatchWriteResult::default()
             });
         }
 
+        // 告警载荷压缩只影响新写入：超限的完整证据 ID 仍逐条写入 alert_evidence_ref，
+        // 载荷仅保留前 64 条并显式记录总数/截断标志。检测在落库前已完成，
+        // 因此该压缩不参与、也不改变任何检测判定。
+        let (compacted, alert_refs) = compact_alert_payloads(screened);
+        let events = compacted.as_ref();
+
         let mut result = BatchWriteResult::default();
         result.dropped_by_capacity = capacity_dropped as u64;
         result.suppressed_by_trust = suppressed_by_trust;
+        result.suppressed_by_alert_cooldown = suppressed_by_alert_cooldown;
         if capacity_dropped > 0 {
             self.operations
                 .dropped_by_capacity
@@ -389,10 +578,15 @@ impl BatchWriter {
         }
 
         loop {
-            match self.write_once(db, events).await {
-                Ok((inserted, duplicates)) => {
+            match self
+                .write_once(db, events, &alert_refs, capacity_dropped as u64)
+                .await
+            {
+                Ok((inserted, duplicates, stale, conflicts)) => {
                     result.inserted = inserted;
                     result.duplicates = duplicates;
+                    result.suppressed_stale = stale;
+                    result.version_conflicts = conflicts;
                     result.retries = attempt;
                     ops.persisted.fetch_add(inserted, Relaxed);
                     ops.duplicates.fetch_add(duplicates, Relaxed);
@@ -424,10 +618,15 @@ impl BatchWriter {
         }
     }
 
-    async fn write_once(&self, db: &Database, events: &[UnifiedEvent]) -> AEGIRNResult<(u64, u64)>
-    {
+    async fn write_once(
+        &self,
+        db: &Database,
+        events: &[UnifiedEvent],
+        alert_refs: &[AlertReferenceBatch],
+        capacity_dropped: u64,
+    ) -> AEGIRNResult<(u64, u64, u64, u64)> {
         match db.inner() {
-            crate::dialect::DbInner::Sqlite(pool) => Self::write_once__impl_sqlite(self, db, pool, crate::dialect::Dialect::SQLITE, events).await,
+            crate::dialect::DbInner::Sqlite(pool) => Self::write_once__impl_sqlite(self, db, pool, crate::dialect::Dialect::SQLITE, events, alert_refs, capacity_dropped).await,
         }
     }
 
@@ -437,35 +636,61 @@ impl BatchWriter {
         _pool: &sqlx::SqlitePool,
         dialect: crate::dialect::Dialect,
         events: &[UnifiedEvent],
-    ) -> AEGIRNResult<(u64, u64)>
+        alert_refs: &[AlertReferenceBatch],
+        capacity_dropped: u64,
+    ) -> AEGIRNResult<(u64, u64, u64, u64)>
     
     {
         let mut tx: Transaction<'_, Sqlite> = db.begin_sqlite().await?;
 
-        // INSERT IGNORE：主键冲突时跳过（幂等），rows_affected 精确等于新增行数。
-        let mut builder: crate::dialect::DialectQueryBuilder<Sqlite> = crate::dialect::DialectQueryBuilder::<Sqlite>::new(dialect, 
-            "INSERT IGNORE INTO security_event (event_id, device_id, event_type, event_time, ingest_time, source, process_instance_id, severity, correlation_id, schema_version, payload, dedup_key) ",
-        );
-        builder.push_values(events, |mut b, event| {
-            b.push_bind(event.event_id.to_string())
-                .push_bind(event.device_id.to_string())
-                .push_bind(event.event_type.as_str())
-                .push_bind(event.event_time)
-                .push_bind(event.ingest_time)
-                .push_bind(event.source.clone())
-                .push_bind(event.process_instance_id.map(|v| v.to_string()))
-                .push_bind(event.severity as i8)
-                .push_bind(event.correlation_id.map(|v| v.to_string()))
-                .push_bind(event.schema_version as i16)
-                .push_bind(event.payload.clone())
-                .push_bind(event.dedup_key.clone());
-        });
-        let query = builder.build_query();
-        let affected = query
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AEGIRNError::Database(format!("batch insert failed: {}", e)))?
-            .rows_affected();
+        // 告警业务版本门：旧版本、删除墓碑与同版本异内容不得覆盖当前状态。
+        let screen = crate::alert_version::screen_alert_versions(&mut tx, events, alert_refs).await?;
+        let accepted = screen.events.as_slice();
+
+        let affected = if accepted.is_empty() {
+            0
+        } else {
+            // INSERT IGNORE：主键冲突时跳过（幂等），rows_affected 精确等于新增行数。
+            let mut builder: crate::dialect::DialectQueryBuilder<Sqlite> = crate::dialect::DialectQueryBuilder::<Sqlite>::new(dialect, 
+                "INSERT IGNORE INTO security_event (event_id, device_id, event_type, event_time, ingest_time, source, process_instance_id, severity, correlation_id, schema_version, payload, dedup_key) ",
+            );
+            builder.push_values(accepted, |mut b, event| {
+                b.push_bind(event.event_id.to_string())
+                    .push_bind(event.device_id.to_string())
+                    .push_bind(event.event_type.as_str())
+                    .push_bind(event.event_time)
+                    .push_bind(event.ingest_time)
+                    .push_bind(event.source.clone())
+                    .push_bind(event.process_instance_id.map(|v| v.to_string()))
+                    .push_bind(event.severity as i8)
+                    .push_bind(event.correlation_id.map(|v| v.to_string()))
+                    .push_bind(event.schema_version as i16)
+                    .push_bind(event.payload.clone())
+                    .push_bind(event.dedup_key.clone());
+            });
+            let query = builder.build_query();
+            query
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AEGIRNError::Database(format!("batch insert failed: {}", e)))?
+                .rows_affected()
+        };
+
+        // 载荷中的 ID 已被压缩，完整证据集在此写入字典化引用存储；
+        // 与主事件同事务提交，避免「载荷截断后引用丢失」。
+        if !screen.references.is_empty() {
+            persist_alert_references(&mut tx, &screen.references).await?;
+        }
+        if capacity_dropped > 0 {
+            record_drop_tx(
+                &mut tx,
+                "batch_writer.protect",
+                "capacity_protect",
+                capacity_dropped,
+                "partial batch dropped by capacity protection",
+            )
+            .await?;
+        }
 
         tx.commit()
             .await
@@ -473,14 +698,68 @@ impl BatchWriter {
 
         // INSERT IGNORE 下 rows_affected = 实际插入行数；
         // 差值即为被幂等跳过的重复事件数。
-        let duplicates = events.len() as u64 - affected;
+        let duplicates = accepted.len() as u64 - affected + screen.duplicates;
         debug!(
             inserted = affected,
             duplicates = duplicates,
+            stale = screen.stale_suppressed,
+            conflicts = screen.conflicts,
             "batch committed"
         );
-        Ok((affected, duplicates))
+        Ok((
+            affected,
+            duplicates,
+            screen.stale_suppressed,
+            screen.conflicts,
+        ))
     }
+}
+
+async fn record_drop_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    source: &str,
+    reason: &str,
+    count: u64,
+    detail: &str,
+) -> AEGIRNResult<()> {
+    let now = crate::alert_version::now_text();
+    sqlx::query(
+        "INSERT INTO drop_record(recorded_at, source, reason, count, detail) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(now)
+    .bind(source)
+    .bind(reason)
+    .bind(count as i64)
+    .bind(detail)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|e| AEGIRNError::Database(format!("drop record write failed: {e}")))
+}
+
+/// 写入耐久丢弃记录（供流水线队列丢弃等路径使用）。
+pub async fn record_drop(
+    db: &Database,
+    source: &str,
+    reason: &str,
+    count: u64,
+    detail: &str,
+) -> AEGIRNResult<()> {
+    record_drop_durable(db, source, reason, count, detail).await
+}
+
+async fn record_drop_durable(
+    db: &Database,
+    source: &str,
+    reason: &str,
+    count: u64,
+    detail: &str,
+) -> AEGIRNResult<()> {
+    let mut tx = db.begin_sqlite().await?;
+    record_drop_tx(&mut tx, source, reason, count, detail).await?;
+    tx.commit()
+        .await
+        .map_err(|e| AEGIRNError::Database(format!("drop record commit failed: {e}")))
 }
 
 impl BatchOperations {
@@ -648,5 +927,230 @@ mod tests {
         assert_eq!(dropped, 0);
         assert_eq!(kept.len(), 3);
         let _ = pin_alert_evidence(&batch, &pins);
+    }
+
+    #[tokio::test]
+    async fn oversized_alert_payload_keeps_full_references_in_index() {
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("events.db")).await;
+        let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
+        let ids: Vec<String> = (0..70).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        let alert = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Alert,
+            Utc::now(),
+            "compact-test",
+            Severity::Medium,
+            serde_json::json!({
+                "rule_id": "net.high_conn_rate",
+                "source_event_ids": ids,
+            }),
+        );
+        let expected_refs = alert.payload["source_event_ids"].as_array().unwrap().len();
+        let alert_id = alert.event_id.to_string();
+        writer.write_batch(&db, &[alert.clone()]).await.unwrap();
+
+        let stored: serde_json::Value = sqlx::query_scalar(
+            "SELECT payload FROM security_event WHERE event_id = ?",
+        )
+        .bind(&alert_id)
+        .fetch_one(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        assert_eq!(
+            stored["source_event_ids"].as_array().unwrap().len(),
+            MAX_PERSISTED_ALERT_REFERENCES
+        );
+        assert_eq!(stored["source_event_ids_total"], expected_refs);
+        assert_eq!(stored["source_event_ids_truncated"], true);
+
+        let refs = crate::alert_evidence_store::alert_evidence_ids(&db, &alert_id)
+            .await
+            .unwrap();
+        assert_eq!(refs.len(), expected_refs, "完整证据引用不得因载荷压缩丢失");
+        let reverse = crate::alert_evidence_store::alerts_for_evidence(&db, &refs[0])
+            .await
+            .unwrap();
+        assert_eq!(reverse, vec![alert_id.clone()]);
+
+        // 重放同一事件必须幂等：字典化引用不产生重复行。
+        writer.write_batch(&db, &[alert]).await.unwrap();
+        let refs_after_replay = crate::alert_evidence_store::alert_evidence_ids(&db, &alert_id)
+            .await
+            .unwrap();
+        assert_eq!(refs_after_replay, refs);
+        db.close().await;
+    }
+
+    fn versioned_alert(
+        alert_id: uuid::Uuid,
+        at: DateTime<Utc>,
+        version: i64,
+        evidence: &str,
+        reason: &str,
+    ) -> UnifiedEvent {
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
+        let mut event = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Alert,
+            at,
+            "version-test",
+            Severity::High,
+            serde_json::json!({
+                "rule_id": "net.high_conn_rate.v1",
+                "rule_version": "1.0.0",
+                "alert_version": version,
+                "reason": reason,
+                "source_event_ids": [evidence],
+            }),
+        );
+        event.event_id = alert_id;
+        event.event_time = at;
+        event
+    }
+
+    #[tokio::test]
+    async fn alert_versions_reject_stale_replay_and_isolate_same_version_conflict() {
+        use chrono::TimeDelta;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("versions.db")).await;
+        let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
+        let alert_id = uuid::Uuid::new_v4();
+        let base = Utc::now() - TimeDelta::seconds(60);
+        let e1 = uuid::Uuid::new_v4().to_string();
+        let e2 = uuid::Uuid::new_v4().to_string();
+        let e3 = uuid::Uuid::new_v4().to_string();
+
+        let v1 = versioned_alert(alert_id, base, 1, &e1, "v1");
+        let first = writer.write_batch(&db, &[v1.clone()]).await.unwrap();
+        assert_eq!(first.inserted, 1);
+        let refs = crate::alert_evidence_store::alert_evidence_ids(&db, &alert_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(refs, vec![e1.clone()]);
+
+        // v2 先到：接受并替换证据引用。
+        let v2 = versioned_alert(alert_id, base + TimeDelta::seconds(1), 2, &e2, "v2");
+        let second = writer.write_batch(&db, &[v2.clone()]).await.unwrap();
+        assert_eq!(second.inserted, 1);
+        let refs = crate::alert_evidence_store::alert_evidence_ids(&db, &alert_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(refs, vec![e2.clone()], "新版本证据必须生效");
+
+        // 旧版本重放（不同事件时间也不能穿过主键幂等）：不得覆盖 v2 状态或引用。
+        let replay = versioned_alert(alert_id, base + TimeDelta::seconds(2), 1, &e1, "v1");
+        let third = writer.write_batch(&db, &[replay]).await.unwrap();
+        assert_eq!(third.inserted, 0);
+        assert_eq!(third.suppressed_stale, 1);
+        let refs = crate::alert_evidence_store::alert_evidence_ids(&db, &alert_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(refs, vec![e2.clone()], "旧版本重放不得覆盖新引用");
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM security_event WHERE event_id = ?",
+        )
+        .bind(alert_id.to_string())
+        .fetch_one(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        assert_eq!(rows, 2, "旧版本重放不得新增告警行");
+
+        // 同版本不同内容：隔离记录，不覆盖。
+        let conflict = versioned_alert(
+            alert_id,
+            base + TimeDelta::seconds(3),
+            2,
+            &e3,
+            "v2-tampered",
+        );
+        let fourth = writer.write_batch(&db, &[conflict]).await.unwrap();
+        assert_eq!(fourth.inserted, 0);
+        assert_eq!(fourth.version_conflicts, 1);
+        let conflicts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alert_version_conflict WHERE alert_id = ?",
+        )
+        .bind(alert_id.to_string())
+        .fetch_one(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        assert_eq!(conflicts, 1);
+        let refs = crate::alert_evidence_store::alert_evidence_ids(&db, &alert_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(refs, vec![e2.clone()], "冲突内容不得覆盖已接受引用");
+
+        // 删除墓碑：删除后重放 v1/v2 都不得复活告警。
+        sqlx::query("DELETE FROM security_event WHERE event_id = ?")
+            .bind(alert_id.to_string())
+            .execute(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        crate::alert_version::tombstone_alert(&db, &alert_id.to_string())
+            .await
+            .unwrap();
+        let after_delete = versioned_alert(alert_id, base + TimeDelta::seconds(4), 1, &e1, "v1");
+        let fifth = writer.write_batch(&db, &[after_delete]).await.unwrap();
+        assert_eq!(fifth.inserted, 0);
+        assert_eq!(fifth.suppressed_stale, 1);
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM security_event WHERE event_id = ?",
+        )
+        .bind(alert_id.to_string())
+        .fetch_one(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        assert_eq!(rows, 0, "删除后旧版本重放不得复活告警");
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn protect_drop_is_durably_recorded() {
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("drop.db")).await;
+        let guard = Arc::new(CapacityGuard::new(1000, 80));
+        guard.observe(1000);
+        assert_eq!(guard.state(), CapacityState::Protect);
+        let writer = BatchWriter::new(BatchWriterConfig::default())
+            .unwrap()
+            .with_capacity_guard(guard);
+        let make = |severity: Severity| {
+            UnifiedEvent::new(
+                DeviceId::new(),
+                EventType::File,
+                Utc::now(),
+                "drop-test",
+                severity,
+                serde_json::json!({}),
+            )
+        };
+        let ordinary = make(Severity::Low);
+        let protected = make(Severity::High);
+
+        // 部分丢弃：写入成功且耐久记录 1 条。
+        let partial = writer
+            .write_batch(&db, &[ordinary.clone(), protected])
+            .await
+            .unwrap();
+        assert_eq!(partial.dropped_by_capacity, 1);
+        // 整批丢弃：仍返回 Ok，但必须先写耐久记录。
+        let full = writer.write_batch(&db, &[ordinary]).await.unwrap();
+        assert_eq!(full.dropped_by_capacity, 1);
+        let records: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT count, source FROM drop_record ORDER BY id",
+        )
+        .fetch_all(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        assert_eq!(records.len(), 2, "部分丢弃与整批丢弃都必须耐久记录");
+        assert_eq!(records[0].0, 1);
+        assert!(records.iter().all(|(_, source)| source == "batch_writer.protect"));
+        db.close().await;
     }
 }

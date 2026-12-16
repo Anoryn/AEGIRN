@@ -49,6 +49,8 @@ impl Permission {
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Administrator,
+    /// 桌面壳专用受限操作员：可读取与执行处置，但不具备证据导出等全权能力。
+    DesktopOperator,
     Observer,
     Auditor,
 }
@@ -70,6 +72,21 @@ impl Role {
                 Permission::QuarantineFile,
                 Permission::ModifyNetworkAccess,
                 Permission::ExportEvidence,
+                Permission::DeleteData,
+            ],
+            Self::DesktopOperator => &[
+                Permission::ReadHealth,
+                Permission::ReadEvents,
+                Permission::ReadProcesses,
+                Permission::ReadFiles,
+                Permission::ReadNetwork,
+                Permission::ReadAlerts,
+                Permission::ReadCorrelation,
+                Permission::ManageAlerts,
+                Permission::ManagePolicies,
+                Permission::KillProcess,
+                Permission::QuarantineFile,
+                Permission::ModifyNetworkAccess,
                 Permission::DeleteData,
             ],
             Self::Observer => &[
@@ -175,5 +192,15 @@ mod tests {
         assert!(Role::Observer.has(Permission::ReadCorrelation));
         assert!(!Role::Auditor.has(Permission::ReadCorrelation));
         assert!(!Permission::ReadCorrelation.is_high_risk());
+    }
+
+    #[test]
+    fn desktop_operator_is_scoped_and_not_full_admin() {
+        let desktop = Role::DesktopOperator;
+        assert!(desktop.has(Permission::ReadHealth));
+        assert!(desktop.has(Permission::QuarantineFile));
+        assert!(desktop.has(Permission::KillProcess));
+        assert!(!desktop.has(Permission::ExportEvidence), "桌面令牌不得具备全权导出能力");
+        assert!(Role::Administrator.has(Permission::ExportEvidence));
     }
 }

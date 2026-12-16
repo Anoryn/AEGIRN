@@ -386,6 +386,8 @@ pub struct RetentionParams {
     pub delete_batch_size: u32,
     pub max_batches_per_cycle: u32,
     pub event_retention_days: u32,
+    /// 普通事件保留小时数；缺省时使用 `event_retention_days`。
+    pub event_retention_hours: Option<u32>,
     /// 0 = 不按时间清理重要安全数据。
     pub protected_retention_days: u32,
     pub process_retention_days: u32,
@@ -393,13 +395,6 @@ pub struct RetentionParams {
     pub max_consecutive_failures: u32,
     /// 物理磁盘保护线（字节）。0 = 不启用。
     pub disk_free_floor_bytes: u64,
-    /// binlog 总量预警线（字节）。0 = 不预警。
-    pub binlog_budget_bytes: u64,
-    /// binlog 总量保护线（字节）：达到即保护普通事件写入。0 = 仅预警、不限制写入。
-    ///
-    /// 说明：MySQL 的 `max_binlog_size` 只限制**单文件**大小，不构成总量上限；
-    /// 应用层能做的真实总量保护是「降低普通事件写入速率」——重要数据仍照常落库。
-    pub binlog_protect_bytes: u64,
     /// 单轮清理的时间预算（毫秒）：防止一次清理长期占用数据库。
     pub cleanup_time_budget_ms: u64,
 }
@@ -410,13 +405,12 @@ impl Default for RetentionParams {
             delete_batch_size: 500,
             max_batches_per_cycle: 200,
             event_retention_days: 3,
+            event_retention_hours: None,
             protected_retention_days: 90,
             process_retention_days: 90,
             stat_retention_days: 3,
             max_consecutive_failures: 3,
             disk_free_floor_bytes: DEFAULT_DISK_FREE_FLOOR_BYTES,
-            binlog_budget_bytes: DEFAULT_BINLOG_BUDGET_BYTES,
-            binlog_protect_bytes: 0,
             cleanup_time_budget_ms: DEFAULT_CLEANUP_TIME_BUDGET_MS,
         }
     }
@@ -437,21 +431,14 @@ pub struct CycleReport {
     pub disk_free_bytes: Option<u64>,
     /// 本轮结束时是否处于物理磁盘压力（剩余空间低于保护线）。
     pub disk_pressure: bool,
-    /// 实测 binlog 总占用（字节）；探测失败为 None（不伪造 0）。
-    pub binlog_bytes: Option<u64>,
-    /// binlog 文件数；探测失败为 None。
-    pub binlog_files: Option<u32>,
-    /// binlog 总占用是否超过预警线。
-    pub binlog_over_budget: bool,
-    /// binlog 总量是否已达到保护线（普通事件写入被限制）。
-    pub binlog_pressure: bool,
+    pub elapsed_ms: u64,
+    pub reclaimed_bytes: u64,
     /// 本轮因证据固定而豁免删除的普通事件数（最多等于排除列表长度）。
     pub evidence_exempted: u64,
-    /// 因豁免列表硬上限而**未能**纳入豁免的固定证据数。
-    ///
-    /// 大于 0 表示存在证据保护缺口：这些证据若已过期仍可能被清理删除。
-    /// 如实计数而不是静默截断 —— 这是「证据引用缺失必须标注」的清理侧口径。
+    /// 未进入内存快照的条目数。持久化引用仍由数据库索引保护。
     pub evidence_exempt_truncated: u64,
+    /// 历史告警的引用索引完整后，才允许清理事件。
+    pub evidence_index_complete: bool,
     pub errors: Vec<String>,
 }
 
@@ -476,19 +463,22 @@ pub async fn run_cycle(
     failures: &mut FailureCounters,
     pins: Option<&EvidencePinSet>,
     disk_free_bytes: Option<u64>,
-    binlog: Option<(u64, u32)>,
+    other_storage_bytes: Result<u64, String>,
 ) -> CycleReport {
+    let started = Instant::now();
     let mut report = CycleReport::default();
     let now = Utc::now();
     // 单轮总时间预算：清理不得长期占用数据库（避免与采集写入争锁、拉长同步延迟）。
     // 到期只是结束本轮，下一轮接着删（分批删除天然幂等、可续）。
-    let deadline = Instant::now()
+    let deadline = started
         + Duration::from_millis(params.cleanup_time_budget_ms.clamp(1_000, 3_600_000));
 
     // 1) 容量刷新（清理任务不受写入保护影响）。
-    match db.schema_size().await {
-        Ok(schema) => {
-            let bytes = schema.total_bytes;
+    let storage_bytes = |other: u64| db.sqlite_file_bytes().map(|value| value.saturating_add(other));
+    let capacity = other_storage_bytes.as_ref().map_err(Clone::clone)
+        .and_then(|other| storage_bytes(*other).map_err(|error| error.to_string()));
+    match capacity {
+        Ok(bytes) => {
             failures.capacity = 0;
             report.capacity_bytes = Some(bytes);
             let transition = guard.observe(bytes);
@@ -500,20 +490,20 @@ pub async fn run_cycle(
                         used = bytes,
                         capacity = guard.capacity_bytes(),
                         percent = report.capacity_percent,
-                        "MySQL capacity limit reached; ordinary event writes are protected"
+                        "storage capacity limit reached; ordinary event writes are protected"
                     ),
                     CapacityState::Recovery => info!(
                         used = bytes,
                         percent = report.capacity_percent,
-                        "MySQL capacity dropped below the recovery line; ordinary writes resumed"
+                        "storage capacity dropped below the recovery line; ordinary writes resumed"
                     ),
                     CapacityState::Warning => {
-                        warn!(used = bytes, "MySQL capacity above warning threshold")
+                        warn!(used = bytes, "storage capacity above warning threshold")
                     }
                     CapacityState::Normal => info!(
                         used = bytes,
                         from = ?from,
-                        "MySQL capacity back to normal"
+                        "storage capacity back to normal"
                     ),
                 }
             }
@@ -544,56 +534,41 @@ pub async fn run_cycle(
         report.disk_pressure = guard.disk_pressure();
     }
 
-    // 1c) binlog 总量观测与（可选）保护。
-    // 依据：max_binlog_size 只限制单文件，不构成总量上限；真正可控的是应用层写入速率。
-    if let Some((binlog_bytes, binlog_files)) = binlog {
-        report.binlog_bytes = Some(binlog_bytes);
-        report.binlog_files = Some(binlog_files);
-        report.binlog_over_budget =
-            params.binlog_budget_bytes > 0 && binlog_bytes >= params.binlog_budget_bytes;
-        if report.binlog_over_budget {
-            warn!(
-                binlog_bytes,
-                binlog_files,
-                budget = params.binlog_budget_bytes,
-                "binlog footprint exceeds the warning budget"
-            );
-        }
-        if let Some((from, to)) = guard.observe_binlog(binlog_bytes, params.binlog_protect_bytes) {
-            if to {
-                warn!(
-                    binlog_bytes,
-                    protect_at = params.binlog_protect_bytes,
-                    "binlog protection line reached; ordinary event writes are protected"
-                );
-            } else {
-                info!(binlog_bytes, from, "binlog pressure cleared");
-            }
-        }
-        report.binlog_pressure = guard.binlog_pressure();
+    match crate::alert_evidence::is_complete(db).await {
+        Ok(complete) => report.evidence_index_complete = complete,
+        Err(error) => report
+            .errors
+            .push(format!("alert evidence index status check failed: {error}")),
     }
 
-    // 2) 普通事件过期清理（分批，排除仍被告警引用的证据）。
-    if failures.ordinary < params.max_consecutive_failures {
-        let cutoff = cutoff(now, params.event_retention_days);
-        // 排除列表有硬上限：`NOT IN` 过长会让优化器放弃时间索引。
-        // 依据：500 与单批删除量同量级，个人终端同批存活证据远低于该值。
-        // 条目按 (严重级别, 固定时间) 排序，截断时保留的是高严重级别告警的证据。
-        let limit = exemption_limit(params);
+    // 1c) 刷新证据字典引用计数与零引用安全窗起点；失败则本轮不做事件清理。
+    let mut pin_state_ok = true;
+    if let Some(pool) = db.sqlite_pool() {
+        if let Err(error) = crate::alert_evidence_store::reconcile_pin_states(pool).await {
+            pin_state_ok = false;
+            report
+                .errors
+                .push(format!("evidence pin state reconcile failed: {error}"));
+        }
+    } else {
+        pin_state_ok = false;
+    }
+
+    // 2) 普通事件过期清理（分批，排除仍被存续告警引用的证据）。
+    if pin_state_ok && report.evidence_index_complete && failures.ordinary < params.max_consecutive_failures {
+        let cutoff = match params.event_retention_hours {
+            // 极大保留期超出日期范围时，使用最早日期以避免删除或溢出。
+            Some(hours) => now
+                .checked_sub_signed(TimeDelta::hours(i64::from(hours)))
+                .unwrap_or(DateTime::<Utc>::MIN_UTC),
+            None => cutoff(now, params.event_retention_days),
+        };
         let exemptions = pins
-            .map(|set| set.snapshot_ids(limit))
+            .map(|set| set.snapshot_ids(crate::evidence_pins::DEFAULT_PIN_CAPACITY))
             .unwrap_or_default();
         report.evidence_exempted = exemptions.len() as u64;
         if let Some(set) = pins {
-            let pinned = set.len();
-            if pinned > exemptions.len() {
-                report.evidence_exempt_truncated = (pinned - exemptions.len()) as u64;
-                warn!(
-                    pinned,
-                    exempted = exemptions.len(),
-                    "evidence exemption list is capped; some pinned evidence is not exempted from cleanup"
-                );
-            }
+            report.evidence_exempt_truncated = set.len().saturating_sub(exemptions.len()) as u64;
         }
         match delete_batches(
             db,
@@ -620,7 +595,11 @@ pub async fn run_cycle(
     }
 
     // 3) 重要安全数据独立保留（可关闭）。
-    if params.protected_retention_days > 0 && failures.protected < params.max_consecutive_failures {
+    if report.evidence_index_complete
+        && !guard.protecting()
+        && params.protected_retention_days > 0
+        && failures.protected < params.max_consecutive_failures
+    {
         let cutoff = cutoff(now, params.protected_retention_days);
         match delete_batches(
             db,
@@ -647,7 +626,10 @@ pub async fn run_cycle(
     }
 
     // 4) 进程归因实例（与重要数据保留期对齐，保护仍在引用的上下文；0 = 停用）。
-    if params.process_retention_days > 0 && failures.process < params.max_consecutive_failures {
+    if report.evidence_index_complete
+        && params.process_retention_days > 0
+        && failures.process < params.max_consecutive_failures
+    {
         let cutoff = cutoff(now, params.process_retention_days);
         match delete_batches(db, "process_instance", "1=1", cutoff, params, &[], deadline).await {
             Ok(n) => {
@@ -664,7 +646,10 @@ pub async fn run_cycle(
     }
 
     // 5) 采集统计（0 = 停用）。
-    if params.stat_retention_days > 0 && failures.stat < params.max_consecutive_failures {
+    if report.evidence_index_complete
+        && params.stat_retention_days > 0
+        && failures.stat < params.max_consecutive_failures
+    {
         let cutoff = cutoff(now, params.stat_retention_days);
         match delete_batches(db, "system_ingest_stat", "1=1", cutoff, params, &[], deadline).await
         {
@@ -679,12 +664,45 @@ pub async fn run_cycle(
         }
     }
 
-    report
-}
+    // 6) 证据字典回收：零引用且已过安全窗（默认 24h）的条目随 Retention 一起清理。
+    if pin_state_ok {
+        if let Some(pool) = db.sqlite_pool() {
+            let grace_cutoff = now
+                - TimeDelta::seconds(
+                    crate::alert_evidence_store::EVIDENCE_PIN_SAFETY_WINDOW_SECS,
+                );
+            match crate::alert_evidence_store::gc_unreferenced_pins(pool, grace_cutoff).await {
+                Ok(removed) if removed > 0 => {
+                    info!(removed, "evidence dictionary entries reclaimed after safety window");
+                }
+                Ok(_) => {}
+                Err(error) => report
+                    .errors
+                    .push(format!("evidence dictionary GC failed: {error}")),
+            }
+        }
+    }
 
-/// 证据豁免 ID 列表上限：与单批删除量同级，最多 500。
-fn exemption_limit(params: &RetentionParams) -> usize {
-    params.delete_batch_size.clamp(1, 500) as usize
+    let deleted_rows = report.ordinary_events_deleted
+        + report.protected_events_deleted
+        + report.processes_deleted
+        + report.stats_deleted;
+    if deleted_rows > 0 && Instant::now() < deadline {
+        match db.reclaim_free_pages().await {
+            Ok(bytes) => report.reclaimed_bytes = bytes,
+            Err(error) => report.errors.push(format!("incremental vacuum failed: {error}")),
+        }
+    }
+    if let Ok(other) = other_storage_bytes {
+        if let Ok(bytes) = storage_bytes(other) {
+            guard.observe(bytes);
+            report.capacity_bytes = Some(bytes);
+            report.capacity_state = guard.state();
+            report.capacity_percent = guard.percent_used();
+        }
+    }
+    report.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    report
 }
 
 fn cutoff(now: DateTime<Utc>, days: u32) -> DateTime<Utc> {
@@ -772,22 +790,83 @@ async fn delete_one_batch(
     
     {
     let time_col = time_column(table);
-    // 单表 DELETE + LIMIT；filter_sql 与表名均为内部常量，不接受外部输入。
-    let mut sql = format!("DELETE FROM {table} WHERE {time_col} < ? AND {filter_sql}");
-    if !exemptions.is_empty() {
-        // 证据豁免：占位符数量由 `exemptions.len()` 控制（有硬上限），值始终绑定。
-        let placeholders = vec!["?"; exemptions.len()].join(",");
-        sql.push_str(&format!(" AND event_id NOT IN ({placeholders})"));
+    let safety_cutoff = (Utc::now()
+        - TimeDelta::seconds(crate::alert_evidence_store::EVIDENCE_PIN_SAFETY_WINDOW_SECS))
+    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    // 统一过滤谓词：只豁免“仍有存续引用或处于安全窗内”的证据。
+    let mut filters = format!("{time_col} < ? AND {filter_sql}");
+    if table == "security_event" {
+        filters.push_str(
+            " AND NOT EXISTS (\
+               SELECT 1 FROM evidence_id_map m \
+               JOIN evidence_pin_state s ON s.pin_id = m.pin_id \
+               WHERE m.evidence_id = security_event.event_id \
+                 AND (s.ref_count > 0 OR s.zero_since IS NULL OR s.zero_since > ?))",
+        );
+        filters.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM retention_evidence_pin \
+               WHERE evidence_id = security_event.event_id)",
+        );
     }
-    sql.push_str(&format!(" LIMIT {limit}"));
+    if !exemptions.is_empty() {
+        let placeholders = vec!["?"; exemptions.len()].join(",");
+        filters.push_str(&format!(" AND event_id NOT IN ({placeholders})"));
+    }
+
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let mut deleted_alerts = false;
+    if table == "security_event" {
+        // 先在同一事务内取出将被删除的告警行，写删除墓碑（旧版本重放不得复活）。
+        let victim_sql = format!(
+            "SELECT event_id, event_type, payload FROM security_event WHERE rowid IN (\
+               SELECT rowid FROM security_event WHERE {filters} \
+               ORDER BY {time_col}, rowid LIMIT ?)"
+        );
+        let mut victims = sqlx::query_as::<_, (String, String, serde_json::Value)>(&victim_sql)
+            .bind(cutoff)
+            .bind(&safety_cutoff);
+        for id in exemptions {
+            victims = victims.bind(id.to_string());
+        }
+        let victims = victims
+            .bind(i64::from(limit))
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        for (event_id, event_type, payload) in &victims {
+            if event_type == "alert" {
+                crate::alert_version::tombstone_alert_tx(&mut tx, event_id, payload)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                deleted_alerts = true;
+            }
+        }
+    }
+
+    let sql = format!(
+        "DELETE FROM {table} WHERE rowid IN (\
+           SELECT rowid FROM {table} WHERE {filters} \
+           ORDER BY {time_col}, rowid LIMIT ?)"
+    );
     let mut query = sqlx::query(&sql).bind(cutoff);
+    if table == "security_event" {
+        query = query.bind(&safety_cutoff);
+    }
     for id in exemptions {
         query = query.bind(id.to_string());
     }
     let result = query
-        .execute(pool)
+        .bind(i64::from(limit))
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+    if deleted_alerts {
+        crate::alert_evidence_store::reconcile_pin_states_tx(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(result.rows_affected())
 }
 
@@ -796,6 +875,134 @@ mod tests {
     use super::*;
     use aegirn_app_common::DeviceId;
     use aegirn_event_model::{EventType, Severity};
+
+    #[tokio::test]
+    async fn retention_hours_override_days_for_ordinary_events_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("events.db")).await;
+        let mut expired = mk(EventType::File, Severity::Low);
+        let mut recent = mk(EventType::File, Severity::Low);
+        let mut severe = mk(EventType::File, Severity::High);
+        let mut evidence = mk(EventType::File, Severity::Low);
+        let mut alert = mk(EventType::Alert, Severity::Low);
+        let now = Utc::now();
+        expired.event_time = now - TimeDelta::hours(13);
+        recent.event_time = now - TimeDelta::hours(11);
+        severe.event_time = expired.event_time;
+        evidence.event_time = expired.event_time;
+        alert.event_time = expired.event_time;
+        alert.payload = serde_json::json!({"source_event_ids": [evidence.event_id.to_string()]});
+        let pool = db.sqlite_pool().unwrap();
+        let survivor_ids = [
+            recent.event_id,
+            severe.event_id,
+            evidence.event_id,
+            alert.event_id,
+        ];
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[expired, recent, severe, evidence, alert])
+            .await
+            .unwrap();
+        let guard = CapacityGuard::new(0, 80);
+        let mut failures = FailureCounters::default();
+        let mut params = RetentionParams {
+            event_retention_days: 1,
+            ..Default::default()
+        };
+        let daily = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(daily.errors.is_empty(), "{:?}", daily.errors);
+        assert_eq!(daily.ordinary_events_deleted, 0);
+
+        params.event_retention_hours = Some(12);
+        let hourly = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(hourly.errors.is_empty(), "{:?}", hourly.errors);
+        assert_eq!(hourly.ordinary_events_deleted, 1);
+        assert_eq!(hourly.protected_events_deleted, 0);
+        for id in survivor_ids {
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                    .bind(id.to_string())
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1, "expected event {id} to survive");
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_preserves_durable_pins_without_materialized_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.db");
+        let db = crate::test_support::connect_sqlite(&path).await;
+        let mut pinned = mk(EventType::File, Severity::Low);
+        let mut unpinned = mk(EventType::File, Severity::Low);
+        pinned.event_time = Utc::now() - TimeDelta::hours(13);
+        unpinned.event_time = pinned.event_time;
+        let pinned_id = pinned.event_id.to_string();
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[pinned, unpinned])
+            .await
+            .unwrap();
+
+        let pool = db.sqlite_pool().unwrap();
+        sqlx::query("INSERT INTO retention_evidence_pin (evidence_id) VALUES (?)")
+            .bind(&pinned_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        db.close().await;
+
+        let db = Database::connect_sqlite(&path, 5_000).await.unwrap();
+        let params = RetentionParams {
+            event_retention_hours: Some(12),
+            ..Default::default()
+        };
+        let guard = CapacityGuard::new(0, 80);
+        let mut failures = FailureCounters::default();
+        let report = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.ordinary_events_deleted, 1);
+
+        let remaining_id: String = sqlx::query_scalar("SELECT event_id FROM security_event")
+            .fetch_one(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(remaining_id, pinned_id);
+    }
+
+    #[tokio::test]
+    async fn retention_preserves_persisted_evidence_outside_the_memory_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.db");
+        let db = crate::test_support::connect_sqlite(&path).await;
+        let mut evidence = mk(EventType::File, Severity::Low);
+        let mut ordinary = mk(EventType::File, Severity::Low);
+        let old = Utc::now() - TimeDelta::days(2);
+        evidence.event_time = old;
+        ordinary.event_time = old;
+        let mut alert = mk(EventType::Alert, Severity::High);
+        alert.payload = serde_json::json!({"source_event_ids": [evidence.event_id.to_string()]});
+        crate::BatchWriter::new(Default::default()).unwrap()
+            .write_batch(&db, &[evidence.clone(), ordinary, alert]).await.unwrap();
+        db.close().await;
+
+        // 重新打开连接，证明保护来自持久化字典而非进程内固定集合。
+        let db = Database::connect_sqlite(&path, 5_000).await.unwrap();
+        let params = RetentionParams { event_retention_days: 1, ..Default::default() };
+        let guard = CapacityGuard::new(1, 80);
+        let report = run_cycle(
+            &db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0),
+        ).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.evidence_index_complete, "write-through evidence index ready");
+        assert_eq!(report.ordinary_events_deleted, 1);
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(evidence.event_id.to_string()).fetch_one(db.sqlite_pool().unwrap()).await.unwrap();
+        assert_eq!(exists, 1, "historical evidence must survive cleanup");
+        db.close().await;
+    }
 
     fn mk(ty: EventType, sev: Severity) -> UnifiedEvent {
         UnifiedEvent::new(
@@ -973,5 +1180,72 @@ mod tests {
         assert_eq!(keep.len(), 1, "被告警引用的证据必须保留");
         assert_eq!(keep[0].event_id, evidence.event_id);
         assert_eq!(dropped, 1, "未被引用的普通事件仍被容量保护丢弃");
+    }
+
+    #[tokio::test]
+    async fn evidence_is_protected_while_alert_exists_then_reclaimed_after_safety_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("gc.db")).await;
+        let now = Utc::now();
+        let mut evidence = mk(EventType::File, Severity::Low);
+        evidence.event_time = now - TimeDelta::hours(13);
+        let evidence_id = evidence.event_id.to_string();
+        let mut alert = mk(EventType::Alert, Severity::Low);
+        alert.event_time = evidence.event_time;
+        alert.payload = serde_json::json!({
+            "rule_id": "x",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence_id]
+        });
+        let alert_id = alert.event_id.to_string();
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[evidence, alert])
+            .await
+            .unwrap();
+
+        let guard = CapacityGuard::new(0, 80);
+        let mut failures = FailureCounters::default();
+        let params = RetentionParams {
+            event_retention_hours: Some(12),
+            ..Default::default()
+        };
+        let protected = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(protected.errors.is_empty(), "{:?}", protected.errors);
+        assert_eq!(protected.ordinary_events_deleted, 0, "存续告警引用的证据必须受保护");
+
+        // 删除告警：引用清零进入安全窗，安全窗内证据仍保留。
+        sqlx::query("DELETE FROM security_event WHERE event_id = ?")
+            .bind(&alert_id)
+            .execute(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        let in_window = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(in_window.errors.is_empty(), "{:?}", in_window.errors);
+        assert_eq!(in_window.ordinary_events_deleted, 0, "安全窗内不得提前删除证据");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(&evidence_id)
+            .fetch_one(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // 安全窗期满：证据随普通保留期清理，字典条目一并回收。
+        let old = (now - TimeDelta::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE evidence_pin_state SET zero_since = ?")
+            .bind(old)
+            .execute(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        let after_grace = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(after_grace.errors.is_empty(), "{:?}", after_grace.errors);
+        assert_eq!(after_grace.ordinary_events_deleted, 1, "安全窗后证据应被清理");
+        let map_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map")
+            .fetch_one(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(map_rows, 0, "零引用且过安全窗的字典条目应被回收");
+        db.close().await;
     }
 }

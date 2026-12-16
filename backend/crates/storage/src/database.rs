@@ -11,6 +11,14 @@ use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
 use crate::dialect::{Backend, DbInner, Dialect};
 
+/// SQLite WAL 文件软上限（字节）。
+///
+/// 依据：2 GiB 总预算下，主库是主要增长项；WAL 只承担检查点间的增量。
+/// 64 MiB 足以吸收一个采集批次，同时避免 `journal_size_limit=-1` 时
+/// WAL 随长时间运行无限增长。该 PRAGMA 在每个连接上设置，SQLite 在
+/// 检查点时按此值截断 WAL，不删除未提交数据。
+pub const DEFAULT_SQLITE_WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
 /// SQLite 数据库连接池和用于容量统计的文件路径。
 #[derive(Debug, Clone)]
 pub struct Database {
@@ -93,6 +101,11 @@ impl Database {
                     sqlx::query("PRAGMA foreign_keys=ON")
                         .execute(&mut *connection)
                         .await?;
+                    let wal_limit = format!(
+                        "PRAGMA journal_size_limit={}",
+                        DEFAULT_SQLITE_WAL_SIZE_LIMIT_BYTES
+                    );
+                    sqlx::query(&wal_limit).execute(&mut *connection).await?;
                     let pragma = format!("PRAGMA busy_timeout={busy}");
                     sqlx::query(&pragma).execute(&mut *connection).await?;
                     Ok(())
@@ -107,6 +120,36 @@ impl Database {
                     sanitize_db_error(&e)
                 ))
             })?;
+        // Keep historical pins separate from the live alert reference index. This is
+        // idempotent and also ensures retention can run with migrations disabled.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS retention_evidence_pin (evidence_id TEXT PRIMARY KEY) WITHOUT ROWID",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|e| {
+            AEGIRNError::Database(format!(
+                "cannot initialize SQLite retention evidence pins: {}",
+                sanitize_db_error(&e)
+            ))
+        })?;
+        // Idempotent definitions for the dictionary-backed alert evidence store;
+        // migrations provide the same schema in normal deployments.
+        for statement in [
+            "CREATE TABLE IF NOT EXISTS evidence_id_map (pin_id INTEGER PRIMARY KEY, evidence_id TEXT NOT NULL UNIQUE)",
+            "CREATE TABLE IF NOT EXISTS alert_evidence_ref_v2 (alert_id TEXT PRIMARY KEY, alert_time TEXT NOT NULL, evidence_ids BLOB NOT NULL, FOREIGN KEY (alert_id, alert_time) REFERENCES security_event(event_id, event_time) ON DELETE CASCADE) WITHOUT ROWID",
+            "CREATE TABLE IF NOT EXISTS alert_evidence_index (pin_id INTEGER NOT NULL, alert_id TEXT NOT NULL, PRIMARY KEY (pin_id, alert_id), FOREIGN KEY (pin_id) REFERENCES evidence_id_map(pin_id) ON DELETE CASCADE, FOREIGN KEY (alert_id) REFERENCES alert_evidence_ref_v2(alert_id) ON DELETE CASCADE) WITHOUT ROWID",
+            "CREATE TABLE IF NOT EXISTS evidence_pin_state (pin_id INTEGER PRIMARY KEY REFERENCES evidence_id_map(pin_id) ON DELETE CASCADE, ref_count INTEGER NOT NULL DEFAULT 0, zero_since TEXT)",
+            "CREATE TABLE IF NOT EXISTS alert_version_state (alert_id TEXT PRIMARY KEY, accepted_version INTEGER NOT NULL, content_hash TEXT NOT NULL, tombstone INTEGER NOT NULL DEFAULT 0 CHECK (tombstone IN (0, 1)), updated_at TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS alert_version_conflict (id INTEGER PRIMARY KEY AUTOINCREMENT, alert_id TEXT NOT NULL, incoming_version INTEGER NOT NULL, accepted_version INTEGER NOT NULL, incoming_hash TEXT NOT NULL, accepted_hash TEXT NOT NULL, detected_at TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS alert_evidence_missing (id INTEGER PRIMARY KEY AUTOINCREMENT, alert_id TEXT NOT NULL, alert_time TEXT NOT NULL, evidence_id TEXT, reason TEXT NOT NULL, detail TEXT, recorded_at TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS alert_evidence_backfill_state (singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1), complete INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1)), total_alerts INTEGER NOT NULL DEFAULT 0, alerts_scanned INTEGER NOT NULL DEFAULT 0, references_inserted INTEGER NOT NULL DEFAULT 0, references_existing INTEGER NOT NULL DEFAULT 0, missing_count INTEGER NOT NULL DEFAULT 0, conflicts_count INTEGER NOT NULL DEFAULT 0, last_event_time TEXT, last_event_id TEXT, updated_at TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS drop_record (id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at TEXT NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL, count INTEGER NOT NULL CHECK (count >= 0), detail TEXT)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.map_err(|e| {
+                AEGIRNError::Database(format!("cannot initialize SQLite evidence store: {}", sanitize_db_error(&e)))
+            })?;
+        }
         info!(path = %path.display(), "sqlite database connection pool established");
         Ok(Self {
             pool,
@@ -186,6 +229,51 @@ impl Database {
         Ok(self.schema_size().await?.total_bytes)
     }
 
+    /// 主库、SQLite WAL 和共享内存文件的物理占用。
+    pub fn sqlite_file_bytes(&self) -> std::io::Result<u64> {
+        let mut bytes = std::fs::metadata(&self.sqlite_path)?.len();
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = self.sqlite_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            match std::fs::metadata(sidecar) {
+                Ok(metadata) => bytes = bytes.saturating_add(metadata.len()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// 主动执行 WAL 检查点并截断 WAL 文件。
+    ///
+    /// 返回 SQLite 的 (busy, log_checkpointed, log_written)；启动阶段在无活跃
+    /// 读取事务时调用，可把 WAL 回落到一个受控大小，避免历史峰值长期驻留。
+    pub async fn checkpoint_wal(&self) -> AEGIRNResult<(i64, i64, i64)> {
+        let row: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("wal checkpoint failed: {}", sanitize_db_error(&e))))?;
+        Ok(row)
+    }
+
+    /// 每轮最多回收 16,384 个空闲页。旧库未启用 incremental 时等待离线维护。
+    pub(crate) async fn reclaim_free_pages(&self) -> Result<u64, sqlx::Error> {
+        let mut connection = self.pool.acquire().await?;
+        let mode: i64 = sqlx::query_scalar("PRAGMA auto_vacuum").fetch_one(&mut *connection).await?;
+        if mode != 2 {
+            return Ok(0);
+        }
+        let before: i64 = sqlx::query_scalar("PRAGMA page_count").fetch_one(&mut *connection).await?;
+        let free: i64 = sqlx::query_scalar("PRAGMA freelist_count").fetch_one(&mut *connection).await?;
+        if free == 0 {
+            return Ok(0);
+        }
+        sqlx::query("PRAGMA incremental_vacuum(16384)").execute(&mut *connection).await?;
+        let after: i64 = sqlx::query_scalar("PRAGMA page_count").fetch_one(&mut *connection).await?;
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size").fetch_one(&mut *connection).await?;
+        Ok((before - after).max(0) as u64 * page_size as u64)
+    }
+
     /// 数据库实际写入卷的剩余空间（字节）。
     pub async fn data_volume_free_bytes(&self) -> Result<u64, String> {
         let parent = self
@@ -247,5 +335,18 @@ mod tests {
             sanitize_db_error(&err),
             "access denied (credentials redacted)"
         );
+    }
+
+    #[tokio::test]
+    async fn sqlite_connections_apply_wal_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal-limit.db");
+        let db = Database::connect_sqlite(&path, 5_000).await.unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(limit, DEFAULT_SQLITE_WAL_SIZE_LIMIT_BYTES);
     }
 }

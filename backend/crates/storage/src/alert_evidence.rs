@@ -1,0 +1,538 @@
+//! 告警证据引用补种（0007/0008 升级回填）。
+//!
+//! 0007 将旧引用合并进字典化存储时可能丢失历史告警引用。本模块在停写窗口内
+//! 按 `(event_time, event_id)` 游标分批核对待回填告警的载荷引用与现有
+//! `alert_evidence_ref_v2`，合并补建并同事务对账；不可恢复的引用显式写入
+//! `alert_evidence_missing`（带原因），批次失败整体回滚且游标不前进。
+
+use std::collections::HashSet;
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::{Sqlite, Transaction};
+use tracing::info;
+use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+
+use crate::alert_evidence_store::{
+    alert_evidence_ids_tx, persist_alert_references, AlertReferenceBatch,
+};
+use crate::alert_version::{content_hash_parts, derive_version, now_text};
+use crate::Database;
+
+const BACKFILL_BATCH_SIZE: i64 = 200;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BackfillReport {
+    pub complete: bool,
+    pub total_alerts: i64,
+    pub alerts_scanned: i64,
+    pub references_inserted: i64,
+    pub references_existing: i64,
+    pub missing_count: i64,
+    pub conflicts_count: i64,
+    pub batches: u64,
+}
+
+/// 回填是否完成。状态行缺失（未迁移）按未完成处理，保留清理会继续等待。
+pub(crate) async fn is_complete(db: &Database) -> Result<bool, sqlx::Error> {
+    let pool = db
+        .sqlite_pool()
+        .ok_or_else(|| sqlx::Error::Protocol("SQLite store unavailable".to_string()))?;
+    let complete: Option<i64> =
+        sqlx::query_scalar("SELECT complete FROM alert_evidence_backfill_state WHERE singleton = 1")
+            .fetch_optional(pool)
+            .await?;
+    Ok(complete.unwrap_or(0) != 0)
+}
+
+fn normalize_refs(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(items) = value.get("source_event_ids").and_then(Value::as_array) {
+        for item in items {
+            let Some(text) = item.as_str() else { continue };
+            let id = text.trim().to_ascii_lowercase();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            out.push(id);
+        }
+    }
+    out
+}
+
+async fn insert_missing(
+    tx: &mut Transaction<'_, Sqlite>,
+    alert_id: &str,
+    alert_time: DateTime<Utc>,
+    evidence_id: Option<&str>,
+    reason: &str,
+    detail: &str,
+    now: &str,
+) -> AEGIRNResult<()> {
+    sqlx::query(
+        "INSERT INTO alert_evidence_missing \
+         (alert_id, alert_time, evidence_id, reason, detail, recorded_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(alert_id)
+    .bind(alert_time)
+    .bind(evidence_id)
+    .bind(reason)
+    .bind(detail)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|e| AEGIRNError::Database(format!("alert evidence missing record failed: {e}")))
+}
+
+async fn backfill_one_batch(
+    db: &Database,
+    cursor: Option<(DateTime<Utc>, String)>,
+) -> AEGIRNResult<(usize, BackfillReport, Option<(DateTime<Utc>, String)>)> {
+    let mut tx = db.begin_sqlite().await?;
+    let rows: Vec<(String, DateTime<Utc>, Value)> = match &cursor {
+        Some((time, id)) => sqlx::query_as(
+            "SELECT event_id, event_time, payload FROM security_event \
+             WHERE event_type = 'alert' \
+               AND (event_time > ? OR (event_time = ? AND event_id > ?)) \
+             ORDER BY event_time, event_id LIMIT ?",
+        )
+        .bind(time)
+        .bind(time)
+        .bind(id)
+        .bind(BACKFILL_BATCH_SIZE)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AEGIRNError::Database(format!("alert backfill scan failed: {e}")))?,
+        None => sqlx::query_as(
+            "SELECT event_id, event_time, payload FROM security_event \
+             WHERE event_type = 'alert' \
+             ORDER BY event_time, event_id LIMIT ?",
+        )
+        .bind(BACKFILL_BATCH_SIZE)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AEGIRNError::Database(format!("alert backfill scan failed: {e}")))?,
+    };
+
+    let now = now_text();
+    let mut batch = BackfillReport::default();
+    batch.alerts_scanned = rows.len() as i64;
+    let mut last_cursor = cursor;
+
+    for (alert_id, alert_time, payload) in &rows {
+        last_cursor = Some((*alert_time, alert_id.clone()));
+        let evidence_ids = normalize_refs(payload);
+        let declared = payload
+            .get("source_event_ids_total")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(evidence_ids.len());
+        let truncated = payload
+            .get("source_event_ids_truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || declared > evidence_ids.len();
+        if truncated {
+            batch.missing_count += 1;
+            insert_missing(
+                &mut tx,
+                alert_id,
+                *alert_time,
+                None,
+                "payload_truncated",
+                &format!("declared={declared}, retained={}", evidence_ids.len()),
+                &now,
+            )
+            .await?;
+        } else if payload.get("source_event_ids").is_some()
+            && !payload.get("source_event_ids").is_some_and(Value::is_array)
+        {
+            batch.missing_count += 1;
+            insert_missing(
+                &mut tx,
+                alert_id,
+                *alert_time,
+                None,
+                "payload_invalid_refs",
+                "source_event_ids is not an array",
+                &now,
+            )
+            .await?;
+        }
+
+        let mut missing_refs = Vec::new();
+        for evidence_id in &evidence_ids {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM security_event WHERE event_id = ?)",
+            )
+            .bind(evidence_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("backfill source probe failed: {e}")))?;
+            if !exists {
+                missing_refs.push(evidence_id.clone());
+            }
+        }
+        for evidence_id in &missing_refs {
+            batch.missing_count += 1;
+            insert_missing(
+                &mut tx,
+                alert_id,
+                *alert_time,
+                Some(evidence_id),
+                "source_event_missing",
+                "referenced source event not found",
+                &now,
+            )
+            .await?;
+        }
+
+        let existing = alert_evidence_ids_tx(&mut tx, alert_id).await?;
+        batch.references_existing += existing.len() as i64;
+        let existing_len = existing.len();
+        let mut merged = existing.clone();
+        let mut seen: HashSet<String> = existing.into_iter().collect();
+        for evidence_id in &evidence_ids {
+            if seen.insert(evidence_id.clone()) {
+                merged.push(evidence_id.clone());
+            }
+        }
+        let insertion_target = merged.len();
+
+        if !merged.is_empty() {
+            let reference = AlertReferenceBatch {
+                alert_id: alert_id.clone(),
+                alert_time: *alert_time,
+                evidence_ids: merged,
+            };
+            persist_alert_references(&mut tx, &[reference]).await?;
+            // 同事务对账：写入后的反向索引条目数必须等于合并后的引用数。
+            let indexed: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM alert_evidence_index WHERE alert_id = ?",
+            )
+            .bind(alert_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("backfill reconcile failed: {e}")))?;
+            if indexed as usize != insertion_target {
+                return Err(AEGIRNError::Database(format!(
+                    "backfill reconcile mismatch for alert {alert_id}: indexed={indexed}, expected={insertion_target}"
+                )));
+            }
+            batch.references_inserted += (insertion_target - existing_len) as i64;
+        }
+
+        // 为历史告警建立版本基线（幂等，不改变已存在状态）。
+        let version = derive_version(payload);
+        let hash = content_hash_parts(*alert_time, 0, payload);
+        sqlx::query(
+            "INSERT OR IGNORE INTO alert_version_state \
+             (alert_id, accepted_version, content_hash, tombstone, updated_at) \
+             VALUES (?, ?, ?, 0, ?)",
+        )
+        .bind(alert_id)
+        .bind(version)
+        .bind(&hash)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AEGIRNError::Database(format!("backfill version state failed: {e}")))?;
+    }
+
+    // 本批新增引用数：合并后数量减去既有去重引用数。
+    // 重新计算一次以避免借用/计数歧义（下一轮读持久化结果即可）。
+    let complete = rows.len() < BACKFILL_BATCH_SIZE as usize;
+    let updated = sqlx::query(
+        "UPDATE alert_evidence_backfill_state SET \
+           alerts_scanned = alerts_scanned + ?, \
+           references_inserted = references_inserted + ?, \
+           references_existing = references_existing + ?, \
+           missing_count = missing_count + ?, \
+           conflicts_count = conflicts_count + ?, \
+           last_event_time = COALESCE(?, last_event_time), \
+           last_event_id = COALESCE(?, last_event_id), \
+           complete = CASE WHEN complete = 1 THEN 1 ELSE ? END, \
+           updated_at = ? \
+         WHERE singleton = 1",
+    )
+    .bind(batch.alerts_scanned)
+    .bind(batch.references_inserted)
+    .bind(batch.references_existing)
+    .bind(batch.missing_count)
+    .bind(batch.conflicts_count)
+    .bind(last_cursor.as_ref().map(|(time, _)| *time))
+    .bind(last_cursor.as_ref().map(|(_, id)| id.as_str()))
+    .bind(i64::from(complete))
+    .bind(&now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AEGIRNError::Database(format!("backfill state update failed: {e}")))?;
+    if updated.rows_affected() != 1 {
+        return Err(AEGIRNError::Database(
+            "alert evidence backfill state row missing".to_string(),
+        ));
+    }
+    tx.commit()
+        .await
+        .map_err(|e| AEGIRNError::Database(format!("backfill batch commit failed: {e}")))?;
+    Ok((rows.len(), batch, last_cursor))
+}
+
+/// 执行历史告警证据引用回填。批次内同事务对账，失败整体回滚；游标随成功批次推进。
+pub async fn backfill(db: &Database) -> AEGIRNResult<BackfillReport> {
+    let pool = db
+        .sqlite_pool()
+        .ok_or_else(|| AEGIRNError::Database("SQLite store unavailable".to_string()))?;
+    let state: Option<(i64, Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
+        "SELECT complete, last_event_time, last_event_id \
+         FROM alert_evidence_backfill_state WHERE singleton = 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AEGIRNError::Database(format!("backfill state read failed: {e}")))?;
+    let (complete, mut cursor) = match state {
+        Some((complete, time, id)) => (
+            complete != 0,
+            match (time, id) {
+                (Some(time), Some(id)) if !id.is_empty() => Some((time, id)),
+                _ => None,
+            },
+        ),
+        None => {
+            let now = now_text();
+            sqlx::query(
+                "INSERT OR IGNORE INTO alert_evidence_backfill_state \
+                 (singleton, complete, total_alerts, alerts_scanned, references_inserted, \
+                  references_existing, missing_count, conflicts_count, updated_at) \
+                 VALUES (1, 0, (SELECT COUNT(*) FROM security_event WHERE event_type = 'alert'), 0, 0, 0, 0, 0, ?)",
+            )
+            .bind(&now)
+            .execute(pool)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("backfill state init failed: {e}")))?;
+            (false, None)
+        }
+    };
+
+    if !complete {
+        // 记录总量基线（若为 0 则直接标记完成）。
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM security_event WHERE event_type = 'alert'",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|e| AEGIRNError::Database(format!("backfill count failed: {e}")))?;
+        sqlx::query("UPDATE alert_evidence_backfill_state SET total_alerts = ? WHERE singleton = 1")
+            .bind(total)
+            .execute(pool)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("backfill total update failed: {e}")))?;
+    }
+
+    let mut batches = 0u64;
+    if !complete && total_alerts_needs_work(db).await? {
+        loop {
+            let (seen, _batch, next_cursor) = backfill_one_batch(db, cursor.clone()).await?;
+            batches += 1;
+            cursor = next_cursor;
+            if seen < BACKFILL_BATCH_SIZE as usize {
+                break;
+            }
+        }
+        let now = now_text();
+        sqlx::query(
+            "UPDATE alert_evidence_backfill_state SET complete = 1, updated_at = ? WHERE singleton = 1",
+        )
+        .bind(&now)
+        .execute(pool)
+        .await
+        .map_err(|e| AEGIRNError::Database(format!("backfill completion failed: {e}")))?;
+    }
+
+    let report = read_report(db).await?;
+    info!(
+        complete = report.complete,
+        scanned = report.alerts_scanned,
+        inserted = report.references_inserted,
+        missing = report.missing_count,
+        batches,
+        "alert evidence backfill finished"
+    );
+    Ok(report)
+}
+
+async fn total_alerts_needs_work(db: &Database) -> AEGIRNResult<bool> {
+    let pool = db.sqlite_pool().expect("SQLite database");
+    let total: Option<i64> =
+        sqlx::query_scalar("SELECT total_alerts FROM alert_evidence_backfill_state WHERE singleton = 1")
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("backfill total read failed: {e}")))?;
+    Ok(total.unwrap_or(1) > 0)
+}
+
+async fn read_report(db: &Database) -> AEGIRNResult<BackfillReport> {
+    let pool = db.sqlite_pool().expect("SQLite database");
+    let row: Option<(i64, i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT complete, total_alerts, alerts_scanned, references_inserted, \
+                references_existing, missing_count, conflicts_count \
+         FROM alert_evidence_backfill_state WHERE singleton = 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AEGIRNError::Database(format!("backfill report read failed: {e}")))?;
+    let Some((complete, total_alerts, alerts_scanned, references_inserted, references_existing, missing_count, conflicts_count)) = row else {
+        return Err(AEGIRNError::Database("backfill state row missing".to_string()));
+    };
+    Ok(BackfillReport {
+        complete: complete != 0,
+        total_alerts,
+        alerts_scanned,
+        references_inserted,
+        references_existing,
+        missing_count,
+        conflicts_count,
+        batches: 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alert_evidence_store::alert_evidence_ids;
+    use aegirn_app_common::DeviceId;
+    use chrono::TimeDelta;
+
+    async fn insert_event(
+        db: &Database,
+        event_id: &str,
+        event_type: &str,
+        payload: Value,
+        at: DateTime<Utc>,
+    ) {
+        sqlx::query(
+            "INSERT INTO security_event (event_id, device_id, event_type, event_time, ingest_time, source, severity, schema_version, payload) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(event_id)
+        .bind(DeviceId::new().to_string())
+        .bind(event_type)
+        .bind(at)
+        .bind(at)
+        .bind("backfill-test")
+        .bind(1i8)
+        .bind(1i16)
+        .bind(payload.to_string())
+        .execute(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn backfill_rebuilds_history_and_records_missing_reasons() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("backfill.db")).await;
+        let now = Utc::now() - TimeDelta::minutes(5);
+        let evidence = uuid::Uuid::new_v4().to_string();
+        let missing = uuid::Uuid::new_v4().to_string();
+        insert_event(&db, &evidence, "file", serde_json::json!({"path":"C:\\x"}), now).await;
+        let alert_id = uuid::Uuid::new_v4().to_string();
+        insert_event(
+            &db,
+            &alert_id,
+            "alert",
+            serde_json::json!({
+                "rule_id": "net.high_conn_rate.v1",
+                "rule_version": "1.0.0",
+                "source_event_ids": [evidence, missing],
+                "source_event_ids_total": 3,
+                "source_event_ids_truncated": true
+            }),
+            now,
+        )
+        .await;
+
+        sqlx::query(
+            "UPDATE alert_evidence_backfill_state SET complete = 0, total_alerts = 1, \
+             alerts_scanned = 0, references_inserted = 0, references_existing = 0, \
+             missing_count = 0, last_event_time = NULL, last_event_id = NULL WHERE singleton = 1",
+        )
+        .execute(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        assert!(!is_complete(&db).await.unwrap(), "回填未完成前必须如实报告");
+
+        let report = backfill(&db).await.unwrap();
+        assert!(report.complete);
+        assert!(report.alerts_scanned >= 1);
+        assert!(report.references_inserted >= 2);
+        assert!(report.missing_count >= 2, "截断与源丢失都要显式记录");
+        assert!(is_complete(&db).await.unwrap());
+
+        let refs = alert_evidence_ids(&db, &alert_id).await.unwrap();
+        assert!(refs.contains(&evidence));
+        assert!(refs.contains(&missing));
+
+        let reasons: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT reason, COUNT(*) FROM alert_evidence_missing GROUP BY reason ORDER BY reason",
+        )
+        .fetch_all(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        assert!(reasons.iter().any(|(reason, _)| reason == "payload_truncated"));
+        assert!(reasons.iter().any(|(reason, _)| reason == "source_event_missing"));
+
+        let missing_before = report.missing_count;
+        let again = backfill(&db).await.unwrap();
+        assert_eq!(again.missing_count, missing_before);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn backfill_batch_failure_rolls_back_without_advancing_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("backfill_fail.db")).await;
+        let now = Utc::now() - TimeDelta::minutes(5);
+        let alert_id = uuid::Uuid::new_v4().to_string();
+        insert_event(
+            &db,
+            &alert_id,
+            "alert",
+            serde_json::json!({"source_event_ids": [uuid::Uuid::new_v4().to_string()]}),
+            now,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE alert_evidence_backfill_state SET complete = 0, total_alerts = 1, \
+             last_event_time = NULL, last_event_id = NULL WHERE singleton = 1",
+        )
+        .execute(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO alert_evidence_ref_v2(alert_id, alert_time, evidence_ids) VALUES (?, ?, ?)",
+        )
+        .bind(&alert_id)
+        .bind(now)
+        .bind(vec![1u8, 2, 3])
+        .execute(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+
+        let result = backfill(&db).await;
+        assert!(result.is_err(), "损坏引用必须返回错误而非伪装完成");
+        assert!(!is_complete(&db).await.unwrap());
+        let cursor: (Option<String>,) = sqlx::query_as(
+            "SELECT last_event_id FROM alert_evidence_backfill_state WHERE singleton = 1",
+        )
+        .fetch_one(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        assert!(cursor.0.is_none(), "失败批次不得推进游标");
+        db.close().await;
+    }
+}

@@ -82,6 +82,19 @@ pub fn references_of(payload: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 载荷声明的引用总数。
+///
+/// 压缩后的告警只保留前 64 条 ID，但通过 `source_event_ids_total` 保留真实总数。
+/// 完整性核对必须按原始声明数记账，不能把压缩后的数组长度误当成完整证据量。
+pub fn declared_reference_count(payload: &serde_json::Value) -> usize {
+    let retained = references_of(payload).len();
+    let declared = payload
+        .get("source_event_ids_total")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0) as usize;
+    retained.max(declared)
+}
+
 /// 核对一批告警的证据完整性。
 ///
 /// `alerts` 为 `(alert_id, payload)` 列表，最多核对 [`MAX_ALERTS_PER_CHECK`] 条。
@@ -110,12 +123,13 @@ where
     let mut wanted = HashSet::new();
     let mut per_alert = Vec::with_capacity(alerts.len());
     for (_, payload) in alerts {
-        let declared = references_of(payload);
-        let take = declared.len().min(MAX_REFS_PER_ALERT);
-        for id in declared.iter().take(take) {
+        let retained = references_of(payload);
+        let declared = declared_reference_count(payload);
+        let take = retained.len().min(MAX_REFS_PER_ALERT);
+        for id in retained.iter().take(take) {
             wanted.insert(id.clone());
         }
-        per_alert.push((take, declared.len()));
+        per_alert.push((take, declared));
     }
     let ids: Vec<String> = wanted.into_iter().collect();
     let mut existing = HashSet::with_capacity(ids.len());
@@ -132,9 +146,9 @@ where
     }
     let mut out = Vec::with_capacity(alerts.len());
     for (index, (alert_id, payload)) in alerts.iter().enumerate() {
-        let declared = references_of(payload);
+        let retained = references_of(payload);
         let (checked, total) = per_alert[index];
-        let found = declared
+        let found = retained
             .iter()
             .take(checked)
             .filter(|id| existing.contains(*id))
@@ -212,5 +226,20 @@ mod tests {
         assert_eq!(references_of(&payload), vec!["a".to_string(), "b".to_string()]);
         assert!(references_of(&serde_json::json!({})).is_empty());
         assert!(references_of(&serde_json::json!({"source_event_ids": null})).is_empty());
+    }
+
+    #[test]
+    fn compressed_payload_reports_original_reference_count() {
+        let payload = serde_json::json!({
+            "source_event_ids": ["a", "b"],
+            "source_event_ids_total": 500,
+            "source_event_ids_truncated": true
+        });
+        assert_eq!(references_of(&payload).len(), 2);
+        assert_eq!(declared_reference_count(&payload), 500);
+        assert_eq!(
+            declared_reference_count(&serde_json::json!({"source_event_ids": ["a"]})),
+            1
+        );
     }
 }

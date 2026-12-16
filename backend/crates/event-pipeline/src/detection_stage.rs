@@ -151,11 +151,25 @@ impl DetectionStage {
         alerts.extend(self.aggregator.flush_due(now));
 
         if alerts.len() > limit {
-            let dropped = alerts.len() - limit;
-            alerts.truncate(limit);
+            // 关键告警首报不受批量上限截断：先保留全部 Critical，再用剩余配额
+            // 保留普通告警（普通告警超限部分才计入 dropped）。
+            let mut critical = Vec::new();
+            let mut ordinary = Vec::new();
+            for alert in alerts {
+                if alert.severity == aegirn_event_model::Severity::Critical {
+                    critical.push(alert);
+                } else {
+                    ordinary.push(alert);
+                }
+            }
+            let dropped = ordinary.len().saturating_sub(limit);
+            ordinary.truncate(limit);
             self.counters
                 .alerts_dropped
                 .fetch_add(dropped as u64, Relaxed);
+            let mut kept = critical;
+            kept.extend(ordinary);
+            alerts = kept;
         }
         self.counters
             .alerts_generated

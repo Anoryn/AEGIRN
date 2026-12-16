@@ -58,6 +58,18 @@ pub trait BatchEventSink: Send + Sync {
     fn name(&self) -> &'static str {
         "batch-sink"
     }
+
+    /// 记录无法进入持久化路径的丢弃事件。实现者应写入耐久记录；
+    /// 默认实现返回 Ok 以兼容测试替身，生产 sink 必须覆盖。
+    async fn record_drop(
+        &self,
+        _source: &str,
+        _reason: &str,
+        _count: u64,
+        _detail: &str,
+    ) -> AEGIRNResult<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

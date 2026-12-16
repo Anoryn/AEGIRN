@@ -7,7 +7,7 @@
 //! 3. 拒绝 `C:\Windows\System32\` 下的核心系统进程（csrss / winlogon / services 等），
 //!    终止它们会导致蓝屏或系统不可用。
 
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -30,18 +30,37 @@ pub struct TerminateResult {
 ///
 /// 按 PID 强制终止进程（需要 KillProcess 权限，高风险能力）。
 pub async fn terminate_handler(
-    State(_state): State<crate::AppState>,
+    State(state): State<crate::AppState>,
+    Extension(request_id): Extension<crate::audit::RequestId>,
     Json(request): Json<TerminateRequest>,
 ) -> Response {
+    let target = format!("pid:{}", request.pid);
+    let action = "process.terminate";
+    if let Err(failure) = crate::audit::begin(&state, &request_id.0, action, &target).await {
+        return failure.into_response();
+    }
     match terminate_process(request.pid) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(TerminateResult {
-                ok: true,
-                pid: request.pid,
-            }),
-        )
-            .into_response(),
+        Ok(()) => {
+            if let Err(failure) = crate::audit::finish(
+                &state,
+                &request_id.0,
+                action,
+                &target,
+                "success",
+            )
+            .await
+            {
+                return failure.into_response();
+            }
+            (
+                StatusCode::OK,
+                Json(TerminateResult {
+                    ok: true,
+                    pid: request.pid,
+                }),
+            )
+                .into_response()
+        }
         Err(error) => {
             // 拒绝类错误（保护策略）返回 403，调用失败返回 500。
             let status = if error.starts_with("refusing") {
@@ -50,6 +69,12 @@ pub async fn terminate_handler(
                 StatusCode::INTERNAL_SERVER_ERROR
             };
             tracing::warn!(pid = request.pid, %error, "process terminate rejected or failed");
+            let outcome = if error.starts_with("refusing") {
+                "refused"
+            } else {
+                "failed"
+            };
+            crate::audit::finish_failure(&state, &request_id.0, action, &target, outcome).await;
             (status, Json(TerminateResult { ok: false, pid: request.pid })).into_response()
         }
     }

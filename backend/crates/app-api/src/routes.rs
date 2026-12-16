@@ -215,6 +215,7 @@ pub fn build_router(state: AppState) -> Router {
 /// `AEGIRN_DEV_CORS=1` 时放行 Vite dev server origin。
 /// 引导文件白名单（crates/app/src/service_env.rs）显式登记该键，
 /// 仅开发脚本写入；生产安装器不写，保持默认收紧。
+#[cfg(not(debug_assertions))]
 fn dev_cors_enabled() -> bool {
     std::env::var("AEGIRN_DEV_CORS").as_deref() == Ok("1")
 }

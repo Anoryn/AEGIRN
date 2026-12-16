@@ -3,6 +3,9 @@
 //! 其他模块只能通过 [`repositories`] 中定义的仓储接口访问数据。
 //! 本模块不解释业务语义，不主动采集，不做检测判断。
 
+pub mod alert_evidence;
+pub mod alert_evidence_store;
+pub mod alert_version;
 pub mod batch_writer;
 pub mod database;
 pub mod dialect;
@@ -15,7 +18,12 @@ pub mod retention;
 pub mod trust;
 pub mod wal;
 
-pub use batch_writer::{BatchMetrics, BatchWriteResult, BatchWriter, BatchWriterConfig};
+pub use alert_evidence_store::{
+    alert_evidence_ids, alerts_for_evidence, evidence_is_referenced,
+    gc_unreferenced_pins, reconcile_pin_states,
+};
+pub use alert_version::tombstone_alert;
+pub use batch_writer::{record_drop, BatchMetrics, BatchWriteResult, BatchWriter, BatchWriterConfig};
 pub use database::{Database, DatabaseMetrics, SchemaSize};
 pub use dead_letter::DeadLetter;
 pub use evidence_integrity::{

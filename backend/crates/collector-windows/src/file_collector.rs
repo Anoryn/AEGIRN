@@ -22,7 +22,7 @@ use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
 use aegirn_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
 use aegirn_collector_core::{
     channel, FileAlert, FileAlertKind, FileCollectorConfig, FileCollectorMetrics, FileEventBridge,
-    FileEventKind, FilePathCache, FileSignal, InstanceTracker, PathSource, ProcessAttribution,
+    FileEventKind, FileOpenSummary, FilePathCache, FileSignal, InstanceTracker, PathSource, ProcessAttribution,
     RawFileEvent, ResolvedFileEvent, ResolvedFileEventSink, SubmitOutcome,
 };
 
@@ -31,6 +31,70 @@ use crate::etw::{EtwSession, ProviderSpec};
 use crate::file_decode::FileCallbackContext;
 use crate::session::{probe, ProbeReport};
 use crate::{CollectorState, FileCollectorStatus};
+
+const OPEN_WINDOW: Duration = Duration::from_secs(60);
+const OPEN_THRESHOLD: u64 = 128;
+const OPEN_CAPACITY: usize = 4096;
+
+struct OpenWindow {
+    event: ResolvedFileEvent,
+    summary: FileOpenSummary,
+    deadline: tokio::time::Instant,
+}
+
+impl OpenWindow {
+    fn finish(mut self) -> ResolvedFileEvent {
+        self.event.open_summary = Some(self.summary);
+        self.event
+    }
+}
+
+#[derive(Default)]
+struct OpenTracker {
+    windows: HashMap<(aegirn_app_common::InstanceId, String), OpenWindow>,
+}
+
+impl OpenTracker {
+    fn observe(&mut self, event: ResolvedFileEvent, now: tokio::time::Instant) -> Option<ResolvedFileEvent> {
+        let (Some(instance), Some(path)) = (event.process.instance_id(), event.path.as_deref()) else {
+            return Some(event);
+        };
+        let key = (instance, path.to_lowercase());
+        let at = event.raw.event_time();
+        if let Some(window) = self.windows.get_mut(&key).filter(|window| now < window.deadline) {
+            window.summary.count += 1;
+            window.summary.first_at = window.summary.first_at.min(at);
+            window.summary.last_at = window.summary.last_at.max(at);
+            if window.summary.count < OPEN_THRESHOLD {
+                return None;
+            }
+            return self.windows.remove(&key).map(OpenWindow::finish);
+        }
+        let mut ready = self.windows.remove(&key).map(OpenWindow::finish);
+        if self.windows.len() >= OPEN_CAPACITY {
+            let oldest = self.windows.iter().min_by_key(|(_, window)| window.deadline)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                ready = self.windows.remove(&oldest).map(OpenWindow::finish);
+            }
+        }
+        self.windows.insert(key, OpenWindow {
+            event,
+            summary: FileOpenSummary { count: 1, first_at: at, last_at: at },
+            deadline: now + OPEN_WINDOW,
+        });
+        ready
+    }
+
+    fn drain_ready(&mut self, now: Option<tokio::time::Instant>) -> Vec<ResolvedFileEvent> {
+        let keys: Vec<_> = self.windows.iter()
+            .filter(|(_, window)| now.is_none_or(|now| now >= window.deadline))
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.into_iter().filter_map(|key| self.windows.remove(&key))
+            .map(OpenWindow::finish).collect()
+    }
+}
 
 // ---- 大文件外发与异常写入聚合 ------------------------------------------------
 
@@ -483,6 +547,7 @@ impl WindowsFileCollector {
                 self.sink.clone(),
                 self.metrics.clone(),
                 self.config.excluded_paths.clone(),
+                self.config.persist_open_summary_only,
             )));
         self.state = CollectorState::Running;
 
@@ -626,6 +691,25 @@ impl Module for WindowsFileCollector {
     }
 }
 
+/// 只有明确的纯 Open 业务输出才允许按路径黑名单抑制；Write/Rename 等
+/// 操作及对象→路径关联源必须继续进入下游，避免丢弃证据或破坏后续关联。
+fn should_filter_excluded_path(
+    kind: FileEventKind,
+    path: Option<&str>,
+    excluded_lower: &[String],
+) -> bool {
+    if kind != FileEventKind::Open {
+        return false;
+    }
+    let Some(path) = path else {
+        return false;
+    };
+    let path_lower = path.to_lowercase();
+    excluded_lower
+        .iter()
+        .any(|frag| path_lower.contains(frag.as_str()))
+}
+
 /// 分发循环：按到达顺序完成路径关联与进程归因，再交给下游。
 ///
 /// 顺序性很重要：`Create` 必须先于同句柄的 `Read`/`Write` 被处理，否则路径无法关联。
@@ -638,14 +722,43 @@ async fn dispatch_loop(
     sink: Arc<dyn ResolvedFileEventSink>,
     metrics: Arc<FileCollectorMetrics>,
     excluded_paths: Vec<String>,
+    persist_open_summary_only: bool,
 ) {
-    // 路径黑名单：统一转小写，前缀匹配时忽略大小写。
+    // 路径黑名单：统一转小写，子串匹配时忽略大小写。
     let excluded_lower: Vec<String> = excluded_paths.iter().map(|p| p.to_lowercase()).collect();
     // 背压丢弃日志节流：高负载下每个丢弃事件一条 WARN 会在数分钟内写出数百 MB 日志。
     // 首条立即记录，之后每 10 秒汇总一次累计计数，保留可观测性同时避免日志爆炸。
     let mut drop_log_count: u64 = 0;
     let mut last_drop_log = std::time::Instant::now();
-    while let Some(signal) = receiver.recv().await {
+    let mut opens = OpenTracker::default();
+    let mut flush = tokio::time::interval(Duration::from_secs(1));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let signal = tokio::select! {
+            signal = receiver.recv() => signal,
+            _ = flush.tick() => {
+                for summary in opens.drain_ready(Some(tokio::time::Instant::now())) {
+                    if suppress_single_open(&summary, persist_open_summary_only) {
+                        continue;
+                    }
+                    if !submit_file_event(&sink, &metrics, summary, &mut drop_log_count, &mut last_drop_log).await {
+                        return;
+                    }
+                }
+                continue;
+            }
+        };
+        let Some(signal) = signal else {
+            for summary in opens.drain_ready(None) {
+                if suppress_single_open(&summary, persist_open_summary_only) {
+                    continue;
+                }
+                if !submit_file_event(&sink, &metrics, summary, &mut drop_log_count, &mut last_drop_log).await {
+                    return;
+                }
+            }
+            break;
+        };
         let raw = match signal {
             FileSignal::NameObserved {
                 file_object,
@@ -674,12 +787,11 @@ async fn dispatch_loop(
         }
 
         // 路径黑名单过滤：命中即丢弃，不进入 pipeline。
-        if let Some(path) = resolved.path.as_deref() {
-            let path_lower = path.to_lowercase();
-            if excluded_lower.iter().any(|prefix| path_lower.starts_with(prefix.as_str())) {
-                FileCollectorMetrics::inc(&metrics.path_filtered);
-                continue;
-            }
+        // 采用「子串包含」而非「开头匹配」：Windows 路径均带盘符前缀（如 D:\...\target\release\...），
+        // 若用 starts_with，则 "\target\release\" 这类中段目录规则永远无法命中，黑名单形同虚设。
+        if should_filter_excluded_path(resolved.kind, resolved.path.as_deref(), &excluded_lower) {
+            FileCollectorMetrics::inc(&metrics.path_filtered);
+            continue;
         }
 
         // 大文件外发与异常写入监控：Write 不逐条落库，只在有界内存状态机中聚合。
@@ -800,42 +912,82 @@ async fn dispatch_loop(
             }
         }
 
-        match sink.submit(resolved).await {
-            Ok(SubmitOutcome::Accepted) => FileCollectorMetrics::inc(&metrics.submitted),
-            Ok(SubmitOutcome::Dropped) => {
-                FileCollectorMetrics::inc(&metrics.pipeline_dropped);
-                drop_log_count = drop_log_count.saturating_add(1);
-                if drop_log_count == 1
-                    || last_drop_log.elapsed() >= std::time::Duration::from_secs(10)
-                {
-                    warn!(
-                        total_dropped = drop_log_count,
-                        "file events dropped by pipeline backpressure (log throttled)"
-                    );
-                    last_drop_log = std::time::Instant::now();
-                }
+        let ready = if resolved.kind == FileEventKind::Open {
+            opens.observe(resolved, tokio::time::Instant::now())
+        } else {
+            Some(resolved)
+        };
+        if let Some(event) = ready {
+            // Open 不进任何检测规则，路径关联已在 resolve() 完成。summary_only 模式下，
+            // 仅落库确实重复打开过的聚合摘要（count >= 2）；单次孤立 Open 不逐条持久化，
+            // 以从源头削减文件访问历史的存储量。设为 false 时保持逐条落库。
+            if suppress_single_open(&event, persist_open_summary_only) {
+                FileCollectorMetrics::inc(&metrics.open_summaries);
+                continue;
             }
-            Ok(SubmitOutcome::ProtectionFailed) => {
-                FileCollectorMetrics::inc(&metrics.pipeline_protection_failed);
-                if drop_log_count == 0
-                    || last_drop_log.elapsed() >= std::time::Duration::from_secs(10)
-                {
-                    warn!("file event protection failed: pipeline queue full");
-                    last_drop_log = std::time::Instant::now();
-                }
-            }
-            Ok(SubmitOutcome::Closed) => {
-                FileCollectorMetrics::inc(&metrics.pipeline_closed);
-                warn!("pipeline closed; file dispatcher stops accepting events");
+            if !submit_file_event(&sink, &metrics, event, &mut drop_log_count, &mut last_drop_log).await {
                 break;
-            }
-            Err(error) => {
-                FileCollectorMetrics::inc(&metrics.sink_errors);
-                warn!(code = error.code(), "file collector sink rejected event");
             }
         }
     }
     debug!("file collector dispatcher drained and exited");
+}
+
+/// summary_only 模式下是否抑制该 Open 的落库。
+/// Open 不进任何检测规则，路径关联已在 resolve() 完成；仅 suppression 决策在此集中。
+fn suppress_single_open(event: &ResolvedFileEvent, summary_only: bool) -> bool {
+    if !summary_only || event.kind != FileEventKind::Open {
+        return false;
+    }
+    event.open_summary.map(|s| s.count <= 1).unwrap_or(true)
+}
+
+async fn submit_file_event(
+    sink: &Arc<dyn ResolvedFileEventSink>,
+    metrics: &FileCollectorMetrics,
+    resolved: ResolvedFileEvent,
+    drop_log_count: &mut u64,
+    last_drop_log: &mut std::time::Instant,
+) -> bool {
+    if let Some(summary) = resolved.open_summary {
+        FileCollectorMetrics::inc(&metrics.open_summaries);
+        metrics.opens_summarized.fetch_add(summary.count, std::sync::atomic::Ordering::Relaxed);
+    }
+    match sink.submit(resolved).await {
+        Ok(SubmitOutcome::Accepted) => FileCollectorMetrics::inc(&metrics.submitted),
+        Ok(SubmitOutcome::Dropped) => {
+            FileCollectorMetrics::inc(&metrics.pipeline_dropped);
+            *drop_log_count = drop_log_count.saturating_add(1);
+            if *drop_log_count == 1
+                || last_drop_log.elapsed() >= std::time::Duration::from_secs(10)
+            {
+                warn!(
+                    total_dropped = *drop_log_count,
+                    "file events dropped by pipeline backpressure (log throttled)"
+                );
+                *last_drop_log = std::time::Instant::now();
+            }
+        }
+        Ok(SubmitOutcome::ProtectionFailed) => {
+            FileCollectorMetrics::inc(&metrics.pipeline_protection_failed);
+            if *drop_log_count == 0
+                || last_drop_log.elapsed() >= std::time::Duration::from_secs(10)
+            {
+                warn!("file event protection failed: pipeline queue full");
+                *last_drop_log = std::time::Instant::now();
+            }
+        }
+        Ok(SubmitOutcome::Closed) => {
+            FileCollectorMetrics::inc(&metrics.pipeline_closed);
+            warn!("pipeline closed; file dispatcher stops accepting events");
+            return false;
+        }
+        Err(error) => {
+            FileCollectorMetrics::inc(&metrics.sink_errors);
+            warn!(code = error.code(), "file collector sink rejected event");
+        }
+    }
+    true
 }
 
 /// 补全路径（含重命名前后路径）与进程归因。
@@ -884,6 +1036,7 @@ fn resolve(
         path,
         old_path,
         path_source,
+        open_summary: None,
         process,
         raw,
     }
@@ -953,6 +1106,75 @@ mod tests {
             provider_event_version: 1,
             missing: Vec::new(),
         }
+    }
+
+    #[test]
+    fn open_windows_flush_on_threshold_or_expiry_and_keep_instances_separate() {
+        let now = tokio::time::Instant::now();
+        let instance = aegirn_app_common::InstanceId::new();
+        let other = aegirn_app_common::InstanceId::new();
+        let at = Utc::now();
+        let make = |instance_id, path: &str, recorded_at| {
+            let mut raw = raw(FileEventKind::Open, 1, Some(path));
+            raw.recorded_at = recorded_at;
+            ResolvedFileEvent {
+                kind: FileEventKind::Open,
+                path: Some(path.to_string()),
+                old_path: None,
+                path_source: Some(PathSource::Event),
+                open_summary: None,
+                process: ProcessAttribution::Live {
+                    instance_id,
+                    correlation: aegirn_app_common::CorrelationId::new(),
+                },
+                raw,
+            }
+        };
+        let mut tracker = OpenTracker::default();
+        for _ in 1..OPEN_THRESHOLD {
+            assert!(tracker.observe(make(instance, r"C:\Temp\a.txt", at), now).is_none());
+        }
+        assert!(tracker.observe(make(other, r"C:\Temp\a.txt", at), now).is_none());
+        let last = at + chrono::TimeDelta::seconds(1);
+        let summary = tracker.observe(make(instance, r"c:\temp\A.TXT", last), now)
+            .unwrap().open_summary.unwrap();
+        assert_eq!(summary.count, OPEN_THRESHOLD);
+        assert_eq!((summary.first_at, summary.last_at), (at, last));
+        assert!(tracker.drain_ready(Some(now + Duration::from_secs(59))).is_empty());
+        let remaining = tracker.drain_ready(Some(now + OPEN_WINDOW));
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].process.instance_id(), Some(other));
+        assert_eq!(remaining[0].open_summary.unwrap().count, 1);
+    }
+
+    #[test]
+    fn summary_only_suppresses_single_open_but_keeps_aggregated_and_non_open() {
+        let at = Utc::now();
+        let make_open = |count: u64| ResolvedFileEvent {
+            kind: FileEventKind::Open,
+            path: Some(r"C:\Temp\a.txt".to_string()),
+            old_path: None,
+            path_source: Some(PathSource::Event),
+            open_summary: Some(FileOpenSummary { count, first_at: at, last_at: at }),
+            process: ProcessAttribution::Unmatched,
+            raw: raw(FileEventKind::Open, 1, Some(r"C:\Temp\a.txt")),
+        };
+        // summary_only=true：单次 Open（count=1）被抑制，重复 Open（count>=2）保留。
+        assert!(suppress_single_open(&make_open(1), true));
+        assert!(!suppress_single_open(&make_open(2), true));
+        assert!(!suppress_single_open(&make_open(128), true));
+        // 无 summary 的 Open（理论上不应出现）保守抑制。
+        let mut bare = make_open(1);
+        bare.open_summary = None;
+        assert!(suppress_single_open(&bare, true));
+        // 关闭 summary_only 后一律保留，恢复逐条落库。
+        assert!(!suppress_single_open(&make_open(1), false));
+        // 非 Open 事件（如 Create）永不抑制。
+        let create = ResolvedFileEvent {
+            kind: FileEventKind::Create,
+            ..make_open(1)
+        };
+        assert!(!suppress_single_open(&create, true));
     }
 
     struct CountingSink {
@@ -1080,6 +1302,7 @@ mod tests {
             sink.clone(),
             metrics.clone(),
             Vec::new(),
+            false,
         ));
 
         assert_eq!(
@@ -1178,6 +1401,7 @@ mod tests {
             sink.clone(),
             metrics.clone(),
             Vec::new(),
+            false,
         ));
         let at = RawFileEvent::truncate_to_micros(Utc::now());
         assert_eq!(
@@ -1269,6 +1493,7 @@ mod tests {
             sink.clone(),
             metrics.clone(),
             Vec::new(),
+            false,
         ));
 
         assert_eq!(
@@ -1311,6 +1536,32 @@ mod tests {
         assert_eq!(emitted[1].pid, 4242);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn excluded_path_filter_only_suppresses_pure_open() {
+        let excluded = vec!["\\target\\release\\".to_string()];
+        assert!(should_filter_excluded_path(
+            FileEventKind::Open,
+            Some("D:\\proj\\target\\release\\app.exe"),
+            &excluded
+        ));
+        assert!(!should_filter_excluded_path(
+            FileEventKind::Write,
+            Some("D:\\proj\\target\\release\\app.exe"),
+            &excluded
+        ));
+        assert!(!should_filter_excluded_path(
+            FileEventKind::Rename,
+            Some("D:\\proj\\target\\release\\app.exe"),
+            &excluded
+        ));
+        assert!(!should_filter_excluded_path(
+            FileEventKind::Create,
+            Some("D:\\proj\\target\\release\\app.exe"),
+            &excluded
+        ));
+        assert!(!should_filter_excluded_path(FileEventKind::Open, None, &excluded));
     }
 
     /// 黑名单动态添加接口：添加后即可命中，且非法输入被拒绝。

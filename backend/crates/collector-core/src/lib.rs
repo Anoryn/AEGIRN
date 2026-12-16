@@ -69,6 +69,7 @@ pub use file_event::{
 };
 pub use file_metrics::{FileCollectorMetrics, FileMetricsSnapshot};
 pub use file_normalize::{FileEventNormalizer, ProcessAttribution, ResolvedFileEvent};
+pub use aegirn_event_model::payloads::FileOpenSummary;
 pub use file_pipeline_sink::FilePipelineEventSink;
 pub use file_resolver::{FilePathCache, PathCacheStats, PathSource, ResolvedPath};
 pub use file_sink::{FileAlert, FileAlertKind, ResolvedFileEventSink};

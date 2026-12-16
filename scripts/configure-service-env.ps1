@@ -1,6 +1,11 @@
 # Configure the AEGIRN core service bootstrap environment.
 # Must be run as Administrator.
-# Usage: configure-service-env.ps1 -Token "<token>"
+# Usage: configure-service-env.ps1 -Token "<admin-token>" [-DesktopToken "<scoped-token>"] [-DesktopUserSid "<SID>"]
+#
+# Split files:
+#   service.env         -> secrets (admin + desktop scoped tokens), SYSTEM/Administrators only
+#   service.public.env  -> non-sensitive config path / data dir, readable by Users
+#   desktop.token       -> desktop scoped token only, readable by the desktop user SID
 #
 # Why a file instead of setx /M:
 #   LocalSystem services inherit the environment block that services.exe built at
@@ -11,7 +16,9 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [string]$Token
+    [string]$Token,
+    [string]$DesktopToken = '',
+    [string]$DesktopUserSid = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,27 +43,57 @@ if (-not (Test-Path -LiteralPath $ConfigPath)) {
     exit 1
 }
 
+if ([string]::IsNullOrWhiteSpace($DesktopToken)) {
+    $bytes = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $DesktopToken = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+if ([string]::IsNullOrWhiteSpace($DesktopUserSid)) {
+    $DesktopUserSid = $identity.User.Value
+}
+
 $EnvDir = Join-Path $env:ProgramData 'AEGIRN Security'
 New-Item -ItemType Directory -Path $EnvDir -Force | Out-Null
 
 $EnvFile = Join-Path $EnvDir 'service.env'
+$PublicEnvFile = Join-Path $EnvDir 'service.public.env'
+$DesktopTokenFile = Join-Path $EnvDir 'desktop.token'
+
 $lines = @(
     '# AEGIRN service bootstrap environment (read by aegirn-service.exe at start).',
-    '# Tokens are written here, not to the config file or logs.',
+    '# Secrets only; non-sensitive config lives in service.public.env.',
     "AEGIRN_API_TOKEN=$Token",
+    "AEGIRN_DESKTOP_TOKEN=$DesktopToken",
     "AEGIRN_CONFIG_PATH=$ConfigPath",
     "AEGIRN_DATA_DIR=$DataDir"
 )
-# ASCII keeps the file readable by both the service and the desktop UI.
 Set-Content -LiteralPath $EnvFile -Value $lines -Encoding Ascii
 
-# Least privilege: only SYSTEM/Administrators may write; Users keep read access
-# so the unelevated desktop UI can obtain the loopback API token.
-# SIDs are locale-independent.
-& icacls.exe $EnvFile /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" | Out-Null
+$publicLines = @(
+    '# AEGIRN non-sensitive runtime config (no secrets).',
+    "AEGIRN_CONFIG_PATH=$ConfigPath",
+    "AEGIRN_DATA_DIR=$DataDir"
+)
+Set-Content -LiteralPath $PublicEnvFile -Value $publicLines -Encoding Ascii
 
-Write-Host "[OK] Service bootstrap file written: $EnvFile" -ForegroundColor Green
+$desktopLines = @(
+    '# AEGIRN desktop scoped token (limited role; never the admin token).',
+    "AEGIRN_DESKTOP_TOKEN=$DesktopToken"
+)
+Set-Content -LiteralPath $DesktopTokenFile -Value $desktopLines -Encoding Ascii
+
+# Secrets: SYSTEM read, Administrators full; Users have no access to service.env.
+& icacls.exe $EnvFile /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" | Out-Null
+# Public non-sensitive config: Users read.
+& icacls.exe $PublicEnvFile /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" | Out-Null
+# Desktop scoped token: only the desktop user SID (plus SYSTEM/Administrators) may read.
+& icacls.exe $DesktopTokenFile /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*${DesktopUserSid}:(R)" | Out-Null
+
+Write-Host "[OK] Service bootstrap written: $EnvFile (SYSTEM/Administrators only)" -ForegroundColor Green
+Write-Host "[OK] Public config written: $PublicEnvFile (Users read, no secrets)" -ForegroundColor Green
+Write-Host "[OK] Desktop scoped token written: $DesktopTokenFile (user $DesktopUserSid read only)" -ForegroundColor Green
 Write-Host "  AEGIRN_API_TOKEN     = (set, value hidden)"
+Write-Host "  AEGIRN_DESKTOP_TOKEN = (set, value hidden)"
 Write-Host "  AEGIRN_CONFIG_PATH   = $ConfigPath"
 Write-Host "  AEGIRN_DATA_DIR      = $DataDir"
 Write-Host ""

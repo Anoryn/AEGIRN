@@ -12,6 +12,7 @@ aegirn-auth.workspace = true
 aegirn-config.workspace = true
 aegirn-diagnostics.workspace = true
 aegirn-storage.workspace = true
+aegirn-audit.workspace = true
 aegirn-event-model.workspace = true
 aegirn-event-pipeline.workspace = true
 aegirn-detection.workspace = true

@@ -86,6 +86,7 @@ pub struct ResolvedFileEvent {
     pub old_path: Option<String>,
     /// 路径来源；事件自带路径时为 `Some(Event)`。
     pub path_source: Option<PathSource>,
+    pub open_summary: Option<aegirn_event_model::payloads::FileOpenSummary>,
     pub process: ProcessAttribution,
     pub raw: RawFileEvent,
 }
@@ -217,6 +218,7 @@ impl FileEventNormalizer {
 
         FilePayload {
             operation: resolved.kind.operation(),
+            open_summary: resolved.open_summary,
             path: resolved.path.clone().unwrap_or_default(),
             raw_path: raw.raw_path.clone(),
             old_path: resolved.old_path.clone(),
@@ -289,6 +291,7 @@ mod tests {
             path: with_path.then(|| r"C:\Temp\a.txt".to_string()),
             old_path: None,
             path_source: None,
+            open_summary: None,
             process: ProcessAttribution::Live {
                 instance_id,
                 correlation,

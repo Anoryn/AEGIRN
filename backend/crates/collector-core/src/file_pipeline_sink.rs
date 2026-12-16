@@ -193,6 +193,7 @@ mod tests {
             path: Some(format!(r"C:\Temp\file{index}.txt")),
             old_path: None,
             path_source: Some(PathSource::FileObject),
+            open_summary: None,
             process: ProcessAttribution::Live {
                 instance_id: InstanceId::new(),
                 correlation: CorrelationId::new(),

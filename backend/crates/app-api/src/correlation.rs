@@ -953,7 +953,7 @@ pub(crate) async fn process_bundle(
     // 网络关联按 (远端地址, 远端端口, 协议) 聚合为关系图边
     let mut network_groups: BTreeMap<String, (i64, DateTime<Utc>, DateTime<Utc>, bool)> =
         BTreeMap::new();
-    let mut push_network =
+    let push_network =
         |row_addr: Option<String>,
          row_port: Option<i64>,
          row_protocol: Option<String>,

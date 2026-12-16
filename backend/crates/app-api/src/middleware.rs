@@ -53,17 +53,25 @@ pub async fn authenticate(
         }
     };
 
-    if !state.verifier.verify(token) {
+    let role = if state.verifier.verify(token) {
+        state.role
+    } else if state
+        .desktop_verifier
+        .as_ref()
+        .is_some_and(|verifier| verifier.verify(token))
+    {
+        state.desktop_role
+    } else {
         warn!(path = %path, "rejected request with invalid token");
         return finish(
             ApiFailure::new(ErrorCode::Unauthorized, "valid bearer token required").into_response(),
             &request_id,
             &path,
         );
-    }
+    };
 
     let permission = required_permission(request.method(), &path);
-    if !permission.is_some_and(|permission| state.role.has(permission)) {
+    if !permission.is_some_and(|permission| role.has(permission)) {
         warn!(path = %path, "authenticated role lacks route permission");
         return finish(
             ApiFailure::new(ErrorCode::Forbidden, "role lacks the required capability")
@@ -73,6 +81,10 @@ pub async fn authenticate(
         );
     }
 
+    let mut request = request;
+    request
+        .extensions_mut()
+        .insert(crate::audit::RequestId(request_id.clone()));
     let response = next.run(request).await;
     // 超时层返回空响应体；这里补成统一错误结构，避免前端拿到没有 body 的 408。
     let response = if response.status() == StatusCode::REQUEST_TIMEOUT

@@ -90,6 +90,7 @@ pub struct RuntimeMonitor {
     replay: Option<JoinHandle<()>>,
     maintenance: Option<JoinHandle<()>>,
     retention: Option<JoinHandle<()>>,
+    alert_evidence_backfill: Option<JoinHandle<()>>,
 }
 
 impl RuntimeMonitor {
@@ -101,6 +102,10 @@ impl RuntimeMonitor {
         let database = database.map(Arc::new);
         let wal_config = WalConfig {
             dir: paths.wal_dir.clone(),
+            // 应用级 WAL 只承担落库前的短暂缓冲：16 MiB 段 + 128 MiB 总配额，
+            // 与 2 GiB 总容量预算相容；确认写入后由 WalManager 回收段文件。
+            max_segment_size: 16 * 1024 * 1024,
+            total_quota_bytes: 128 * 1024 * 1024,
             flush: FlushPolicy::EveryRecord,
             ..WalConfig::default()
         };
@@ -278,7 +283,7 @@ impl RuntimeMonitor {
             capacity_guard,
             evidence_pins,
             config.maintenance.clone(),
-            paths.log_dir.clone(),
+            paths.clone(),
         );
         let (snapshots, receiver) = watch::channel(None);
         let sampler = tokio::spawn(sample(
@@ -295,9 +300,31 @@ impl RuntimeMonitor {
                 replay,
                 maintenance,
                 retention: retention_task,
+                alert_evidence_backfill: None,
             },
             receiver,
         ))
+    }
+
+    pub fn start_alert_evidence_backfill(&mut self) {
+        self.alert_evidence_backfill = self.sources.database.clone().map(|db| {
+            tokio::spawn(async move {
+                match aegirn_storage::alert_evidence::backfill(&db).await {
+                    Ok(report) => {
+                        tracing::info!(
+                            complete = report.complete,
+                            scanned = report.alerts_scanned,
+                            inserted = report.references_inserted,
+                            missing = report.missing_count,
+                            "alert evidence history backfill completed"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "alert evidence history backfill failed");
+                    }
+                }
+            })
+        });
     }
 
     /// 采集器出站句柄（阶段 3 / M4-B：每条 lane 一条独立有界队列）。
@@ -313,6 +340,10 @@ impl RuntimeMonitor {
 
     pub async fn shutdown(mut self) {
         self.sources.stopping.store(true, Relaxed);
+        if let Some(task) = self.alert_evidence_backfill.take() {
+            task.abort();
+            let _ = task.await;
+        }
         self.sampler.abort();
         let _ = self.sampler.await;
         let current = self.snapshots.borrow().clone();
@@ -376,6 +407,32 @@ fn capacity_metrics(guard: &CapacityGuard) -> CapacityMetrics {
     }
 }
 
+fn storage_directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let bytes = if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            storage_directory_bytes(&entry.path())?
+        } else if metadata.is_file() {
+            metadata.len()
+        } else {
+            0
+        };
+        total = total.saturating_add(bytes);
+    }
+    Ok(total)
+}
+
 /// 启动数据保留清理与容量治理任务。
 ///
 /// 周期执行：容量刷新 → 分批清理过期数据（普通事件/重要数据/进程实例/统计）
@@ -386,7 +443,7 @@ fn spawn_retention_task(
     guard: Arc<CapacityGuard>,
     pins: Arc<aegirn_storage::EvidencePinSet>,
     config: MaintenanceConfig,
-    log_dir: std::path::PathBuf,
+    paths: ResolvedPaths,
 ) -> Option<JoinHandle<()>> {
     if !config.enabled {
         return None;
@@ -395,13 +452,12 @@ fn spawn_retention_task(
         delete_batch_size: config.delete_batch_size,
         max_batches_per_cycle: config.max_batches_per_cycle,
         event_retention_days: config.event_retention_days,
+        event_retention_hours: config.event_retention_hours,
         protected_retention_days: config.protected_retention_days,
         process_retention_days: config.process_retention_days,
         stat_retention_days: config.stat_retention_days,
         max_consecutive_failures: config.max_consecutive_failures,
         disk_free_floor_bytes: config.disk_free_floor_bytes,
-        binlog_budget_bytes: config.binlog_budget_bytes,
-        binlog_protect_bytes: config.binlog_protect_bytes,
         cleanup_time_budget_ms: config.cleanup_time_budget_ms,
     };
     let interval = Duration::from_secs(config.interval_sec);
@@ -410,8 +466,10 @@ fn spawn_retention_task(
     Some(tokio::spawn(async move {
         let mut failures = FailureCounters::default();
         // 启动后稍作延迟，避免与 WAL 恢复重放和预热竞争；随后按间隔循环。
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        let startup_delay = Duration::from_secs(30);
+        tokio::time::sleep(startup_delay).await;
         loop {
+            let mut next_cycle = interval;
             if let Some(db) = database.as_ref() {
                 // 物理磁盘保护：探测数据库真实落盘卷（含 binlog/undo/redo）的剩余空间。
                 // 探测失败不伪造数值（None），此时仅按逻辑预算判定。
@@ -422,15 +480,11 @@ fn spawn_retention_task(
                         None
                     }
                 };
-                // binlog 总量：文件系统口径（不依赖 REPLICATION CLIENT 权限），
-                // 探测失败如实记为未知，不伪造 0。
-                let binlog = match db.binlog_footprint().await {
-                    Ok(footprint) => Some((footprint.total_bytes, footprint.files)),
-                    Err(error) => {
-                        tracing::warn!(%error, "binlog footprint probe failed; binlog budget is unknown");
-                        None
-                    }
-                };
+                let other_bytes = storage_directory_bytes(&paths.wal_dir)
+                    .and_then(|wal| storage_directory_bytes(&paths.log_dir).map(|logs| wal.saturating_add(logs)))
+                    .and_then(|bytes| storage_directory_bytes(&paths.data_root.join("quarantine"))
+                        .map(|quarantine| bytes.saturating_add(quarantine)))
+                    .map_err(|error| format!("storage directory size: {error}"));
                 let report = retention::run_cycle(
                     db,
                     &guard,
@@ -438,9 +492,12 @@ fn spawn_retention_task(
                     &mut failures,
                     Some(pins.as_ref()),
                     disk_free,
-                    binlog,
+                    other_bytes,
                 )
                 .await;
+                if !report.evidence_index_complete {
+                    next_cycle = interval.min(startup_delay);
+                }
                 if !report.errors.is_empty() {
                     tracing::warn!(errors = ?report.errors, "retention cycle completed with errors");
                 }
@@ -451,12 +508,11 @@ fn spawn_retention_task(
                     stats = report.stats_deleted,
                     evidence_exempted = report.evidence_exempted,
                     evidence_exempt_truncated = report.evidence_exempt_truncated,
+                    evidence_index_complete = report.evidence_index_complete,
                     disk_free_bytes = ?report.disk_free_bytes,
                     disk_pressure = report.disk_pressure,
-                    binlog_bytes = ?report.binlog_bytes,
-                    binlog_files = ?report.binlog_files,
-                    binlog_over_budget = report.binlog_over_budget,
-                    binlog_pressure = report.binlog_pressure,
+                    elapsed_ms = report.elapsed_ms,
+                    reclaimed_bytes = report.reclaimed_bytes,
                     capacity_bytes = ?report.capacity_bytes,
                     capacity_percent = ?report.capacity_percent,
                     capacity_state = ?report.capacity_state,
@@ -464,7 +520,7 @@ fn spawn_retention_task(
                 );
             }
             let logs =
-                aegirn_diagnostics::cleanup_logs(&log_dir, log_retention_days, log_max_total_bytes);
+                aegirn_diagnostics::cleanup_logs(&paths.log_dir, log_retention_days, log_max_total_bytes);
             if !logs.errors.is_empty() {
                 tracing::warn!(errors = ?logs.errors, "log cleanup completed with errors");
             } else if logs.deleted_files > 0 {
@@ -474,7 +530,7 @@ fn spawn_retention_task(
                     "expired logs cleaned"
                 );
             }
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(next_cycle).await;
         }
     }))
 }

@@ -35,6 +35,7 @@ version = "0.1.0"
 dependencies = [
  "aegirn-app-common",
  "aegirn-app-core",
+ "aegirn-audit",
  "aegirn-auth",
  "aegirn-config",
  "aegirn-correlation",
@@ -84,6 +85,13 @@ dependencies = [
 [[package]]
 name = "aegirn-audit"
 version = "0.1.0"
+dependencies = [
+ "aegirn-app-common",
+ "chrono",
+ "serde_json",
+ "sqlx",
+ "tracing",
+]
 
 [[package]]
 name = "aegirn-auth"
@@ -242,6 +250,7 @@ dependencies = [
  "fs2",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",

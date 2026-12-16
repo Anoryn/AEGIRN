@@ -76,6 +76,8 @@ pub enum ProcessAction {
 #[serde(rename_all = "snake_case")]
 pub struct FilePayload {
     pub operation: FileOperation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_summary: Option<FileOpenSummary>,
     /// 标准化路径（Win32）。无法确定时为空串，并在 `completeness` 标记 `path`。
     pub path: String,
     /// 提供程序给出的原始路径（未规范化）。
@@ -103,6 +105,14 @@ pub struct FilePayload {
     /// 采集器元数据（提供程序、事件 ID/版本、文件对象/文件键、路径来源、进程关联状态）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collector: Option<FileCollectorMetadata>,
+}
+
+/// 同一进程实例和路径在一个窗口内的 Open 记录。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct FileOpenSummary {
+    pub count: u64,
+    pub first_at: DateTime<Utc>,
+    pub last_at: DateTime<Utc>,
 }
 
 /// 文件事件采集器元数据。用于审计"事件从哪条记录、以何种关联方式标准化而来"。
@@ -419,6 +429,7 @@ mod tests {
     fn file_payload_roundtrips_with_m2_fields() {
         let payload = FilePayload {
             operation: FileOperation::Rename,
+            open_summary: None,
             path: r"C:\Temp\b.txt".to_string(),
             raw_path: Some(r"\Device\HarddiskVolume3\Temp\b.txt".to_string()),
             old_path: Some(r"C:\Temp\a.txt".to_string()),

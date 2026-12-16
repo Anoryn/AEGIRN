@@ -55,7 +55,7 @@ fn get_api_token(webview: Webview, manager: State<'_, Arc<BackendManager>>) -> R
     let token = manager.token();
     if token.is_empty() {
         return Err(
-            "AEGIRN_API_TOKEN 未配置：请以管理员身份运行 scripts\\configure-service-env.ps1，或重新安装本机服务"
+            "桌面受限令牌未配置：请以管理员身份运行 scripts\\configure-service-env.ps1，或重新安装本机服务"
                 .to_string(),
         );
     }

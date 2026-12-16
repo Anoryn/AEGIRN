@@ -382,8 +382,9 @@ pub async fn delete_file(db: &Database, id: &str) -> Result<QuarantineRecord, Qu
 
 // ---- HTTP handlers -------------------------------------------------------
 
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::Json;
+use crate::audit::{begin, finish, finish_failure, RequestId};
 use serde::Deserialize;
 
 use crate::error::{ApiFailure, ErrorCode};
@@ -436,8 +437,9 @@ fn map_error(error: QuarantineError) -> ApiFailure {
     }
 }
 
-pub async fn quarantine_handler(
+pub(crate) async fn quarantine_handler(
     State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
     Json(request): Json<QuarantineRequest>,
 ) -> Result<Json<QuarantineRecord>, ApiFailure> {
     if request.file_path.trim().is_empty() {
@@ -447,48 +449,93 @@ pub async fn quarantine_handler(
         .rule_id
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let record = quarantine_file(
-        db_of(&state)?,
-        root_of(&state)?,
-        request.file_path.trim(),
-        rule_id,
-    )
-    .await
-    .map_err(map_error)?;
-    Ok(Json(record))
+    let target = request.file_path.trim().to_string();
+    let action = "quarantine.file";
+    begin(&state, &request_id.0, action, &target).await?;
+    match quarantine_file(db_of(&state)?, root_of(&state)?, &target, rule_id).await {
+        Ok(record) => {
+            finish(&state, &request_id.0, action, &target, "success").await?;
+            Ok(Json(record))
+        }
+        Err(error) => {
+            finish_failure(
+                &state,
+                &request_id.0,
+                action,
+                &target,
+                &format!("failed:{}", error.message()),
+            )
+            .await;
+            Err(map_error(error))
+        }
+    }
 }
 
-pub async fn list_handler(
+pub(crate) async fn list_handler(
     State(state): State<AppState>,
 ) -> Result<Json<QuarantineListResponse>, ApiFailure> {
     let items = list(db_of(&state)?).await.map_err(map_error)?;
     Ok(Json(QuarantineListResponse { items }))
 }
 
-pub async fn restore_handler(
+pub(crate) async fn restore_handler(
     State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
     Json(request): Json<QuarantineIdRequest>,
 ) -> Result<Json<QuarantineRecord>, ApiFailure> {
     if request.id.trim().is_empty() {
         return Err(ApiFailure::invalid("id must not be empty"));
     }
-    let record = restore_file(db_of(&state)?, request.id.trim())
-        .await
-        .map_err(map_error)?;
-    Ok(Json(record))
+    let target = request.id.trim().to_string();
+    let action = "quarantine.restore";
+    begin(&state, &request_id.0, action, &target).await?;
+    match restore_file(db_of(&state)?, &target).await {
+        Ok(record) => {
+            finish(&state, &request_id.0, action, &target, "success").await?;
+            Ok(Json(record))
+        }
+        Err(error) => {
+            finish_failure(
+                &state,
+                &request_id.0,
+                action,
+                &target,
+                &format!("failed:{}", error.message()),
+            )
+            .await;
+            Err(map_error(error))
+        }
+    }
 }
 
-pub async fn delete_handler(
+pub(crate) async fn delete_handler(
     State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
     Json(request): Json<QuarantineIdRequest>,
 ) -> Result<Json<QuarantineRecord>, ApiFailure> {
     if request.id.trim().is_empty() {
         return Err(ApiFailure::invalid("id must not be empty"));
     }
-    let record = delete_file(db_of(&state)?, request.id.trim())
-        .await
-        .map_err(map_error)?;
-    Ok(Json(record))
+    let target = request.id.trim().to_string();
+    let action = "quarantine.delete";
+    begin(&state, &request_id.0, action, &target).await?;
+    match delete_file(db_of(&state)?, &target).await {
+        Ok(record) => {
+            finish(&state, &request_id.0, action, &target, "success").await?;
+            Ok(Json(record))
+        }
+        Err(error) => {
+            finish_failure(
+                &state,
+                &request_id.0,
+                action,
+                &target,
+                &format!("failed:{}", error.message()),
+            )
+            .await;
+            Err(map_error(error))
+        }
+    }
 }
 
 #[cfg(test)]

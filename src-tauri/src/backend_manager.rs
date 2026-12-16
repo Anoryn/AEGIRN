@@ -83,7 +83,8 @@ impl BackendManager {
             },
             Some(401) | Some(403) => {
                 let message =
-                    "后台服务已启动，但 API 令牌缺失或不匹配（检查 AEGIRN_API_TOKEN）".to_string();
+                    "后台服务已启动，但桌面令牌缺失或不匹配（检查 AEGIRN Security\\desktop.token）"
+                        .to_string();
                 BackendStatus {
                     state: BackendState::Unauthorized,
                     running: true,
@@ -119,47 +120,47 @@ impl BackendManager {
     }
 }
 
-/// 令牌解析顺序：
-/// 1. `%ProgramData%\AEGIRN Security\service.env`（服务引导文件，管理员写入，
-///    服务端使用的同一份配置；确定性最高，不依赖登录时捕获的环境快照）；
-/// 2. 当前进程环境变量（由开发脚本/安装器注入）；
-/// 3. `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`
-///    中的机器级变量。
+/// 桌面令牌解析顺序（**不再读取 service.env 中的全权令牌**）：
+/// 1. `%ProgramData%\AEGIRN Security\desktop.token`（仅当前桌面用户可读的受限令牌）；
+/// 2. 当前进程环境变量 `AEGIRN_DESKTOP_TOKEN`（开发脚本注入）；
+/// 3. 机器级变量 `AEGIRN_DESKTOP_TOKEN`。
 ///
 /// 只读、不写、不落盘；令牌值绝不进入日志。
 fn resolve_api_token() -> Option<String> {
-    if let Some(token) = service_env_token() {
+    if let Some(token) = desktop_token_file() {
         return Some(token);
     }
-    if let Some(token) = std::env::var_os("AEGIRN_API_TOKEN") {
+    if let Some(token) = std::env::var_os("AEGIRN_DESKTOP_TOKEN") {
         let token = token.to_string_lossy().trim().to_string();
         if !token.is_empty() {
             return Some(token);
         }
     }
-    machine_env("AEGIRN_API_TOKEN").filter(|token| !token.is_empty())
+    machine_env("AEGIRN_DESKTOP_TOKEN").filter(|token| !token.is_empty())
 }
 
-/// 读取服务引导文件中的令牌。文件格式与后端 `service_env` 模块一致：
-/// 每行 `KEY=VALUE`，`#` 开头为注释。
-fn service_env_token() -> Option<String> {
+/// 读取桌面受限令牌文件（`KEY=VALUE` 或单行裸令牌）。
+fn desktop_token_file() -> Option<String> {
     let base = std::env::var_os("ProgramData")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
-    let path = base.join("AEGIRN Security").join("service.env");
+    let path = base.join("AEGIRN Security").join("desktop.token");
     let raw = std::fs::read_to_string(path).ok()?;
     for line in raw.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "AEGIRN_API_TOKEN" {
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == "AEGIRN_DESKTOP_TOKEN" {
+                let value = value.trim().trim_matches('"').trim_matches('\'');
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
             continue;
         }
-        let value = value.trim().trim_matches('"').trim_matches('\'');
+        let value = line.trim_matches('"').trim_matches('\'');
         if !value.is_empty() {
             return Some(value.to_string());
         }

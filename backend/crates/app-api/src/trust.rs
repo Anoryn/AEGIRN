@@ -71,14 +71,16 @@ fn map_storage_error(error: AEGIRNError) -> ApiFailure {
     }
 }
 
-pub async fn list(State(state): State<AppState>) -> Result<Json<TrustListResponse>, ApiFailure> {
+pub(crate) async fn list(
+    State(state): State<AppState>,
+) -> Result<Json<TrustListResponse>, ApiFailure> {
     let items = TrustRepository::list(db_of(&state)?)
         .await
         .map_err(map_storage_error)?;
     Ok(Json(TrustListResponse { items }))
 }
 
-pub async fn add(
+pub(crate) async fn add(
     State(state): State<AppState>,
     Json(request): Json<AddTrustRequest>,
 ) -> Result<Json<TrustEntry>, ApiFailure> {
@@ -119,7 +121,7 @@ pub async fn add(
 }
 
 /// 删除：`?id=…` 或 `?kind=…&value=…`，两种形式二选一。
-pub async fn delete(
+pub(crate) async fn delete(
     State(state): State<AppState>,
     Query(params): Query<DeleteTrustParams>,
 ) -> Result<Json<DeleteTrustResponse>, ApiFailure> {

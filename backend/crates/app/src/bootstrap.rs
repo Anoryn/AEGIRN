@@ -161,9 +161,34 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     if config.database.migrate_on_start {
         aegirn_storage::run_migrations(&db).await?;
     }
+    match db.checkpoint_wal().await {
+        Ok((busy, checkpointed, written)) => info!(
+            busy,
+            checkpointed,
+            written,
+            "startup wal checkpoint completed"
+        ),
+        Err(error) => warn!(%error, "startup wal checkpoint failed; continuing"),
+    }
     db.health_check().await?;
     health.update(ModuleHealth::healthy("storage"))?;
     info!(path = %paths.sqlite_path.display(), "sqlite backend ready");
+    // 停写窗口：在启动采集器与 HTTP 服务之前完成历史告警证据引用核对与回填，
+    // 避免并发写入把“历史缺失”与“新写入”混在一起；失败时保留未完成标记，
+    // Retention 会继续冻结清理直到回填成功。
+    match aegirn_storage::alert_evidence::backfill(&db).await {
+        Ok(report) => info!(
+            complete = report.complete,
+            scanned = report.alerts_scanned,
+            inserted = report.references_inserted,
+            missing = report.missing_count,
+            "alert evidence startup backfill finished"
+        ),
+        Err(error) => warn!(
+            %error,
+            "alert evidence startup backfill failed; retention cleanup remains gated"
+        ),
+    }
     let database = Some(db);
 
     let device_id = load_or_create_device_id(&paths.data_root)?;
@@ -178,6 +203,13 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
         Duration::from_millis(config.server.request_timeout_ms),
     )
     .with_data_root(paths.data_root.clone());
+    if let Ok(desktop_token) = std::env::var("AEGIRN_DESKTOP_TOKEN") {
+        let desktop_token = desktop_token.trim().to_string();
+        if !desktop_token.is_empty() {
+            state = state.with_desktop_verifier(TokenVerifier::from_token(&desktop_token));
+            info!("desktop scoped token verifier configured");
+        }
+    }
 
     state.monitoring = Some(monitoring);
 
@@ -826,10 +858,11 @@ fn spawn_collector_health(
 // 误报成"大文件外发"。这里基于运行时解析出的绝对路径生成目录前缀黑名单，
 // 在配置加载之后追加，优先级高于 config.json 的静态 excluded_paths。
 
-/// 生成自监控豁免的目录前缀（小写、以 `\` 结尾，与分发层前缀匹配语义一致）。
+/// 生成自监控豁免的目录前缀（小写、以 `\` 结尾，与分发层子串匹配语义一致）。
 ///
 /// 统一把 `/` 归一化为 `\`：ETW 事件路径使用 Windows 反斜杠，若 data_root 配置
-/// 携带正斜杠，未归一化的前缀将永远匹配不到事件路径。
+/// 携带正斜杠，未归一化的前缀将永远匹配不到事件路径。这些绝对前缀同样能被
+/// 分发层的「子串包含」匹配命中（绝对路径本身就包含该前缀）。
 fn self_monitoring_exclusions(paths: &ResolvedPaths) -> Vec<String> {
     let mut out = Vec::new();
     for dir in [

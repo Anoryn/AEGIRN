@@ -16,6 +16,9 @@ use crate::monitoring::MonitoringReceiver;
 #[derive(Clone)]
 pub struct AppState {
     pub verifier: Arc<TokenVerifier>,
+    /// 桌面壳的受限令牌校验器（可选）；命中时使用 desktop_role 而非全权角色。
+    pub desktop_verifier: Option<Arc<TokenVerifier>>,
+    pub desktop_role: Role,
     pub health: Arc<HealthAggregator>,
     pub database: Option<Database>,
     pub role: Role,
@@ -36,6 +39,8 @@ impl AppState {
     ) -> Self {
         Self {
             verifier: Arc::new(verifier),
+            desktop_verifier: None,
+            desktop_role: Role::DesktopOperator,
             health,
             database,
             role,
@@ -44,6 +49,12 @@ impl AppState {
             monitoring: None,
             data_root: None,
         }
+    }
+
+    /// 配置桌面壳受限令牌校验器（仅在服务启动时调用）。
+    pub fn with_desktop_verifier(mut self, verifier: TokenVerifier) -> Self {
+        self.desktop_verifier = Some(Arc::new(verifier));
+        self
     }
 
     /// 绑定数据根目录（仅服务启动时调用一次）。

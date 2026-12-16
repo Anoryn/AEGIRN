@@ -49,13 +49,25 @@
     "path_cache_ttl_sec": 120,
     "resolve_process_instance": true,
     "shutdown_timeout_ms": 5000,
+    "persist_open_summary_only": true,
     "excluded_paths": [
-      "C:\\Windows\\System32\\",
-      "C:\\Windows\\SysWOW64\\",
+      "c:\\windows\\system32\\",
+      "c:\\windows\\syswow64\\",
+      "c:\\windows\\apppatch\\",
+      "c:\\windows\\temp\\",
       "\\target\\debug\\",
       "\\target\\release\\",
       "\\node_modules\\",
-      "C:\\ProgramData\\Microsoft\\Windows Defender\\"
+      "\\.git\\",
+      "\\.cargo\\",
+      "\\.rustup\\",
+      "\\.cache\\",
+      "\\.workbuddy\\",
+      "\\npm-cache\\",
+      "\\appdata\\local\\temp\\",
+      "\\program files\\windowsapps\\",
+      "c:\\programdata\\microsoft\\windows defender\\",
+      "\\$recycle.bin\\"
     ]
   },
   "network_collector": {
@@ -123,5 +135,21 @@
       "max_subjects": 4096,
       "max_observations_per_subject": 64
     }
+  },
+  "maintenance": {
+    "enabled": true,
+    "interval_sec": 300,
+    "delete_batch_size": 500,
+    "max_batches_per_cycle": 200,
+    "event_retention_days": 1,
+    "event_retention_hours": 1,
+    "protected_retention_days": 1,
+    "process_retention_days": 1,
+    "stat_retention_days": 1,
+    "log_retention_days": 1,
+    "log_max_total_bytes": 52428800,
+    "db_capacity_bytes": 1610612736,
+    "db_warning_pct": 80,
+    "max_consecutive_failures": 3
   }
 }

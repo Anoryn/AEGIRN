@@ -107,11 +107,21 @@ pub struct FileCollectorConfig {
     pub resolve_process_instance: bool,
     /// 停止时等待分发任务排空队列的最长时间（毫秒）。
     pub shutdown_timeout_ms: u64,
-    /// 路径前缀黑名单：命中（忽略大小写）的文件事件在分发层直接丢弃，不进入 pipeline。
+    /// 路径黑名单：命中（忽略大小写）的文件事件在分发层直接丢弃，不进入 pipeline。
     ///
     /// 默认覆盖系统目录、编译产物目录、包管理器缓存目录等高频垃圾路径。
-    /// 前缀匹配为「开头匹配」，因此目录条目应以 `\\` 或 `/` 结尾以避免误伤同名文件。
+    /// 匹配语义为「子串包含」：条目写成前后带 `\\` 的目录片段，可命中任意盘符下的该片段。
     pub excluded_paths: Vec<String>,
+    /// Open 事件落库策略：仅落库"聚合摘要"（窗口内同一进程对同一路径重复打开过）的 Open，
+    /// 单次孤立 Open 只参与路径关联、不逐条落库。Open 不进任何检测规则，路径关联在解码/
+    /// 分发期已完成，因此该策略不影响检测与告警，仅减少文件访问历史的逐条存储量。
+    /// 设为 `false` 可恢复逐条落库。默认 `true`。
+    #[serde(default = "default_persist_open_summary_only")]
+    pub persist_open_summary_only: bool,
+}
+
+fn default_persist_open_summary_only() -> bool {
+    true
 }
 
 impl Default for FileCollectorConfig {
@@ -127,21 +137,36 @@ impl Default for FileCollectorConfig {
             resolve_process_instance: true,
             shutdown_timeout_ms: 5_000,
             excluded_paths: default_excluded_paths(),
+            persist_open_summary_only: default_persist_open_summary_only(),
         }
     }
 }
 
-/// 默认路径黑名单：系统目录、编译产物、包管理器缓存。
+/// 默认路径黑名单：系统目录、编译产物、包管理器缓存、应用运行时缓存。
 ///
-/// 全部使用反斜杠结尾的目录前缀，匹配时忽略大小写。
+/// 匹配语义为**子串包含**（忽略大小写），因此条目写成「前后带反斜杠的目录片段」，
+/// 可命中任意盘符/用户目录下的该片段（如 `\target\release\` 命中
+/// `D:\AEGIRN\backend\target\release\...`）。这些路径是公认的高频噪声源，
+/// 与终端安全检测无关，源头过滤可显著降低采集与存储压力。
 fn default_excluded_paths() -> Vec<String> {
     vec![
-        "C:\\Windows\\System32\\".to_string(),
-        "C:\\Windows\\SysWOW64\\".to_string(),
+        "c:\\windows\\system32\\".to_string(),
+        "c:\\windows\\syswow64\\".to_string(),
+        "c:\\windows\\apppatch\\".to_string(),
+        "c:\\windows\\temp\\".to_string(),
         "\\target\\debug\\".to_string(),
         "\\target\\release\\".to_string(),
         "\\node_modules\\".to_string(),
-        "C:\\ProgramData\\Microsoft\\Windows Defender\\".to_string(),
+        "\\.git\\".to_string(),
+        "\\.cargo\\".to_string(),
+        "\\.rustup\\".to_string(),
+        "\\.cache\\".to_string(),
+        "\\.workbuddy\\".to_string(),
+        "\\npm-cache\\".to_string(),
+        "\\appdata\\local\\temp\\".to_string(),
+        "\\program files\\windowsapps\\".to_string(),
+        "c:\\programdata\\microsoft\\windows defender\\".to_string(),
+        "\\$recycle.bin\\".to_string(),
     ]
 }
 

@@ -3,6 +3,7 @@
 //! 仅监听 127.0.0.1，所有请求必须经过令牌校验、权限校验、超时控制与审计记录。
 //! 本模块不实现业务逻辑，只负责协议转换与请求调度。
 
+pub mod audit;
 pub mod firewall;
 pub mod middleware;
 pub mod process_kill;

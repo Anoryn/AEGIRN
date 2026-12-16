@@ -497,6 +497,16 @@ impl BatchEventSink for WalBatchSink {
     fn name(&self) -> &'static str {
         "wal-batch-sink"
     }
+
+    async fn record_drop(
+        &self,
+        source: &str,
+        reason: &str,
+        count: u64,
+        detail: &str,
+    ) -> AEGIRNResult<()> {
+        crate::batch_writer::record_drop(&self.db, source, reason, count, detail).await
+    }
 }
 
 /// 无数据库的降级模式：只写 WAL，从不确认。

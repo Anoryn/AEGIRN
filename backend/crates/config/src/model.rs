@@ -87,8 +87,11 @@ pub struct MaintenanceConfig {
     pub delete_batch_size: u32,
     /// 单个周期内每个目标的最大批次数（限制单次工作量）。
     pub max_batches_per_cycle: u32,
-    /// 普通事件保留天数（process/file/network/dns 且 severity < 3）。
+    /// 普通事件保留天数（process/file/network/dns 且 severity < 3）；未设置小时覆盖值时使用。
     pub event_retention_days: u32,
+    /// 普通事件保留小时数（>= 1）；未设置或为 null 时使用 `event_retention_days`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_retention_hours: Option<u32>,
     /// 重要安全数据（告警/高风险/审计/安全类）保留天数；0 = 永不按时间删除。
     pub protected_retention_days: u32,
     /// 进程归因实例保留天数（应 ≥ 重要数据保留期，保护仍在引用的上下文）。
@@ -131,6 +134,7 @@ impl Default for MaintenanceConfig {
             delete_batch_size: 500,
             max_batches_per_cycle: 1000,
             event_retention_days: 3,
+            event_retention_hours: None,
             protected_retention_days: 90,
             process_retention_days: 90,
             stat_retention_days: 3,
@@ -140,7 +144,7 @@ impl Default for MaintenanceConfig {
             // security_event 分区逻辑占用约 1.39GiB；仓库+backend/target+外置缓存约 3.1GiB。
             // 按项目 5GB 总预算反推，数据库可分配上限约 1.6GiB；取 1536MiB 留出余量。
             // 尚无 3 天连续增长数据，后续需按真实增长复核；不构成 MySQL 硬配额。
-            db_capacity_bytes: 1536 * 1024 * 1024,
+            db_capacity_bytes: 2 * 1024 * 1024 * 1024,
             db_warning_pct: 80,
             max_consecutive_failures: 3,
             // 依据：数据库卷与构建产物同盘时，保留 5GiB 可避免一次构建（目标 10GB 上限
@@ -177,6 +181,11 @@ impl MaintenanceConfig {
         if self.event_retention_days == 0 {
             return Err(AEGIRNError::Config(
                 "maintenance.event_retention_days must be >= 1".to_string(),
+            ));
+        }
+        if self.event_retention_hours == Some(0) {
+            return Err(AEGIRNError::Config(
+                "maintenance.event_retention_hours must be >= 1".to_string(),
             ));
         }
         if self.db_warning_pct == 0 || self.db_warning_pct > 100 {
@@ -461,6 +470,32 @@ mod tests {
         let cfg = AppConfig::default();
         cfg.validate().unwrap();
         assert_eq!(cfg.server.bind, "127.0.0.1");
+    }
+
+    #[test]
+    fn ordinary_event_retention_hours_are_optional_and_must_be_positive() {
+        for legacy in [
+            r#"{"maintenance":{"event_retention_days":1}}"#,
+            r#"{"maintenance":{"event_retention_days":1,"event_retention_hours":null}}"#,
+        ] {
+            let config: AppConfig = serde_json::from_str(legacy).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.maintenance.event_retention_days, 1);
+            assert_eq!(config.maintenance.event_retention_hours, None);
+            let json = serde_json::to_value(&config).unwrap();
+            assert!(json["maintenance"].get("event_retention_hours").is_none());
+        }
+
+        let mut config: AppConfig =
+            serde_json::from_str(r#"{"maintenance":{"event_retention_hours":12}}"#).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.maintenance.event_retention_days, 3);
+        assert_eq!(config.maintenance.event_retention_hours, Some(12));
+
+        config.maintenance.event_retention_hours = Some(0);
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.code(), "E_CONFIG");
+        assert!(error.to_string().contains("maintenance.event_retention_hours"));
     }
 
     #[test]

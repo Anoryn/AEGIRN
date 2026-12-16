@@ -277,6 +277,14 @@ impl AlertAggregator {
     /// 未到期时只合并；到期时先输出该周期，再开启新周期（旧告警随 `closed` 返回）。
     pub fn offer(&mut self, alert: UnifiedEvent, now: DateTime<Utc>) -> OfferResult {
         self.counters.raw_triggers.fetch_add(1, Relaxed);
+        // 关键告警（Critical）首报不受普通冷却/聚合窗口抑制，立即输出。
+        if alert.severity == aegirn_event_model::Severity::Critical {
+            self.counters.alerts_emitted.fetch_add(1, Relaxed);
+            return OfferResult {
+                outcome: Some(OfferOutcome::Emitted),
+                closed: vec![alert],
+            };
+        }
         if !self.config.enabled {
             return OfferResult {
                 outcome: Some(OfferOutcome::Emitted),
@@ -948,6 +956,23 @@ mod tests {
             assert_eq!(result.closed.len(), 1);
         }
         assert!(agg.flush_due(at(1000)).is_empty());
+    }
+
+    #[test]
+    fn critical_first_reports_bypass_cooldown() {
+        let instance = InstanceId::new();
+        let mut agg = AlertAggregator::new(cfg());
+        for tick in 0..5i64 {
+            let result = agg.offer(
+                alert("net.high_conn_rate", Some(instance), Severity::Critical, at(tick)),
+                at(tick),
+            );
+            assert_eq!(result.closed.len(), 1, "Critical 首报必须立即输出，不受冷却抑制");
+            assert_eq!(result.closed[0].severity, Severity::Critical);
+        }
+        let metrics = agg.metrics();
+        assert_eq!(metrics.alerts_emitted, 5);
+        assert_eq!(metrics.cooldown_suppressed, 0, "关键告警不得计入普通冷却抑制");
     }
 }
 
