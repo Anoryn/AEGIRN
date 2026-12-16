@@ -146,6 +146,11 @@ fn desktop_token_file() -> Option<String> {
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
     let path = base.join("AEGIRN Security").join("desktop.token");
     let raw = std::fs::read_to_string(path).ok()?;
+    parse_desktop_token(&raw)
+}
+
+/// 解析桌面令牌文件内容（`AEGIRN_DESKTOP_TOKEN=...` 或单行裸令牌）。
+fn parse_desktop_token(raw: &str) -> Option<String> {
     for line in raw.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') {
@@ -389,5 +394,16 @@ mod tests {
         assert_eq!(json["last_error"], OFFLINE_MESSAGE);
         assert!(json["exit_code"].is_null());
         assert!(!json.to_string().contains("token"));
+    }
+
+    #[test]
+    fn parses_desktop_token_file_formats() {
+        assert_eq!(
+            parse_desktop_token("# c\nAEGIRN_DESKTOP_TOKEN=abc123\n"),
+            Some("abc123".to_string())
+        );
+        assert_eq!(parse_desktop_token("plain-token\n"), Some("plain-token".to_string()));
+        assert_eq!(parse_desktop_token("AEGIRN_API_TOKEN=admin\n"), None, "不得接受全权令牌键");
+        assert_eq!(parse_desktop_token(""), None);
     }
 }

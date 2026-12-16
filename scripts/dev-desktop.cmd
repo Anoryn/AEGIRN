@@ -124,9 +124,12 @@ REM Desktop scoped token (limited role; never the admin token).
 > "%SERVICE_ENV_DIR%\desktop.token" echo # AEGIRN desktop scoped token.
 >> "%SERVICE_ENV_DIR%\desktop.token" echo AEGIRN_DESKTOP_TOKEN=%DESKTOP_TOKEN%
 REM Secrets: SYSTEM read-only + Administrators full (no Users access).
-icacls "%SERVICE_ENV_FILE%" /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" >nul 2>&1
-icacls "%SERVICE_ENV_DIR%\service.public.env" /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" >nul 2>&1
-icacls "%SERVICE_ENV_DIR%\desktop.token" /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" >nul 2>&1
+icacls "%SERVICE_ENV_FILE%" /inheritance:r /remove:g "*S-1-5-32-545" "*S-1-1-0" "*S-1-5-11" >nul 2>&1
+icacls "%SERVICE_ENV_FILE%" /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" >nul 2>&1
+icacls "%SERVICE_ENV_DIR%\service.public.env" /inheritance:r /remove:g "*S-1-1-0" "*S-1-5-11" >nul 2>&1
+icacls "%SERVICE_ENV_DIR%\service.public.env" /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" >nul 2>&1
+icacls "%SERVICE_ENV_DIR%\desktop.token" /inheritance:r /remove:g "*S-1-5-32-545" "*S-1-1-0" "*S-1-5-11" >nul 2>&1
+icacls "%SERVICE_ENV_DIR%\desktop.token" /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" >nul 2>&1
 
 echo       bootstrap file     = %SERVICE_ENV_FILE%
 echo       desktop token file = %SERVICE_ENV_DIR%\desktop.token

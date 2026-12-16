@@ -19,6 +19,7 @@ use aegirn_auth::{Permission, Role, TokenVerifier};
 use aegirn_diagnostics::HealthAggregator;
 
 const TOKEN: &str = "rbac-security-test-token-0123456789abcdef";
+const DESKTOP_TOKEN: &str = "rbac-desktop-scoped-token-0123456789abcdef";
 
 /// 4 个风险事件端点 + 规则清单：全部映射到 `ReadAlerts`。
 const ALERT_PATHS: [&str; 4] = [
@@ -418,4 +419,27 @@ fn permission_mapping_is_deny_by_default() {
         required_permission(&Method::GET, "/api/v1/unknown-endpoint"),
         None
     );
+}
+
+#[tokio::test]
+async fn desktop_token_authenticates_with_scoped_role_and_rejects_others() {
+    let state = state(Role::Administrator)
+        .with_desktop_verifier(TokenVerifier::from_token(DESKTOP_TOKEN));
+    let router = build_router(state);
+    let (status, _body, _headers, _bytes) = call(
+        &router,
+        Method::GET,
+        "/api/v1/health",
+        Some(&format!("Bearer {DESKTOP_TOKEN}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "桌面受限令牌应按逐请求权限授权通过");
+    let (status, _body, _headers, _bytes) = call(
+        &router,
+        Method::GET,
+        "/api/v1/health",
+        Some("Bearer not-a-valid-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

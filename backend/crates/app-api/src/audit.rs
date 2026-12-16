@@ -137,4 +137,41 @@ mod tests {
         assert_eq!(records[1].2.as_deref(), Some("success"));
         db.close().await;
     }
+
+    #[tokio::test]
+    async fn result_audit_failure_preserves_unknown_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect_sqlite(&dir.path().join("audit_unknown.db"), 5_000)
+            .await
+            .unwrap();
+        aegirn_storage::run_migrations(&db).await.unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_result_audit BEFORE INSERT ON audit_log \
+             WHEN NEW.phase = 'result' BEGIN SELECT RAISE(ABORT, 'forced result failure'); END",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let state = state_with_db(Some(db.clone()));
+        begin(&state, "req-unknown", "quarantine.delete", "id-1")
+            .await
+            .unwrap();
+        let error = finish(
+            &state,
+            "req-unknown",
+            "quarantine.delete",
+            "id-1",
+            "success",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::Database));
+        let records = aegirn_audit::records_for_request(pool, "req-unknown")
+            .await
+            .unwrap();
+        let phases: Vec<String> = records.into_iter().map(|row| row.0).collect();
+        assert_eq!(phases, vec!["intent".to_string(), "unknown".to_string()]);
+        db.close().await;
+    }
 }

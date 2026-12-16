@@ -2,6 +2,10 @@
 # Must be run as Administrator (right-click PowerShell -> Run as Administrator).
 # Usage: powershell.exe -ExecutionPolicy Bypass -File .\install-service.ps1
 
+param(
+    [string]$DesktopUserSid = ''
+)
+
 $ErrorActionPreference = 'Stop'
 
 $ServiceName = 'AegirnService'
@@ -27,6 +31,72 @@ if (-not (Test-Path $BinaryPath)) {
 }
 $BinaryPath = (Resolve-Path $BinaryPath).Path
 Write-Host "[OK] Service binary: $BinaryPath" -ForegroundColor Green
+
+# 2.1 Production bootstrap secrets + ACL verification (least privilege)
+$identitySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ([string]::IsNullOrWhiteSpace($DesktopUserSid)) {
+    $DesktopUserSid = $identitySid
+}
+$EnvDir = Join-Path $env:ProgramData 'AEGIRN Security'
+$EnvFile = Join-Path $EnvDir 'service.env'
+$PublicEnvFile = Join-Path $EnvDir 'service.public.env'
+$DesktopTokenFile = Join-Path $EnvDir 'desktop.token'
+
+if (-not (Test-Path -LiteralPath $EnvFile)) {
+    Write-Error "Missing $EnvFile. Run scripts\configure-service-env.ps1 -Token <admin-token> first."
+    exit 1
+}
+
+# Ensure directory itself is not user-writable.
+& icacls.exe $EnvDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+
+$envLines = Get-Content -LiteralPath $EnvFile
+$configPath = ($envLines | Where-Object { $_ -match '^AEGIRN_CONFIG_PATH=' } | Select-Object -First 1)
+$dataDir = ($envLines | Where-Object { $_ -match '^AEGIRN_DATA_DIR=' } | Select-Object -First 1)
+$desktopLine = ($envLines | Where-Object { $_ -match '^AEGIRN_DESKTOP_TOKEN=' } | Select-Object -First 1)
+if (-not $desktopLine) {
+    $bytes = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $desktopToken = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    Add-Content -LiteralPath $EnvFile -Value "AEGIRN_DESKTOP_TOKEN=$desktopToken" -Encoding Ascii
+} else {
+    $desktopToken = $desktopLine.Substring('AEGIRN_DESKTOP_TOKEN='.Length)
+}
+$publicLines = @(
+    '# AEGIRN non-sensitive runtime config (no secrets).',
+    $(if ($configPath) { $configPath } else { '' }),
+    $(if ($dataDir) { $dataDir } else { '' })
+) | Where-Object { $_ -ne '' }
+Set-Content -LiteralPath $PublicEnvFile -Value $publicLines -Encoding Ascii
+$desktopLines = @(
+    '# AEGIRN desktop scoped token (limited role; never the admin token).',
+    "AEGIRN_DESKTOP_TOKEN=$desktopToken"
+)
+Set-Content -LiteralPath $DesktopTokenFile -Value $desktopLines -Encoding Ascii
+
+# Secrets: SYSTEM read, Administrators full; Users no access.
+& icacls.exe $EnvFile /inheritance:r /remove:g "*S-1-5-32-545" "*S-1-1-0" "*S-1-5-11" | Out-Null
+& icacls.exe $EnvFile /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" | Out-Null
+# Public non-sensitive config: Users read.
+& icacls.exe $PublicEnvFile /inheritance:r /remove:g "*S-1-1-0" "*S-1-5-11" | Out-Null
+& icacls.exe $PublicEnvFile /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" | Out-Null
+# Desktop scoped token: only the desktop user SID (if not elevated as that user).
+& icacls.exe $DesktopTokenFile /inheritance:r /remove:g "*S-1-5-32-545" "*S-1-1-0" "*S-1-5-11" | Out-Null
+& icacls.exe $DesktopTokenFile /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*${DesktopUserSid}:(R)" | Out-Null
+
+function Get-PathSids {
+    param([string]$Path)
+    return @((Get-Acl -LiteralPath $Path).Access | ForEach-Object {
+        try { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
+        catch { [string]$_.IdentityReference }
+    })
+}
+$usersSid = 'S-1-5-32-545'
+if ((Get-PathSids $EnvFile) -contains $usersSid) { throw "ACL verification failed: service.env readable by Users" }
+if ((Get-PathSids $DesktopTokenFile) -contains $usersSid) { throw "ACL verification failed: desktop.token readable by Users" }
+if ((Get-PathSids $DesktopTokenFile) -notcontains $DesktopUserSid) { throw "ACL verification failed: desktop.token lacks desktop user SID" }
+if ((Get-PathSids $PublicEnvFile) -notcontains $usersSid) { throw "ACL verification failed: service.public.env lacks Users read" }
+Write-Host "[OK] Production ACL verified (service.env/desktop.token isolated; public config readable)" -ForegroundColor Green
 
 # 3. Remove existing service if present
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue

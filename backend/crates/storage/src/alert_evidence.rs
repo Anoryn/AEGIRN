@@ -535,4 +535,46 @@ mod tests {
         assert!(cursor.0.is_none(), "失败批次不得推进游标");
         db.close().await;
     }
+
+    #[tokio::test]
+    async fn backfill_resumes_from_cursor_and_is_idempotent() {
+        use chrono::TimeDelta;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("resume.db")).await;
+        let base = Utc::now() - TimeDelta::minutes(10);
+        let e1 = uuid::Uuid::new_v4().to_string();
+        let e2 = uuid::Uuid::new_v4().to_string();
+        insert_event(&db, &e1, "file", serde_json::json!({"path":"C:\\1"}), base).await;
+        insert_event(&db, &e2, "file", serde_json::json!({"path":"C:\\2"}), base).await;
+        let a1 = uuid::Uuid::new_v4().to_string();
+        let a2 = uuid::Uuid::new_v4().to_string();
+        insert_event(&db, &a1, "alert", serde_json::json!({"source_event_ids": [e1]}), base).await;
+        insert_event(
+            &db,
+            &a2,
+            "alert",
+            serde_json::json!({"source_event_ids": [e2]}),
+            base + TimeDelta::seconds(1),
+        )
+        .await;
+        // 模拟上次中断：游标已到 a1，扫描计数为 1。
+        sqlx::query(
+            "UPDATE alert_evidence_backfill_state SET complete = 0, total_alerts = 2, \
+             alerts_scanned = 1, last_event_time = ?, last_event_id = ? WHERE singleton = 1",
+        )
+        .bind(base)
+        .bind(&a1)
+        .execute(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        let report = backfill(&db).await.unwrap();
+        assert!(report.complete);
+        assert_eq!(report.alerts_scanned, 2, "恢复后只扫描游标之后的告警");
+        assert_eq!(alert_evidence_ids(&db, &a2).await.unwrap(), vec![e2]);
+        // 重复执行：不再重复扫描/写入。
+        let again = backfill(&db).await.unwrap();
+        assert_eq!(again.alerts_scanned, 2);
+        assert_eq!(again.references_inserted, report.references_inserted);
+        db.close().await;
+    }
 }

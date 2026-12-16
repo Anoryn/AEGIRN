@@ -25,6 +25,22 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
+/// 将 Bearer 令牌解析为本次请求的角色：全权令牌使用 `state.role`，
+/// 桌面受限令牌使用 `state.desktop_role`，其余返回 None。
+pub(crate) fn resolve_role(state: &AppState, token: &str) -> Option<aegirn_auth::Role> {
+    if state.verifier.verify(token) {
+        Some(state.role)
+    } else if state
+        .desktop_verifier
+        .as_ref()
+        .is_some_and(|verifier| verifier.verify(token))
+    {
+        Some(state.desktop_role)
+    } else {
+        None
+    }
+}
+
 /// 全局认证中间件：校验令牌 → 校验基础读权限 → 关联 ID → 审计。
 pub async fn authenticate(
     State(state): State<AppState>,
@@ -53,15 +69,7 @@ pub async fn authenticate(
         }
     };
 
-    let role = if state.verifier.verify(token) {
-        state.role
-    } else if state
-        .desktop_verifier
-        .as_ref()
-        .is_some_and(|verifier| verifier.verify(token))
-    {
-        state.desktop_role
-    } else {
+    let Some(role) = resolve_role(&state, token) else {
         warn!(path = %path, "rejected request with invalid token");
         return finish(
             ApiFailure::new(ErrorCode::Unauthorized, "valid bearer token required").into_response(),
@@ -136,5 +144,24 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", HeaderValue::from_static("Bearer "));
         assert_eq!(bearer_token(&headers), None);
+    }
+
+    #[test]
+    fn resolves_admin_and_desktop_tokens_to_distinct_roles() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use aegirn_auth::{Role, TokenVerifier};
+        use crate::state::AppState;
+        let state = AppState::new(
+            TokenVerifier::from_token("admin-token"),
+            Arc::new(aegirn_diagnostics::HealthAggregator::new()),
+            None,
+            Role::Administrator,
+            Duration::from_secs(2),
+        )
+        .with_desktop_verifier(TokenVerifier::from_token("desktop-token"));
+        assert_eq!(resolve_role(&state, "admin-token"), Some(Role::Administrator));
+        assert_eq!(resolve_role(&state, "desktop-token"), Some(Role::DesktopOperator));
+        assert_eq!(resolve_role(&state, "other-token"), None);
     }
 }

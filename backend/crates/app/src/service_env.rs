@@ -15,10 +15,9 @@
 //!
 //! 安全约束：
 //! - 只接受白名单键，绝不把文件内容当作任意环境注入；
-//! - 文件位于 `%ProgramData%`（普通用户可读、仅管理员可写），令牌对本地用户
-//!   可见 —— 这与机器级环境变量（HKLM Environment 同样所有用户可读）等价，
-//!   本机回环 API 的威胁模型是浏览器 CSRF，不是同一台机器上的多用户隔离；
-//!   生产安装器应进一步收紧 ACL（SYSTEM + Administrators）。
+//! - 布置安全边界：`service.env` 仅 SYSTEM/Administrators 可读，普通用户不可读；
+//!   非敏感配置拆到 `service.public.env`；桌面壳使用单独的受限令牌文件
+//!   `desktop.token`（仅桌面用户 SID 可读），由安装器/配置脚本强制 ACL 校验。
 //! - 令牌不写日志；本模块只在内存中设置环境变量。
 
 use std::path::PathBuf;

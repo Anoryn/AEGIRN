@@ -1153,4 +1153,52 @@ mod tests {
         assert!(records.iter().all(|(_, source)| source == "batch_writer.protect"));
         db.close().await;
     }
+
+    #[tokio::test]
+    async fn protect_drop_record_failure_returns_error_and_rolls_back_batch() {
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("drop_fail.db")).await;
+        let pool = db.sqlite_pool().unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_drop_record BEFORE INSERT ON drop_record \
+             BEGIN SELECT RAISE(ABORT, 'forced drop_record failure'); END",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let guard = Arc::new(CapacityGuard::new(1000, 80));
+        guard.observe(1000);
+        let writer = BatchWriter::new(BatchWriterConfig {
+            max_retries: 0,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_capacity_guard(guard);
+        let make = |severity: Severity| {
+            UnifiedEvent::new(
+                DeviceId::new(),
+                EventType::File,
+                Utc::now(),
+                "drop-fail",
+                severity,
+                serde_json::json!({}),
+            )
+        };
+        // 部分丢弃批次：drop_record 失败必须整体回滚并返回错误。
+        let result = writer
+            .write_batch(&db, &[make(Severity::Low), make(Severity::High)])
+            .await;
+        assert!(result.is_err(), "丢弃记录失败不得返回成功");
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0, "drop_record 失败时主事件不得提交");
+        // 整批丢弃：同样不得伪装成功。
+        let full = writer.write_batch(&db, &[make(Severity::Low)]).await;
+        assert!(full.is_err());
+        db.close().await;
+    }
 }

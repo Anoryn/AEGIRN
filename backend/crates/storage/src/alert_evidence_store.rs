@@ -327,6 +327,9 @@ pub async fn gc_unreferenced_pins(
     safety_cutoff: DateTime<Utc>,
 ) -> Result<u64, sqlx::Error> {
     let cutoff = safety_cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    // 单写事务内完成“条件判定 + 删除”：删除谓词再次校验反向索引无引用，
+    // 与写入方新增引用/刷新引用计数的事务在 SQLite 写锁上串行化，避免误删新引用。
+    let mut tx = pool.begin().await?;
     let result = sqlx::query(
         "DELETE FROM evidence_id_map WHERE pin_id IN ( \
            SELECT s.pin_id FROM evidence_pin_state s \
@@ -335,8 +338,9 @@ pub async fn gc_unreferenced_pins(
          )",
     )
     .bind(cutoff)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected())
 }
 
@@ -450,6 +454,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(removed as usize, 70);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn gc_does_not_delete_pin_that_gained_new_reference() {
+        use aegirn_event_model::{EventType, Severity};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("gc_race.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let evidence = uuid::Uuid::new_v4().to_string();
+        let alert1 = aegirn_event_model::UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Alert,
+            Utc::now(),
+            "gc-race",
+            Severity::High,
+            serde_json::json!({"rule_id": "r1", "rule_version": "1.0.0", "source_event_ids": [evidence]}),
+        );
+        writer.write_batch(&db, std::slice::from_ref(&alert1)).await.unwrap();
+        let id1 = alert1.event_id.to_string();
+        sqlx::query("DELETE FROM security_event WHERE event_id = ?")
+            .bind(&id1)
+            .execute(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        reconcile_pin_states(db.sqlite_pool().unwrap()).await.unwrap();
+        let old = (Utc::now() - chrono::TimeDelta::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE evidence_pin_state SET zero_since = ?")
+            .bind(&old)
+            .execute(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+
+        // 在 GC 判定前新增一条引用同一证据的告警。
+        let alert2 = aegirn_event_model::UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Alert,
+            Utc::now(),
+            "gc-race",
+            Severity::High,
+            serde_json::json!({"rule_id": "r2", "rule_version": "1.0.0", "source_event_ids": [evidence]}),
+        );
+        writer.write_batch(&db, std::slice::from_ref(&alert2)).await.unwrap();
+        let cutoff = (Utc::now() - chrono::TimeDelta::seconds(EVIDENCE_PIN_SAFETY_WINDOW_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let removed = gc_unreferenced_pins(
+            db.sqlite_pool().unwrap(),
+            chrono::DateTime::parse_from_rfc3339(&cutoff).unwrap().with_timezone(&Utc),
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed, 0, "新增引用后不得误删字典条目");
+        let refs = alert_evidence_ids(&db, &alert2.event_id.to_string()).await.unwrap();
+        assert_eq!(refs, vec![evidence]);
         db.close().await;
     }
 }

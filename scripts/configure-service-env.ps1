@@ -54,6 +54,8 @@ if ([string]::IsNullOrWhiteSpace($DesktopUserSid)) {
 
 $EnvDir = Join-Path $env:ProgramData 'AEGIRN Security'
 New-Item -ItemType Directory -Path $EnvDir -Force | Out-Null
+# Directory: SYSTEM/Administrators full, Users traverse/read only (no write/delete).
+& icacls.exe $EnvDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
 
 $EnvFile = Join-Path $EnvDir 'service.env'
 $PublicEnvFile = Join-Path $EnvDir 'service.public.env'
@@ -83,11 +85,36 @@ $desktopLines = @(
 Set-Content -LiteralPath $DesktopTokenFile -Value $desktopLines -Encoding Ascii
 
 # Secrets: SYSTEM read, Administrators full; Users have no access to service.env.
-& icacls.exe $EnvFile /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" | Out-Null
+& icacls.exe $EnvFile /inheritance:r /remove:g "*S-1-5-32-545" "*S-1-1-0" "*S-1-5-11" | Out-Null
+& icacls.exe $EnvFile /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" | Out-Null
 # Public non-sensitive config: Users read.
-& icacls.exe $PublicEnvFile /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" | Out-Null
+& icacls.exe $PublicEnvFile /inheritance:r /remove:g "*S-1-1-0" "*S-1-5-11" | Out-Null
+& icacls.exe $PublicEnvFile /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" | Out-Null
 # Desktop scoped token: only the desktop user SID (plus SYSTEM/Administrators) may read.
-& icacls.exe $DesktopTokenFile /inheritance:r /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*${DesktopUserSid}:(R)" | Out-Null
+& icacls.exe $DesktopTokenFile /inheritance:r /remove:g "*S-1-5-32-545" "*S-1-1-0" "*S-1-5-11" | Out-Null
+& icacls.exe $DesktopTokenFile /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*${DesktopUserSid}:(R)" | Out-Null
+
+function Get-PathSids {
+    param([string]$Path)
+    return @((Get-Acl -LiteralPath $Path).Access | ForEach-Object {
+        try { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
+        catch { [string]$_.IdentityReference }
+    })
+}
+$usersSid = 'S-1-5-32-545'
+if ((Get-PathSids $EnvFile) -contains $usersSid) {
+    throw "ACL verification failed: service.env is still readable by BUILTIN\\Users"
+}
+if ((Get-PathSids $DesktopTokenFile) -contains $usersSid) {
+    throw "ACL verification failed: desktop.token is readable by BUILTIN\\Users"
+}
+if ((Get-PathSids $DesktopTokenFile) -notcontains $DesktopUserSid) {
+    throw "ACL verification failed: desktop.token lacks desktop user SID $DesktopUserSid"
+}
+if ((Get-PathSids $PublicEnvFile) -notcontains $usersSid) {
+    throw "ACL verification failed: service.public.env is not readable by Users"
+}
+Write-Host "[OK] ACL verification passed (service.env: no Users; desktop.token: user SID only)" -ForegroundColor Green
 
 Write-Host "[OK] Service bootstrap written: $EnvFile (SYSTEM/Administrators only)" -ForegroundColor Green
 Write-Host "[OK] Public config written: $PublicEnvFile (Users read, no secrets)" -ForegroundColor Green

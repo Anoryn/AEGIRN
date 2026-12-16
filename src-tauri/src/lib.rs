@@ -44,8 +44,8 @@ fn is_trusted_console_caller(webview: &Webview) -> bool {
 
 /// 向前端提供本机 API 令牌。
 ///
-/// 令牌由安装器/开发脚本写入机器级环境变量（服务端从同一变量读取），
-/// 桌面端只读不生成、不落盘、不写日志。缺失时返回可操作的错误文案，
+/// 桌面端只读取 `%ProgramData%\AEGIRN Security\desktop.token` 中的受限作用域令牌
+/// （不读取 service.env 的全权令牌），不生成、不落盘、不写日志。缺失时返回可操作的错误文案，
 /// 前端据此提示"后台服务未启动/未配置"，而不是静默 401。
 #[tauri::command]
 fn get_api_token(webview: Webview, manager: State<'_, Arc<BackendManager>>) -> Result<String, String> {
