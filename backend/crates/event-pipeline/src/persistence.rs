@@ -1574,7 +1574,7 @@ mod tests {
     }
 
     fn overflow_scheduler(
-        sink: Arc<CaptureSink>,
+        sink: Arc<dyn BatchEventSink>,
         batch_size: usize,
         max_alerts: usize,
         injected: Vec<UnifiedEvent>,
@@ -1610,6 +1610,75 @@ mod tests {
             event: event(EventType::File, seq),
             received_at: Instant::now(),
         }
+    }
+
+    /// 包装 sink：stage/commit 行为透传给内层 CaptureSink，但 `record_drop` 恒定失败，
+    /// 用于验证耐久丢弃记录写失败被如实计数（drop_record_failures），不被吞掉。
+    struct DropRecordFailSink(Arc<CaptureSink>);
+
+    #[async_trait]
+    impl BatchEventSink for DropRecordFailSink {
+        async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
+            self.0.stage(events).await
+        }
+
+        async fn commit(
+            &self,
+            staged: &StagedBatch,
+            events: &[UnifiedEvent],
+        ) -> AEGIRNResult<BatchPersistOutcome> {
+            self.0.commit(staged, events).await
+        }
+
+        async fn record_drop(
+            &self,
+            _source: &str,
+            _reason: &str,
+            _count: u64,
+            _detail: &str,
+        ) -> AEGIRNResult<()> {
+            Err(AEGIRNError::Database("drop record unavailable".to_string()))
+        }
+
+        fn name(&self) -> &'static str {
+            "drop-record-fail-sink"
+        }
+    }
+
+    /// G5：失败路径计数——普通告警截断后写耐久丢弃记录失败，必须计入
+    /// `drop_record_failures`，截断本身照常计入 `alerts_dropped`。
+    #[tokio::test]
+    async fn drop_record_write_failure_is_counted_not_swallowed() {
+        let capture = Arc::new(CaptureSink::new());
+        let mut injected = Vec::new();
+        for index in 0..8u128 {
+            injected.push(critical_alert(index));
+        }
+        for index in 0..5u128 {
+            injected.push(ordinary_alert(index));
+        }
+        let mut scheduler = overflow_scheduler(
+            Arc::new(DropRecordFailSink(capture.clone())) as Arc<dyn BatchEventSink>,
+            2,
+            2,
+            injected,
+        );
+        scheduler.persist_batch(vec![pending_source(1)]).await;
+
+        let metrics = scheduler.counters.snapshot(&[], true);
+        assert_eq!(
+            metrics.alerts_dropped, 5,
+            "ordinary truncation is still counted honestly"
+        );
+        assert_eq!(
+            metrics.drop_record_failures, 1,
+            "the failed durable drop-record write must be counted"
+        );
+        assert_eq!(
+            capture.committed_count(),
+            9,
+            "source event + all Critical alerts still committed"
+        );
     }
 
     #[tokio::test]

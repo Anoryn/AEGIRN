@@ -787,4 +787,64 @@ mod tests {
         assert_eq!(snapshot.closing.received, 10_000);
         assert!(snapshot.identity_ok);
     }
+
+    #[test]
+    fn run_ledger_observe_total_records_real_deltas_and_ignores_regressions() {
+        let ledger = RunLedger::new("observe");
+        // 首次采样只建立基线，不产生虚假增量。
+        ledger.observe_total(RunStatKind::Received, 100);
+        assert_eq!(ledger.snapshot().added.received, 0);
+        // 真实区间增量。
+        ledger.observe_total(RunStatKind::Received, 140);
+        assert_eq!(ledger.snapshot().added.received, 40);
+        // 计数器回退（重启边界）：不产生负增量，也不清空已累积的真实增量。
+        ledger.observe_total(RunStatKind::Received, 120);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.added.received, 40, "regression must not create a delta");
+        // 新基线之后继续累计真实增量。
+        ledger.observe_total(RunStatKind::Received, 150);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.added.received, 70);
+        assert_eq!(snapshot.closing.received, 70);
+        assert!(snapshot.identity_ok);
+    }
+
+    #[test]
+    fn run_ledger_closes_identity_for_every_kind_including_failure_paths() {
+        let kinds = [
+            RunStatKind::EtwEventsLost,
+            RunStatKind::Received,
+            RunStatKind::Persisted,
+            RunStatKind::Filtered,
+            RunStatKind::Quarantined,
+            RunStatKind::Dropped,
+            RunStatKind::DropRecordFailures,
+            RunStatKind::GcDeleted,
+            RunStatKind::GcPausedCycles,
+            RunStatKind::GcFailures,
+        ];
+        let ledger = RunLedger::new("all-kinds");
+        for (index, kind) in kinds.iter().enumerate() {
+            // 正常路径 + 失败路径（如 drop_record 写失败 / GC 失败）都按真实事件计数。
+            ledger.add(*kind, (index as u64 + 1) * 7);
+            if index % 2 == 0 {
+                ledger.delete(*kind, 3);
+            }
+            ledger.observe_total(*kind, index as u64 * 11 + 5);
+            ledger.observe_total(*kind, index as u64 * 11 + 9);
+        }
+        let snapshot = ledger.snapshot();
+        for (index, kind) in kinds.iter().enumerate() {
+            let expected = (index as u64 + 1) * 7 - if index % 2 == 0 { 3 } else { 0 } + 4;
+            assert_eq!(
+                snapshot.closing.get(*kind),
+                expected,
+                "closing = opening + added - deleted must hold for {kind:?}"
+            );
+            assert_eq!(snapshot.added.get(*kind), (index as u64 + 1) * 7 + 4);
+            assert_eq!(snapshot.deleted.get(*kind), if index % 2 == 0 { 3 } else { 0 });
+        }
+        assert!(snapshot.identity_ok);
+        assert!(!snapshot.overflow_or_underflow);
+    }
 }

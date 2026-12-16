@@ -1125,4 +1125,34 @@ mod tests {
         assert!(!over.sqlite_journal_size_limit_is_hard_limit);
         assert!(over.sqlite_journal_size_limit_basis.contains("soft truncation"));
     }
+
+    /// G5：`run_ledger` 的暴露载荷必须携带真实账本快照（closing = opening + added
+    /// − deleted 自洽），而不是测试模拟值或写死常量。
+    #[test]
+    fn run_ledger_is_published_with_self_consistent_real_counters() {
+        use aegirn_app_common::metrics::{RunLedger, RunStatKind};
+
+        let ledger = RunLedger::new("run-api");
+        ledger.add(RunStatKind::Received, 25);
+        ledger.add(RunStatKind::Persisted, 20);
+        ledger.add(RunStatKind::Filtered, 2);
+        ledger.add(RunStatKind::Dropped, 3);
+        let snapshot = ledger.snapshot();
+        assert!(snapshot.identity_ok);
+        assert_eq!(snapshot.closing.received, 25);
+
+        let mut metrics = metrics_with(None);
+        metrics.run_ledger = Some(snapshot);
+        let json = serde_json::to_value(&metrics).unwrap();
+        let published = &json["run_ledger"];
+        assert_eq!(published["run_id"], "run-api");
+        assert_eq!(published["identity_ok"], true);
+        assert_eq!(published["opening"]["received"], 0);
+        assert_eq!(published["added"]["received"], 25);
+        assert_eq!(published["deleted"]["received"], 0);
+        assert_eq!(published["closing"]["received"], 25);
+        assert_eq!(published["closing"]["persisted"], 20);
+        assert_eq!(published["closing"]["filtered"], 2);
+        assert_eq!(published["added"]["dropped"], 3);
+    }
 }
