@@ -139,3 +139,14 @@ pub const SESSION_MIN_BUFFERS: u32 = 16;
 pub const SESSION_MAX_BUFFERS: u32 = 64;
 /// 刷盘周期（秒）。实时会话下用于降低事件可见延迟。
 pub const SESSION_FLUSH_TIMER_SEC: u32 = 1;
+
+// ---- 会话停止与残留恢复（N7：服务异常终止不泄漏 ETW 实时会话） ----
+
+/// 会话名统一前缀。启动恢复**只**接管精确同名且带此前缀的会话；
+/// 不带此前缀的同名会话一律拒绝触碰（宁可不启动，不误停第三方/系统会话）。
+pub const SESSION_NAME_PREFIX: &str = "AEGIRN-";
+
+/// `ControlTraceW(STOP)` 的最大尝试次数（有界重试，含首次）。
+pub const ETW_STOP_MAX_ATTEMPTS: u32 = 3;
+/// 停止重试的基础退避（毫秒）：第 n 次重试前等待 `BASE * n`。
+pub const ETW_STOP_RETRY_BACKOFF_MS: u64 = 200;
