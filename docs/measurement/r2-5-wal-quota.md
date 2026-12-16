@@ -50,9 +50,67 @@ cargo test -p aegirn-app-api --offline --lib monitoring::tests
 cargo test -p aegirn-app --offline --test real_pipeline_wal monitoring_exposes_tier_breakdown_multi_window_and_wal_quota_report
 ```
 
-## 4. 未完成/阻塞
+## 4. 三值区分口径（R2-5 补强核实结论）
+
+应用配额、单段上限、实测峰值是三个独立口径，代码与报告中显式区分、不得互相替代：
+
+| 口径 | 字段 | 来源 | 位置 |
+|---|---|---|---|
+| 应用配额 | `WalSpaceUsage.quota_bytes` / `WalQuotaReport.total_quota_bytes` | 配置值（写入前 `check_space()` 拒绝阈值） | `wal/manager.rs`、`app-api/monitoring.rs` |
+| 单段上限 | `WalSpaceUsage.segment_limit_bytes` / `WalQuotaReport.segment_limit_bytes`（配置另以 `max_segment_size_bytes` 暴露） | 配置值（轮转阈值），**不是测量值** | 同上 |
+| 实测峰值 | `WalMetrics.peak_wal_bytes` / `WalQuotaReport.peak_wal_bytes` | 目录扫描实测的 WAL 目录顶层文件字节高水位 | `wal/manager.rs` |
+| 实测当前值 | `WalSpaceUsage.wal_bytes` / `WalQuotaReport.wal_bytes` | 目录扫描实测当前物理字节（峰值同口径的现值） | 同上 |
+
+命名澄清：`peak_wal_bytes` 是**应用 WAL 目录**的物理字节峰值（与 `wal_bytes` 同口径），
+不是 SQLite `-wal` 文件的峰值；SQLite `-wal` 只测当前大小（`SqliteFileBytes.wal_bytes` /
+`WalQuotaReport.sqlite_wal_bytes`），没有峰值跟踪，如实记录该限制。
+
+## 5. 文件级测量与卷余量（R2-5 补强核实结论）
+
+- **三件套**：`SqliteFileBytes`（`storage/src/measurement.rs`）分别记录主库
+  `main_bytes`、`-wal` 的 `wal_bytes`、`-shm` 的 `shm_bytes`，各带 `present` 标志；
+  缺失侧车按 0 字节 + `present=false` 如实报告，不伪造文件。汇总口径
+  `total_bytes = main + 实际存在的侧车`。`database.rs` 另有 `sqlite_file_bytes()`
+  汇总三件套总字节。
+- **卷余量**（两处独立探测，可能是不同卷，不合并）：
+  - `StorageMeasurement.volume_free_bytes`：**数据库所在卷**剩余字节（fs2 探测
+    `sqlite_path` 父目录；失败为 `None`，不伪造 0）。
+  - `WalSpaceUsage.disk_free_bytes`（及 `WalQuotaReport.disk_free_bytes`）：
+    **WAL 目录所在卷**剩余字节（fs2 探测 `config.dir`；探测失败时
+    `metrics().space` 整体为 `None`，不降级为 0）。
+  - 只读探测，不做任何清理动作；`retention.rs` 的 `disk_free_bytes` 观测逻辑
+    与此同源（fs2 `available_space`），未复用其策略字段。
+- **测试锚点**：`measurement::tests::file_trio_reports_missing_sidecars_as_zero_and_volume_free_is_real`、
+  `wal::manager::tests::quota_segment_limit_and_peak_are_reported_as_distinct_values`。
+
+## 6. 峰值边界语义（如实记录，未改变任何策略）
+
+- **计数/重置语义**：峰值由 `AtomicU64::fetch_max` 维护，是进程内单调高水位；
+  每次目录扫描（append/ack 路径的 `update_space_status`、`metrics()` 采样）都用
+  实测当前字节尝试推高。已确认段被回收使 `wal_bytes` 下降时，峰值**不回退**
+  （避免回收后峰值变小掩盖历史越界）；ACK 记录写入本身计入峰值（真实字节增长）。
+- **采样遗漏（已知低估风险）**：峰值只在上述扫描点采样。若在两次扫描之间 WAL
+  目录字节先增长后被完全截断/回收（例如一次大批量写入后立刻全部确认回收），
+  中间的瞬时峰值不会被采到，`peak_wal_bytes` 可能低估真实瞬时峰值。生产配置
+  `EveryRecord` 每次写入都触发扫描，遗漏窗口极小，但语义上如实记录该限制。
+- **服务重启/异常退出**：峰值**不持久化**。`WalManager::open` 创建新的
+  `WalOperations`，峰值从 0 开始；`metrics()` 的第一次目录扫描把它重建为重启后
+  的实测目录字节。进程崩溃后重启，崩溃前历史峰值丢失（即使重启后段文件更大，
+  也只能重建为重启后实测值，不恢复崩溃前峰值）；若重启前段文件被外部截断，
+  新峰值等于剩余文件的实测字节。锚点测试：
+  `wal::manager::tests::peak_wal_bytes_never_regresses_when_confirmed_segments_are_recycled`、
+  `wal::manager::tests::peak_wal_bytes_is_re_established_from_scan_after_reopen_not_persisted`。
+- **测量分支已知限制（未改，仅记录）**：`measure_app_wal` 对「目录存在但读取
+  失败」返回 `dir_exists=true` 且全 0，与「空目录」不可区分（无独立错误字段，
+  加字段会破坏 app-api 现有结构字面量，留待暴露层配合时一并处理）。
+
+## 7. 未完成/阻塞
 
 - 现场数据库与 WAL 段文件不在仓库中，无法填写现场 `db`/`-wal`/应用段/卷余量实测值；
   需要在实际部署机运行服务后读取 `metrics.wal_quota`、`metrics.storage` 或调用
   `aegirn_storage::measure_database` 生成真实报告。
+- 本轮补强为**测量能力**（三值区分核实、文件三件套与卷余量字段核实、峰值边界
+  语义测试与文档化），未提高任何配额、未修改存储策略、未新增现场数据。
+- 峰值不持久化导致的崩溃后峰值丢失为如实记录的语义，非本轮修复范围；如需跨重启
+  峰值，需要持久化高水位（涉及存储结构变更，未批准不做）。
 - 192 MiB 方案未批准，本次未修改任何配额配置。

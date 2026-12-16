@@ -26,13 +26,18 @@ use super::recovery::{recover, RecoveryReport};
 use super::segment::{encode_event_record, Durability, SegmentWriter};
 
 /// WAL 空间使用情况。
+///
+/// 三个口径显式区分，不得互相替代：
+/// - `quota_bytes`：应用配额（写入前 `check_space()` 的拒绝阈值）；
+/// - `segment_limit_bytes`：单段轮转上限（配置值，不来自测量）；
+/// - `wal_bytes`：目录扫描实测的当前物理字节（峰值在 `WalMetrics::peak_wal_bytes`）。
 #[derive(Debug, Clone, Serialize)]
 pub struct WalSpaceUsage {
     /// WAL 目录总字节数。
     pub wal_bytes: u64,
-    /// 配额上限。
+    /// 应用配额上限（`WalConfig::total_quota_bytes`，写入前检查阈值）。
     pub quota_bytes: u64,
-    /// 磁盘剩余字节。
+    /// WAL 目录所在卷的剩余字节（与数据库所在卷可能不是同一卷）。
     pub disk_free_bytes: u64,
     /// Segment 数量。
     pub segments: usize,
@@ -77,6 +82,8 @@ pub struct WalMetrics {
     pub appended_events: u64,
     pub synced_on_append_events: u64,
     /// 实测 WAL 目录物理文件字节峰值（不含子目录；与 `space.wal_bytes` 同口径）。
+    /// 语义：进程内单调不回退（`fetch_max` 高水位），段回收后不降低；不持久化，
+    /// 服务重启（含崩溃重启）后从 0 开始，由后续目录扫描重新建立。
     pub peak_wal_bytes: u64,
     pub last_error_at: Option<DateTime<Utc>>,
     pub append_latency: Option<LatencySnapshot>,
@@ -1097,6 +1104,144 @@ mod tests {
         assert_eq!(space.wal_bytes, actual);
         assert!(metrics.peak_wal_bytes >= actual);
         wal.shutdown().await.unwrap();
+    }
+
+    /// R2-5：三值区分——应用配额、单段上限、实测峰值是三个独立口径，
+    /// 不得混用（配额与单段上限来自配置，峰值来自目录扫描测量）。
+    #[tokio::test]
+    async fn quota_segment_limit_and_peak_are_reported_as_distinct_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WalConfig {
+            dir: dir.path().to_path_buf(),
+            max_segment_size: 1024,
+            total_quota_bytes: 8192,
+            min_free_disk_bytes: 0,
+            flush: FlushPolicy::EveryRecord,
+            ..Default::default()
+        };
+        let (wal, _) = WalManager::open(cfg.clone()).unwrap();
+        for _ in 0..6 {
+            let _ = wal.append(&sample_event()).await.unwrap();
+        }
+        let metrics = wal.metrics().unwrap();
+        let space = metrics.space.as_ref().unwrap();
+        // 应用配额与单段上限都来自配置，但语义不同且值不同。
+        assert_eq!(space.quota_bytes, 8192);
+        assert_eq!(space.segment_limit_bytes, 1024);
+        assert!(
+            metrics.peak_wal_bytes >= space.wal_bytes,
+            "peak must cover the latest measured directory size"
+        );
+        assert_ne!(
+            space.quota_bytes, space.segment_limit_bytes,
+            "quota and per-segment limit must stay distinguishable"
+        );
+        // 峰值是测量值而非配置值：大于单段上限（多段累计），且不超过
+        // 配额 + 单次写入越界余量（非原子预占允许越过配额，见 check_space 口径）。
+        assert!(metrics.peak_wal_bytes > space.segment_limit_bytes);
+        assert!(
+            metrics.peak_wal_bytes < space.quota_bytes + cfg.max_segment_size,
+            "peak {} must stay a measured value, not the quota {}",
+            metrics.peak_wal_bytes,
+            space.quota_bytes
+        );
+        // WAL 目录所在卷的余量字段存在且为真实测量（不为伪造 0）。
+        assert!(space.disk_free_bytes > 0);
+        wal.shutdown().await.unwrap();
+    }
+
+    /// R2-5：峰值单调——已确认段被回收后 `wal_bytes` 下降，但峰值是高水位，
+    /// 不回退（避免「回收后峰值变小」掩盖历史越界）。
+    #[tokio::test]
+    async fn peak_wal_bytes_never_regresses_when_confirmed_segments_are_recycled() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WalConfig {
+            dir: dir.path().to_path_buf(),
+            max_segment_size: 1024,
+            total_quota_bytes: 65536,
+            min_free_disk_bytes: 0,
+            flush: FlushPolicy::EveryRecord,
+            ..Default::default()
+        };
+        let (wal, _) = WalManager::open(cfg.clone()).unwrap();
+        for _ in 0..20 {
+            let _ = wal.append(&sample_event()).await.unwrap();
+        }
+        let peak_before = wal.metrics().unwrap().peak_wal_bytes;
+        assert!(peak_before > 0);
+
+        // ack_prefix 自身会写入 ACK 记录（真实目录字节增长），先采样该时刻峰值。
+        wal.ack_prefix(20).await.unwrap();
+        let peak_at_ack = wal.metrics().unwrap().peak_wal_bytes;
+        let removed = wal.recycle_confirmed().await.unwrap();
+        assert!(removed >= 1, "setup must recycle at least one segment");
+
+        let metrics = wal.metrics().unwrap();
+        let space = metrics.space.as_ref().unwrap();
+        assert!(
+            space.wal_bytes < peak_at_ack,
+            "recycling must shrink the measured current bytes: {} < {}",
+            space.wal_bytes,
+            peak_at_ack
+        );
+        assert_eq!(
+            metrics.peak_wal_bytes, peak_at_ack,
+            "peak is a high-water mark and must not regress after recycling"
+        );
+        wal.shutdown().await.unwrap();
+    }
+
+    /// R2-5：重启语义——峰值不持久化；重新打开后从 0 开始，由第一次目录
+    /// 扫描重新建立。若重启前段文件被外部截断/清理，历史峰值丢失，
+    /// 新峰值等于重启后实测目录字节（如实记录的限制，非缺陷修复）。
+    #[tokio::test]
+    async fn peak_wal_bytes_is_re_established_from_scan_after_reopen_not_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WalConfig {
+            dir: dir.path().to_path_buf(),
+            max_segment_size: 1024,
+            total_quota_bytes: 65536,
+            min_free_disk_bytes: 0,
+            flush: FlushPolicy::EveryRecord,
+            ..Default::default()
+        };
+        let (wal, _) = WalManager::open(cfg.clone()).unwrap();
+        for _ in 0..20 {
+            let _ = wal.append(&sample_event()).await.unwrap();
+        }
+        let peak_before = wal.metrics().unwrap().peak_wal_bytes;
+        assert!(peak_before > 0);
+        wal.shutdown().await.unwrap();
+
+        // 模拟异常退出后段文件被外部截断（测试模拟场景，非清理动作）。
+        let mut segments: Vec<_> = std::fs::read_dir(&cfg.dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|value| value == "seg"))
+            .collect();
+        segments.sort();
+        for path in &segments[..segments.len() / 2] {
+            std::fs::remove_file(path).unwrap();
+        }
+
+        let (wal2, _) = WalManager::open(cfg.clone()).unwrap();
+        // 重启后 peak 从 0 开始，metrics() 的目录扫描把它重建为当前实测值，
+        // 不会恢复重启前的历史峰值。
+        let metrics = wal2.metrics().unwrap();
+        let current: u64 = std::fs::read_dir(&cfg.dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .sum();
+        assert_eq!(metrics.peak_wal_bytes, current);
+        assert!(
+            metrics.peak_wal_bytes < peak_before,
+            "previous session's peak must not be restored after restart"
+        );
+        wal2.shutdown().await.unwrap();
     }
 
     #[tokio::test]

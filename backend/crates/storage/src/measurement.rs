@@ -366,6 +366,11 @@ mod tests {
                 + measured.physical.shm_bytes
         );
         assert!(measured.physical.wal_present, "WAL mode creates -wal sidecar");
+        assert!(
+            measured.physical.shm_present,
+            "live WAL connection keeps -shm sidecar; file-level trio is measurable"
+        );
+        assert!(measured.physical.shm_bytes > 0);
         assert_eq!(measured.runtime.journal_mode.to_ascii_lowercase(), "wal");
         assert!(!measured.runtime.journal_size_limit_is_hard_limit);
         assert!(measured.runtime.journal_size_limit_basis.contains("not a hard quota"));
@@ -406,6 +411,32 @@ mod tests {
         assert!(!footprint.dir_exists);
         assert_eq!(footprint.total_bytes, 0);
         assert_eq!(footprint.segment_count, 0);
+    }
+
+    /// R2-5：文件级测量——主库 / `-wal` / `-shm` 三件套各自独立计测；
+    /// 缺失侧车按 0 字节 + `present=false` 如实报告，不伪造文件；
+    /// 卷余量字段来自 fs2 真实探测（失败为 None，不伪造 0）。
+    #[tokio::test]
+    async fn file_trio_reports_missing_sidecars_as_zero_and_volume_free_is_real() {
+        let dir = tempfile::tempdir().unwrap();
+        // 池打开在 pool.db 上，但被测文件是无侧车的裸主库文件（测试构造场景）。
+        let pool = raw_pool(&dir.path().join("pool.db")).await;
+        let bare = dir.path().join("bare.db");
+        std::fs::write(&bare, vec![0u8; 10]).unwrap();
+        let wal_dir = dir.path().join("app-wal");
+        std::fs::create_dir_all(&wal_dir).unwrap();
+
+        let measured = measure_pool(&pool, &bare, &wal_dir).await.unwrap();
+        assert_eq!(measured.physical.main_bytes, 10);
+        assert!(!measured.physical.wal_present);
+        assert_eq!(measured.physical.wal_bytes, 0);
+        assert!(!measured.physical.shm_present);
+        assert_eq!(measured.physical.shm_bytes, 0);
+        assert_eq!(measured.physical.total_bytes, 10);
+        // 卷余量字段存在且为真实探测值（临时目录卷必然有剩余空间）。
+        assert!(measured.volume_free_bytes.is_some());
+        assert!(measured.volume_free_bytes.unwrap() > 0);
+        pool.close().await;
     }
 
     #[tokio::test]
