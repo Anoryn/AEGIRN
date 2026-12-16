@@ -225,6 +225,9 @@ pub struct RuntimeMonitor {
     /// 独立容量观测任务：与 Retention 删除完全解耦，无论 maintenance.enabled
     /// 与否都持续刷新容量状态。随 shutdown 一起停止。
     capacity_observer: Option<JoinHandle<()>>,
+    /// 独立日志维护任务：始终运行（不受 `maintenance.enabled` 与数据库连接影响），
+    /// 按 `log_retention_days` / `log_max_total_bytes` 清理归档并裁剪超限的当前日志。
+    log_maintenance: Option<JoinHandle<()>>,
     alert_evidence_backfill: Option<JoinHandle<()>>,
 }
 
@@ -474,6 +477,13 @@ impl RuntimeMonitor {
             paths.clone(),
             run_ledger.clone(),
         );
+        // 日志容量治理必须独立于 maintenance.enabled：实际部署常见 enabled=false，
+        // 若挂在 Retention 任务下，运行中的 aegirn-service.log 会无限增长。
+        let log_maintenance = Some(spawn_log_maintenance_task(
+            paths.log_dir.clone(),
+            config.maintenance.log_retention_days,
+            config.maintenance.log_max_total_bytes,
+        ));
         let (snapshots, receiver) = watch::channel(None);
         let sampler = tokio::spawn(sample(
             sources.clone(),
@@ -490,6 +500,7 @@ impl RuntimeMonitor {
                 maintenance,
                 retention: retention_task,
                 capacity_observer,
+                log_maintenance,
                 alert_evidence_backfill: None,
             },
             receiver,
@@ -587,9 +598,15 @@ impl RuntimeMonitor {
                 tracing::error!(code = error.code(), "pipeline failed to drain");
             }
         }
-        for task in [self.replay, self.maintenance, self.retention, self.capacity_observer]
-            .into_iter()
-            .flatten()
+        for task in [
+            self.replay,
+            self.maintenance,
+            self.retention,
+            self.capacity_observer,
+            self.log_maintenance,
+        ]
+        .into_iter()
+        .flatten()
         {
             task.abort();
             let _ = task.await;
@@ -872,9 +889,10 @@ fn spawn_capacity_observer_task(
 
 /// 启动数据保留清理与容量治理任务。
 ///
-/// 周期执行：容量刷新 → 分批清理过期数据（普通事件/重要数据/进程实例/统计）
-/// → 日志保留清理。失败计入连续失败次数，超过上限后本会话暂停对应目标
-/// （不允许无限重试）；abort 即随生命周期停止，不影响正常退出。
+/// 周期执行：容量刷新 → 分批清理过期数据（普通事件/重要数据/进程实例/统计）。
+/// 日志容量治理已移交给始终运行的 `spawn_log_maintenance_task`，不再依赖本任务
+/// 的 `maintenance.enabled` 开关。失败计入连续失败次数，超过上限后本会话暂停
+/// 对应目标（不允许无限重试）；abort 即随生命周期停止，不影响正常退出。
 fn spawn_retention_task(
     database: Option<Arc<Database>>,
     guard: Arc<CapacityGuard>,
@@ -888,8 +906,6 @@ fn spawn_retention_task(
     }
     let params = retention_params_from(&config);
     let interval = Duration::from_secs(config.interval_sec);
-    let log_retention_days = config.log_retention_days;
-    let log_max_total_bytes = config.log_max_total_bytes;
     Some(tokio::spawn(async move {
         let mut failures = FailureCounters::default();
         // 启动后稍作延迟，避免与 WAL 恢复重放和预热竞争；随后按间隔循环。
@@ -952,10 +968,42 @@ fn spawn_retention_task(
                     "retention cycle done"
                 );
             }
-            let logs =
-                aegirn_diagnostics::cleanup_logs(&paths.log_dir, log_retention_days, log_max_total_bytes);
+            tokio::time::sleep(next_cycle).await;
+        }
+    }))
+}
+
+/// 始终运行的日志容量维护：周期调用 `cleanup_logs` 按生效配置清理过期归档，
+/// 并在服务日志主文件单独超过 `log_max_total_bytes` 时安全裁剪（保留最近日志）。
+///
+/// 与 `maintenance.enabled` 和数据库连接彻底解耦：即使关闭数据保留清理，运行中
+/// 的 `aegirn-service.log` 也不会无限增长；裁剪/删除结果如实落日志，便于审计。
+fn spawn_log_maintenance_task(
+    log_dir: std::path::PathBuf,
+    log_retention_days: u32,
+    log_max_total_bytes: u64,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        // 启动延迟：避开 bootstrap 启动时的首轮清理与 WAL 恢复预热。
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let logs = aegirn_diagnostics::cleanup_logs(
+                &log_dir,
+                log_retention_days,
+                log_max_total_bytes,
+            );
             if !logs.errors.is_empty() {
-                tracing::warn!(errors = ?logs.errors, "log cleanup completed with errors");
+                tracing::warn!(errors = ?logs.errors, "log maintenance completed with errors");
+            }
+            if logs.trimmed_bytes > 0 {
+                tracing::warn!(
+                    trimmed_bytes = logs.trimmed_bytes,
+                    freed_bytes = logs.freed_bytes,
+                    "active service log trimmed to enforce log_max_total_bytes"
+                );
             } else if logs.deleted_files > 0 {
                 tracing::info!(
                     deleted = logs.deleted_files,
@@ -963,9 +1011,8 @@ fn spawn_retention_task(
                     "expired logs cleaned"
                 );
             }
-            tokio::time::sleep(next_cycle).await;
         }
-    }))
+    })
 }
 
 async fn sample(
