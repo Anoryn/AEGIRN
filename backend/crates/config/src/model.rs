@@ -181,7 +181,7 @@ impl Default for MaintenanceConfig {
             // 按项目 5GB 总预算反推，数据库可分配上限约 1.6GiB；取 1536MiB 留出余量。
             // 尚无 3 天连续增长数据，后续需按真实增长复核；不构成 MySQL 硬配额。
             db_capacity_bytes: 2 * 1024 * 1024 * 1024,
-            db_warning_pct: 80,
+            db_warning_pct: 70,
             max_consecutive_failures: 3,
             // 依据：数据库卷与构建产物同盘时，保留 5GiB 可避免一次构建（目标 10GB 上限
             // 中的增量部分）把盘写满；该线只影响普通事件准入，不影响重要数据保留。
@@ -196,9 +196,9 @@ impl Default for MaintenanceConfig {
             // 容量观测 30s 一次：只做文件 stat，成本可忽略；保证 Protect 判定
             // 不依赖 Retention 调度（maintenance.enabled=false 时仍然生效）。
             capacity_interval_sec: 30,
-            // 多级水位默认：70/85/95/100 口径中的加压/严格级。70% 预警沿用既有
-            // db_warning_pct=80（不改生产配置），85/95 默认仅收紧写入准入语义中
-            // 与预留线重合的 95% 一档；85 级默认仅观测+日志（见字段文档）。
+            // 多级水位默认：70/85/95/100 口径。70% 预警为代码默认值（生产配置
+            // 可显式覆盖，不改生产配置），85/95 默认仅收紧写入准入语义中与
+            // 预留线重合的 95% 一档；85 级默认仅观测+日志（见字段文档）。
             db_pressure_pct: 85,
             db_strict_pct: 95,
             db_critical_reserve_pct: 5,
@@ -682,7 +682,7 @@ mod tests {
     #[test]
     fn capacity_water_levels_defaults_validation_and_legacy_compat() {
         let cfg = MaintenanceConfig::default();
-        assert_eq!(cfg.db_warning_pct, 80, "既有预警线语义不变");
+        assert_eq!(cfg.db_warning_pct, 70, "默认四级水位为 70/85/95/100");
         assert_eq!(cfg.db_pressure_pct, 85);
         assert_eq!(cfg.db_strict_pct, 95);
         assert_eq!(cfg.db_critical_reserve_pct, 5);
