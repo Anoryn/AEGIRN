@@ -515,6 +515,7 @@ mod tests {
             alerts_aggregated: 0,
             alerts_cooldown_suppressed: 0,
             alerts_dedup_suppressed: 0,
+            alerts_deduplicated: 0,
             alerts_forced_flushes: 0,
             alerts_active_buckets: 0,
             lanes: Vec::new(),

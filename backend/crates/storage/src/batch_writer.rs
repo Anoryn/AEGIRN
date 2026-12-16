@@ -23,7 +23,7 @@ use crate::alert_evidence_store::{persist_alert_references, AlertReferenceBatch}
 use crate::database::Database;
 use crate::evidence_pins::EvidencePinSet;
 use crate::repositories::ProcessRepository;
-use crate::retention::{CapacityGuard, CapacityState};
+use crate::retention::CapacityGuard;
 
 /// 批量写入配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,7 +397,9 @@ impl BatchWriter {
         let Some(guard) = self.capacity_guard.as_deref() else {
             return (Cow::Borrowed(events), 0);
         };
-        if guard.state() != CapacityState::Protect {
+        // Protect 判定必须与 CapacityGuard::protecting 同口径：逻辑预算 Protect、
+        // 物理磁盘低于保护线、binlog 超线任一成立都必须保护普通事件写入。
+        if !guard.protecting() {
             // 状态退出保护即复位限流窗口：下一轮 Protect 从首条告警开始。
             if let Ok(mut state) = self.capacity_log.lock() {
                 *state = CapacityLogState::default();
@@ -797,6 +799,7 @@ fn validate_event_columns(events: &[UnifiedEvent]) -> AEGIRNResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retention::CapacityState;
 
     #[tokio::test]
     async fn committed_identifier_columns_match_the_event() {
@@ -1199,6 +1202,51 @@ mod tests {
         // 整批丢弃：同样不得伪装成功。
         let full = writer.write_batch(&db, &[make(Severity::Low)]).await;
         assert!(full.is_err());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn disk_pressure_triggers_batch_writer_protection_of_ordinary_events() {
+        use aegirn_app_common::DeviceId;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("disk-pressure.db")).await;
+        let guard = Arc::new(CapacityGuard::new(0, 80));
+        // 逻辑预算不启用；仅物理磁盘压力为真。
+        guard.observe_disk(1024, 2048);
+        assert!(guard.protecting());
+        assert_eq!(guard.state(), CapacityState::Normal);
+        let writer = BatchWriter::new(BatchWriterConfig::default())
+            .unwrap()
+            .with_capacity_guard(guard);
+        let ordinary = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::File,
+            Utc::now(),
+            "disk-pressure-test",
+            Severity::Low,
+            serde_json::json!({}),
+        );
+        let alert = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Alert,
+            Utc::now(),
+            "disk-pressure-test",
+            Severity::High,
+            serde_json::json!({"rule_id": "r"}),
+        );
+        let result = writer.write_batch(&db, &[ordinary, alert]).await.unwrap();
+        assert_eq!(result.dropped_by_capacity, 1, "ordinary event dropped under disk pressure");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event")
+            .fetch_one(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "only the protected alert row is persisted");
+        let drop: (String, i64) = sqlx::query_as("SELECT reason, count FROM drop_record")
+            .fetch_one(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(drop.0, "capacity_protect");
+        assert_eq!(drop.1, 1);
         db.close().await;
     }
 }

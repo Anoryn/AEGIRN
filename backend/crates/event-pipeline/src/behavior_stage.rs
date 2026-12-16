@@ -60,6 +60,23 @@ pub struct BehaviorStageMetrics {
     pub aggregation: AlertAggregationMetrics,
 }
 
+/// 行为阶段普通告警丢弃/截断记录（供持久化层写耐久丢弃记录）。
+#[derive(Debug, Clone)]
+pub struct BehaviorDropNotice {
+    pub dropped_ordinary: u64,
+    pub limit: usize,
+    pub pending_capacity: usize,
+}
+
+impl BehaviorDropNotice {
+    pub fn detail(&self) -> String {
+        format!(
+            "ordinary behavior alerts dropped: dropped={}, limit={}, pending_capacity={}",
+            self.dropped_ordinary, self.limit, self.pending_capacity
+        )
+    }
+}
+
 /// 行为关联阶段：拥有唯一一个关联引擎实例与唯一一个告警聚合器。
 pub struct BehaviorStage {
     correlator: BehaviorCorrelator,
@@ -68,6 +85,7 @@ pub struct BehaviorStage {
     pending: VecDeque<UnifiedEvent>,
     aggregator: AlertAggregator,
     counters: BehaviorCounters,
+    pending_notice: Option<BehaviorDropNotice>,
 }
 
 impl BehaviorStage {
@@ -92,7 +110,13 @@ impl BehaviorStage {
             pending: VecDeque::new(),
             aggregator: AlertAggregator::new(aggregation),
             counters: BehaviorCounters::default(),
+            pending_notice: None,
         }
+    }
+
+    /// 取走最近一次 scan 的普通告警丢弃记录（持久化层写耐久 drop_record）。
+    pub fn take_drop_notice(&mut self) -> Option<BehaviorDropNotice> {
+        self.pending_notice.take()
     }
 
     pub fn max_alerts_per_batch(&self) -> usize {
@@ -130,15 +154,43 @@ impl BehaviorStage {
     /// `room` 是本批还能追加的事件数；告警总数同时受 `max_alerts_per_batch` 限制。
     pub fn scan(&mut self, events: &[UnifiedEvent], room: usize) -> Vec<UnifiedEvent> {
         let now = Utc::now();
+        self.pending_notice = None;
+        let max_pending = self.max_alerts_per_batch;
         let limit = self.max_alerts_per_batch.min(room);
         let mut alerts: Vec<UnifiedEvent> = Vec::new();
+        let mut dropped_ordinary = 0u64;
         // 先补发上一批因满批暂存的告警：满批不应导致告警永久丢失。
-        while alerts.len() < limit {
-            match self.pending.pop_front() {
-                Some(alert) => alerts.push(alert),
-                None => break,
+        // Critical 暂存不受普通配额限制，必须补发。
+        while let Some(front) = self.pending.front() {
+            let critical = front.severity == Severity::Critical;
+            if alerts.len() < limit || critical {
+                if let Some(alert) = self.pending.pop_front() {
+                    alerts.push(alert);
+                }
+            } else {
+                break;
             }
         }
+        let push_alert = |alert: UnifiedEvent,
+                              alerts: &mut Vec<UnifiedEvent>,
+                              pending: &mut VecDeque<UnifiedEvent>,
+                              counters: &BehaviorCounters,
+                              dropped_ordinary: &mut u64| {
+            if alert.severity == Severity::Critical {
+                // 关键告警不得因普通告警批次/待发上限丢失，无条件保留。
+                counters.alerts_emitted.fetch_add(1, Relaxed);
+                alerts.push(alert);
+            } else if alerts.len() < limit {
+                counters.alerts_emitted.fetch_add(1, Relaxed);
+                alerts.push(alert);
+            } else if pending.len() < max_pending {
+                counters.alerts_deferred.fetch_add(1, Relaxed);
+                pending.push_back(alert);
+            } else {
+                counters.alerts_dropped.fetch_add(1, Relaxed);
+                *dropped_ordinary += 1;
+            }
+        };
         for event in events {
             if matches!(event.event_type, EventType::Alert) {
                 continue;
@@ -155,22 +207,28 @@ impl BehaviorStage {
                 self.counters.hits.fetch_add(1, Relaxed);
                 let Some(alert) = build_alert(event.device_id, &hit) else {
                     self.counters.alerts_dropped.fetch_add(1, Relaxed);
+                    dropped_ordinary += 1;
                     continue;
                 };
                 // 聚合层：同一实例同一规则在冷却期内的重复组合被合并（计数与证据保留）。
                 let outcome = self.aggregator.offer(alert, now);
                 for alert in outcome.closed {
-                    if alerts.len() < limit {
-                        self.counters.alerts_emitted.fetch_add(1, Relaxed);
-                        alerts.push(alert);
-                    } else if self.pending.len() < self.max_alerts_per_batch {
-                        self.counters.alerts_deferred.fetch_add(1, Relaxed);
-                        self.pending.push_back(alert);
-                    } else {
-                        self.counters.alerts_dropped.fetch_add(1, Relaxed);
-                    }
+                    push_alert(
+                        alert,
+                        &mut alerts,
+                        &mut self.pending,
+                        &self.counters,
+                        &mut dropped_ordinary,
+                    );
                 }
             }
+        }
+        if dropped_ordinary > 0 {
+            self.pending_notice = Some(BehaviorDropNotice {
+                dropped_ordinary,
+                limit,
+                pending_capacity: max_pending,
+            });
         }
         alerts
     }
@@ -548,5 +606,27 @@ mod tests {
         assert!(stage
             .scan(&[network_event(instance, t(301), "203.0.113.7")], 16)
             .is_empty());
+    }
+
+    #[test]
+    fn pending_overflow_produces_durable_drop_notice() {
+        let mut stage = BehaviorStage::new(BehaviorConfig::default(), 1);
+        let mut events = Vec::new();
+        for index in 0..6 {
+            let instance = InstanceId::new();
+            events.push(file_event(instance, t(index * 10), "C:\\a.exe"));
+            events.push(network_event(instance, t(index * 10 + 1), "203.0.113.7"));
+        }
+        // room=0：告警只能进入容量为 1 的待发队列，超出部分的普通告警必须记入
+        // 截断/丢弃通知（供持久化层写 drop_record），不能静默消失。
+        let alerts = stage.scan(&events, 0);
+        assert!(alerts.is_empty());
+        let notice = stage
+            .take_drop_notice()
+            .expect("pending overflow must produce a drop notice");
+        assert!(notice.dropped_ordinary > 0);
+        assert!(notice.detail().contains("behavior"));
+        assert!(stage.take_drop_notice().is_none());
+        assert!(stage.metrics().alerts_dropped > 0);
     }
 }

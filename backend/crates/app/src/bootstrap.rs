@@ -222,16 +222,7 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
         };
         let probe_paths = paths.clone();
         let other_storage_probe: aegirn_app_api::maintenance::OtherStorageProbe = Arc::new(move || {
-            crate::monitoring::storage_directory_bytes(&probe_paths.wal_dir)
-                .and_then(|wal| {
-                    crate::monitoring::storage_directory_bytes(&probe_paths.log_dir)
-                        .map(|logs| wal.saturating_add(logs))
-                })
-                .and_then(|bytes| {
-                    crate::monitoring::storage_directory_bytes(&probe_paths.data_root.join("quarantine"))
-                        .map(|quarantine| bytes.saturating_add(quarantine))
-                })
-                .map_err(|error| format!("storage directory size: {error}"))
+            crate::monitoring::other_storage_bytes(&probe_paths)
         });
         state = state.with_manual_retention(aegirn_app_api::maintenance::ManualRetentionControl::new(
             db,

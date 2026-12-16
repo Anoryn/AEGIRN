@@ -145,11 +145,21 @@ impl Database {
             "CREATE TABLE IF NOT EXISTS alert_evidence_missing (id INTEGER PRIMARY KEY AUTOINCREMENT, alert_id TEXT NOT NULL, alert_time TEXT NOT NULL, evidence_id TEXT, reason TEXT NOT NULL, detail TEXT, recorded_at TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS alert_evidence_backfill_state (singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1), complete INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1)), total_alerts INTEGER NOT NULL DEFAULT 0, alerts_scanned INTEGER NOT NULL DEFAULT 0, references_inserted INTEGER NOT NULL DEFAULT 0, references_existing INTEGER NOT NULL DEFAULT 0, missing_count INTEGER NOT NULL DEFAULT 0, conflicts_count INTEGER NOT NULL DEFAULT 0, last_event_time TEXT, last_event_id TEXT, updated_at TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS drop_record (id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at TEXT NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL, count INTEGER NOT NULL CHECK (count >= 0), detail TEXT)",
+            "CREATE TABLE IF NOT EXISTS evidence_pin_allocator (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), next_pin_id INTEGER NOT NULL CHECK (next_pin_id >= 1), high_water_pin_id INTEGER NOT NULL DEFAULT 0 CHECK (high_water_pin_id >= 0), exhausted INTEGER NOT NULL DEFAULT 0 CHECK (exhausted IN (0, 1)), updated_at TEXT NOT NULL)",
         ] {
             sqlx::query(statement).execute(&pool).await.map_err(|e| {
                 AEGIRNError::Database(format!("cannot initialize SQLite evidence store: {}", sanitize_db_error(&e)))
             })?;
         }
+        sqlx::query(
+            "INSERT OR IGNORE INTO evidence_pin_allocator(singleton, next_pin_id, high_water_pin_id, exhausted, updated_at) \
+             VALUES (1, COALESCE((SELECT MAX(pin_id) FROM evidence_id_map), 0) + 1, COALESCE((SELECT MAX(pin_id) FROM evidence_id_map), 0), 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|e| {
+            AEGIRNError::Database(format!("cannot initialize evidence pin allocator: {}", sanitize_db_error(&e)))
+        })?;
         info!(path = %path.display(), "sqlite database connection pool established");
         Ok(Self {
             pool,
@@ -245,17 +255,7 @@ impl Database {
 
     /// 主库、SQLite WAL 和共享内存文件的物理占用。
     pub fn sqlite_file_bytes(&self) -> std::io::Result<u64> {
-        let mut bytes = std::fs::metadata(&self.sqlite_path)?.len();
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = self.sqlite_path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            match std::fs::metadata(sidecar) {
-                Ok(metadata) => bytes = bytes.saturating_add(metadata.len()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(bytes)
+        sqlite_file_bytes_at(&self.sqlite_path)
     }
 
     /// 主动执行 WAL 检查点并截断 WAL 文件。
@@ -324,6 +324,21 @@ impl Database {
     }
 }
 
+/// 主库、SQLite WAL 与 SHM 侧车文件的物理占用合计（每个文件只计一次）。
+pub(crate) fn sqlite_file_bytes_at(path: &Path) -> std::io::Result<u64> {
+    let mut bytes = std::fs::metadata(path)?.len();
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match std::fs::metadata(sidecar) {
+            Ok(metadata) => bytes = bytes.saturating_add(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(bytes)
+}
+
 async fn health_check_impl(pool: &SqlitePool) -> AEGIRNResult<()> {
     sqlx::query("SELECT 1")
         .execute(pool)
@@ -362,5 +377,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(limit, DEFAULT_SQLITE_WAL_SIZE_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn sqlite_file_bytes_counts_main_wal_and_shm_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounting.db");
+        std::fs::write(&path, vec![0u8; 100]).unwrap();
+        let wal_path = dir.path().join("accounting.db-wal");
+        let shm_path = dir.path().join("accounting.db-shm");
+        // 无侧车文件时只统计主库。
+        assert_eq!(sqlite_file_bytes_at(&path).unwrap(), 100);
+        // 侧车文件存在：主库 + WAL + SHM 各计一次，不遗漏不重复。
+        std::fs::write(&wal_path, vec![0u8; 128]).unwrap();
+        std::fs::write(&shm_path, vec![0u8; 32]).unwrap();
+        assert_eq!(sqlite_file_bytes_at(&path).unwrap(), 100 + 128 + 32);
+        std::fs::remove_file(&wal_path).unwrap();
+        std::fs::remove_file(&shm_path).unwrap();
+        assert_eq!(sqlite_file_bytes_at(&path).unwrap(), 100);
     }
 }

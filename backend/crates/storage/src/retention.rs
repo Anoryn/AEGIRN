@@ -85,6 +85,9 @@ pub const DEFAULT_CLEANUP_TIME_BUDGET_MS: u64 = 120_000;
 /// API 层的 [`crate::retention`] 手动入口控制（见 `run_manual_retention`）。
 pub const MAX_ROWS_PER_CYCLE: u64 = 100_000;
 
+/// 单轮 Retention 内只读证据对账扫描的引用束上限（防止对账本身长时间占用数据库）。
+pub const EVIDENCE_INTEGRITY_SCAN_LIMIT: usize = 20_000;
+
 /// 由占用字节数与预算计算容量状态。`capacity_bytes == 0` 表示不启用上限。
 ///
 /// 这是**无状态**判定（只看当前占用），滞回迁移由 [`CapacityGuard::observe`] 负责。
@@ -489,6 +492,10 @@ pub struct CycleReport {
     pub evidence_exempt_truncated: u64,
     /// 历史告警的引用索引完整后，才允许清理事件。
     pub evidence_index_complete: bool,
+    /// 对账发现的证据不一致/历史缺失条目总数（0 表示未发现）。
+    pub evidence_integrity_issues: u64,
+    /// 因证据对账发现结构性不一致而阻止了本轮危险删除（事件/证据 GC）。
+    pub evidence_deletes_blocked: bool,
     pub errors: Vec<String>,
 }
 
@@ -514,6 +521,37 @@ pub async fn run_cycle(
     pins: Option<&EvidencePinSet>,
     disk_free_bytes: Option<u64>,
     other_storage_bytes: Result<u64, String>,
+) -> CycleReport {
+    run_cycle_inner(
+        db,
+        guard,
+        params,
+        failures,
+        pins,
+        disk_free_bytes,
+        other_storage_bytes,
+        true,
+        true,
+    )
+    .await
+}
+
+/// 执行一轮保留清理的内部实现。
+///
+/// `allow_protected_deletion=false` 时跳过重要安全数据（告警/高风险/审计）删除；
+/// `allow_evidence_gc=false` 时跳过证据字典 GC。人工触发入口使用这两个限制，
+/// 确保人工清理只回收过期普通事件/统计，不触碰受保护数据、告警及证据。
+#[allow(clippy::too_many_arguments)]
+async fn run_cycle_inner(
+    db: &Database,
+    guard: &CapacityGuard,
+    params: &RetentionParams,
+    failures: &mut FailureCounters,
+    pins: Option<&EvidencePinSet>,
+    disk_free_bytes: Option<u64>,
+    other_storage_bytes: Result<u64, String>,
+    allow_protected_deletion: bool,
+    allow_evidence_gc: bool,
 ) -> CycleReport {
     let started = Instant::now();
     let mut report = CycleReport::default();
@@ -597,21 +635,92 @@ pub async fn run_cycle(
             .push(format!("alert evidence index status check failed: {error}")),
     }
 
-    // 1c) 刷新证据字典引用计数与零引用安全窗起点；失败则本轮不做事件清理。
+    // 1c) 证据对账与引用计数刷新。
+    // 先做只读结构对账：发现缺失引用/孤儿/反向索引不一致时阻止本轮危险删除，
+    // 绝不静默修正或丢弃证据；计数不一致与历史缺失如实计入报告。
+    let mut evidence_consistent = true;
     let mut pin_state_ok = true;
     if let Some(pool) = db.sqlite_pool() {
-        if let Err(error) = crate::alert_evidence_store::reconcile_pin_states(pool).await {
+        match crate::alert_evidence_store::reconcile_evidence_integrity(
+            pool,
+            EVIDENCE_INTEGRITY_SCAN_LIMIT,
+        )
+        .await
+        {
+            Ok(integrity) => {
+                report.evidence_integrity_issues = integrity.corrupt_bundles
+                    + integrity.dangling_ref_pins
+                    + integrity.orphan_index_map
+                    + integrity.orphan_index_alert
+                    + integrity.index_not_in_bundle
+                    + integrity.missing_reverse_index
+                    + integrity.bundle_without_alert
+                    + integrity.missing_source_events
+                    + integrity.alert_missing_version_state
+                    + integrity.version_state_without_alert
+                    + integrity.tombstone_with_live_alert
+                    + integrity.alert_version_mismatches
+                    + integrity.bundle_alert_time_mismatches
+                    + integrity.alerts_missing_evidence_bundle
+                    + integrity.alert_payload_ref_mismatches
+                    + integrity.allocator_missing
+                    + integrity.allocator_below_used
+                    + integrity.missing_pin_states
+                    + integrity.orphan_pin_states
+                    + integrity.state_count_mismatches
+                    + integrity.unrecoverable_missing;
+                if integrity.blocks_deletion() {
+                    evidence_consistent = false;
+                    report.evidence_deletes_blocked = true;
+                    report.errors.push(format!(
+                        "evidence integrity check blocked deletions: dangling_ref_pins={} orphan_index_map={} orphan_index_alert={} index_not_in_bundle={} missing_reverse_index={} bundle_without_alert={} corrupt_bundles={} missing_source_events={} alert_missing_version_state={} version_state_without_alert={} tombstone_with_live_alert={} alert_version_mismatches={} bundle_alert_time_mismatches={} alerts_missing_evidence_bundle={} alert_payload_ref_mismatches={} allocator_issue={}/{}",
+                        integrity.dangling_ref_pins,
+                        integrity.orphan_index_map,
+                        integrity.orphan_index_alert,
+                        integrity.index_not_in_bundle,
+                        integrity.missing_reverse_index,
+                        integrity.bundle_without_alert,
+                        integrity.corrupt_bundles,
+                        integrity.missing_source_events,
+                        integrity.alert_missing_version_state,
+                        integrity.version_state_without_alert,
+                        integrity.tombstone_with_live_alert,
+                        integrity.alert_version_mismatches,
+                        integrity.bundle_alert_time_mismatches,
+                        integrity.alerts_missing_evidence_bundle,
+                        integrity.alert_payload_ref_mismatches,
+                        integrity.allocator_missing,
+                        integrity.allocator_below_used
+                    ));
+                }
+            }
+            Err(error) => {
+                evidence_consistent = false;
+                report.evidence_deletes_blocked = true;
+                report
+                    .errors
+                    .push(format!("evidence integrity reconciliation failed: {error}"));
+            }
+        }
+        // 结构性异常时不静默修正派生计数；只有证据一致性成立时才刷新零引用状态。
+        if evidence_consistent {
+            if let Err(error) = crate::alert_evidence_store::reconcile_pin_states(pool).await {
+                pin_state_ok = false;
+                report
+                    .errors
+                    .push(format!("evidence pin state reconcile failed: {error}"));
+            }
+        } else {
             pin_state_ok = false;
-            report
-                .errors
-                .push(format!("evidence pin state reconcile failed: {error}"));
         }
     } else {
+        evidence_consistent = false;
         pin_state_ok = false;
     }
+    let delete_safe = pin_state_ok && evidence_consistent;
 
     // 2) 普通事件过期清理（分批，排除仍被存续告警引用的证据）。
-    if pin_state_ok && report.evidence_index_complete && failures.ordinary < params.max_consecutive_failures {
+    if delete_safe && report.evidence_index_complete && failures.ordinary < params.max_consecutive_failures {
         let cutoff = match params.event_retention_hours {
             // 极大保留期超出日期范围时，使用最早日期以避免删除或溢出。
             Some(hours) => now
@@ -652,7 +761,9 @@ pub async fn run_cycle(
     }
 
     // 3) 重要安全数据独立保留（可关闭）。
-    if report.evidence_index_complete
+    if allow_protected_deletion
+        && delete_safe
+        && report.evidence_index_complete
         && !guard.protecting()
         && params.protected_retention_days > 0
         && failures.protected < params.max_consecutive_failures
@@ -684,7 +795,8 @@ pub async fn run_cycle(
     }
 
     // 4) 进程归因实例（与重要数据保留期对齐，保护仍在引用的上下文；0 = 停用）。
-    if report.evidence_index_complete
+    if delete_safe
+        && report.evidence_index_complete
         && params.process_retention_days > 0
         && failures.process < params.max_consecutive_failures
     {
@@ -704,7 +816,8 @@ pub async fn run_cycle(
     }
 
     // 5) 采集统计（0 = 停用）。
-    if report.evidence_index_complete
+    if delete_safe
+        && report.evidence_index_complete
         && params.stat_retention_days > 0
         && failures.stat < params.max_consecutive_failures
     {
@@ -723,7 +836,7 @@ pub async fn run_cycle(
     }
 
     // 6) 证据字典回收：零引用且已过安全窗（默认 24h）的条目随 Retention 一起清理。
-    if pin_state_ok {
+    if pin_state_ok && evidence_consistent && allow_evidence_gc {
         if let Some(pool) = db.sqlite_pool() {
             let grace_cutoff = now
                 - TimeDelta::seconds(
@@ -897,7 +1010,9 @@ pub async fn run_manual_retention(
         // 每轮使用独立的 FailureCounters：人工触发不受上一次会话失败暂停状态影响，
         // 但单目标连续失败仍受 max_consecutive_failures 约束，不会无限重试。
         let mut failures = FailureCounters::default();
-        let cycle = run_cycle(
+        // 人工清理只允许回收过期普通事件/进程/统计：明确跳过受保护数据（告警/
+        // 高风险/审计）删除与证据字典 GC，确保告警及证据不会被人工入口清理。
+        let cycle = run_cycle_inner(
             db,
             guard,
             params,
@@ -905,6 +1020,8 @@ pub async fn run_manual_retention(
             pins,
             disk_free_bytes,
             other_storage_bytes.clone(),
+            false,
+            false,
         )
         .await;
         report.total_deleted += cycle.ordinary_events_deleted
@@ -916,8 +1033,11 @@ pub async fn run_manual_retention(
             && cycle.protected_events_deleted == 0
             && cycle.processes_deleted == 0
             && cycle.stats_deleted == 0;
+        let failed = !cycle.errors.is_empty();
         report.cycles.push(cycle);
-        if done {
+        // 出错（锁冲突、磁盘不足、证据不一致等）立即停止后续轮次，避免在压力下
+        // 重复尝试；已提交的批次保留，失败批次已在单事务内整体回滚。
+        if done || failed {
             break;
         }
     }
@@ -1023,13 +1143,17 @@ async fn delete_one_batch(
 
     // 统一过滤谓词：只豁免“仍有存续引用或处于安全窗内”的证据。
     let mut filters = format!("{time_col} < ? AND {filter_sql}");
+    // 证据保护的最终防线在 DELETE 语句内再次校验：pin_state 缺失视为受保护，
+    // 且无论 pin_state 计数如何，反向索引存在引用即保护（防止计数漂移导致误删）。
     if table == "security_event" {
         filters.push_str(
             " AND NOT EXISTS (\
                SELECT 1 FROM evidence_id_map m \
-               JOIN evidence_pin_state s ON s.pin_id = m.pin_id \
+               LEFT JOIN evidence_pin_state s ON s.pin_id = m.pin_id \
                WHERE m.evidence_id = security_event.event_id \
-                 AND (s.ref_count > 0 OR s.zero_since IS NULL OR s.zero_since > ?))",
+                 AND (s.pin_id IS NULL OR s.ref_count > 0 OR s.zero_since IS NULL \
+                      OR s.zero_since > ? \
+                      OR EXISTS (SELECT 1 FROM alert_evidence_index i WHERE i.pin_id = m.pin_id)))",
         );
         filters.push_str(
             " AND NOT EXISTS (SELECT 1 FROM retention_evidence_pin \
@@ -1445,6 +1569,9 @@ mod tests {
         assert_eq!(protected.ordinary_events_deleted, 0, "存续告警引用的证据必须受保护");
 
         // 删除告警：引用清零进入安全窗，安全窗内证据仍保留。
+        crate::alert_version::tombstone_alert(&db, &alert_id)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM security_event WHERE event_id = ?")
             .bind(&alert_id)
             .execute(db.sqlite_pool().unwrap())
@@ -1622,6 +1749,371 @@ mod tests {
         let report2 = run_manual_retention(&db, &guard, &params, None, None, Ok(0), 99).await;
         assert_eq!(report2.rounds, 1, "无数据可删时首轮即停止，不空转 3 轮");
         assert_eq!(report2.total_deleted, 0);
+        db.close().await;
+    }
+
+    /// 人工触发：不得删除受保护数据/告警/证据，也不得 GC 证据字典。
+    #[tokio::test]
+    async fn manual_retention_preserves_protected_alerts_and_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("manual-safe.db")).await;
+        let old = Utc::now() - TimeDelta::hours(48);
+        let mut ordinary = mk(EventType::File, Severity::Low);
+        ordinary.event_time = old;
+        let mut evidence = mk(EventType::File, Severity::Low);
+        evidence.event_time = old;
+        let evidence_id = evidence.event_id.to_string();
+        let mut high_proc = mk(EventType::Process, Severity::High);
+        high_proc.event_time = old;
+        let mut alert = mk(EventType::Alert, Severity::High);
+        alert.event_time = old;
+        alert.payload = serde_json::json!({
+            "rule_id": "manual-safe",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence_id]
+        });
+        let mut garbage_alert = mk(EventType::Alert, Severity::High);
+        garbage_alert.event_time = old;
+        garbage_alert.payload = serde_json::json!({
+            "rule_id": "manual-safe-gc",
+            "rule_version": "1.0.0",
+            "source_event_ids": [uuid::Uuid::new_v4().to_string()]
+        });
+        let garbage_alert_id = garbage_alert.event_id.to_string();
+        let ordinary_id = ordinary.event_id.to_string();
+        let high_proc_id = high_proc.event_id.to_string();
+        let alert_id = alert.event_id.to_string();
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[ordinary, evidence, high_proc, alert, garbage_alert])
+            .await
+            .unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        // 制造一个零引用且已过安全窗的字典条目：人工触发仍不得 GC。
+        crate::alert_version::tombstone_alert(&db, &garbage_alert_id)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM security_event WHERE event_id = ?")
+            .bind(&garbage_alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        crate::alert_evidence_store::reconcile_pin_states(pool).await.unwrap();
+        let old_text = (Utc::now() - TimeDelta::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE evidence_pin_state SET zero_since = ?")
+            .bind(&old_text)
+            .execute(pool)
+            .await
+            .unwrap();
+        let dict_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            event_retention_days: 1,
+            protected_retention_days: 1,
+            process_retention_days: 1,
+            stat_retention_days: 1,
+            delete_batch_size: 100,
+            max_batches_per_cycle: 100,
+            ..Default::default()
+        };
+        let report =
+            run_manual_retention(&db, &guard, &params, None, Some(1 << 34), Ok(0), 3).await;
+        assert!(report.cycles.iter().all(|cycle| cycle.errors.is_empty()), "{:?}", report.cycles);
+        assert_eq!(report.total_deleted, 1, "only the unreferenced ordinary event is deleted");
+        assert!(report.cycles.iter().all(|cycle| cycle.protected_events_deleted == 0));
+
+        for (label, id) in [
+            ("alert", alert_id.as_str()),
+            ("high_severity", high_proc_id.as_str()),
+            ("pinned_evidence", evidence_id.as_str()),
+        ] {
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1, "{label} must survive manual retention");
+        }
+        let ordinary_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                .bind(&ordinary_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(ordinary_left, 0, "expired ordinary event should be cleaned");
+        let dict_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(dict_after, dict_before, "manual retention must not GC evidence dictionary");
+        db.close().await;
+    }
+
+    /// 人工触发遇错（锁冲突/磁盘不足/探测失败）必须立即停止，不继续后续轮次。
+    #[tokio::test]
+    async fn manual_retention_stops_on_cycle_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("manual-stop.db")).await;
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            ..Default::default()
+        };
+        let report = run_manual_retention(
+            &db,
+            &guard,
+            &params,
+            None,
+            Some(1 << 34),
+            Err("simulated disk probe/lock failure".to_string()),
+            3,
+        )
+        .await;
+        assert_eq!(report.rounds, 1, "error must stop remaining rounds");
+        assert!(!report.cycles[0].errors.is_empty());
+        db.close().await;
+    }
+
+    /// 证据结构不一致时必须阻止危险删除，且不得静默删除证据。
+    #[tokio::test]
+    async fn retention_blocks_deletion_when_evidence_integrity_is_inconsistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("blocked.db")).await;
+        let old = Utc::now() - TimeDelta::hours(48);
+        let mut evidence = mk(EventType::File, Severity::Low);
+        evidence.event_time = old;
+        let evidence_id = evidence.event_id.to_string();
+        let mut unrelated = mk(EventType::File, Severity::Low);
+        unrelated.event_time = old;
+        let unrelated_id = unrelated.event_id.to_string();
+        let mut alert = mk(EventType::Alert, Severity::High);
+        alert.event_time = old;
+        alert.payload = serde_json::json!({
+            "rule_id": "blocked",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence_id]
+        });
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[evidence, unrelated, alert])
+            .await
+            .unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        // 破坏反向索引：引用 blob 仍在，但索引缺失。
+        sqlx::query("DELETE FROM alert_evidence_index")
+            .execute(pool)
+            .await
+            .unwrap();
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            event_retention_days: 1,
+            ..Default::default()
+        };
+        let report = run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
+        assert!(report.evidence_deletes_blocked);
+        assert!(report.evidence_integrity_issues > 0);
+        assert!(report.errors.iter().any(|error| error.contains("integrity")), "{:?}", report.errors);
+        assert_eq!(report.ordinary_events_deleted, 0, "no event deletion while inconsistent");
+        for id in [&evidence_id, &unrelated_id] {
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1, "deletion must be blocked for {id}");
+        }
+        db.close().await;
+    }
+
+    /// 源事件缺失属于结构性异常：阻止 Retention 删除与证据 GC。
+    #[tokio::test]
+    async fn retention_blocks_deletion_when_referenced_source_event_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("missing-source.db")).await;
+        let old = Utc::now() - TimeDelta::hours(48);
+        let mut ordinary = mk(EventType::File, Severity::Low);
+        ordinary.event_time = old;
+        let ordinary_id = ordinary.event_id.to_string();
+        let mut alert = mk(EventType::Alert, Severity::High);
+        alert.event_time = old;
+        alert.payload = serde_json::json!({
+            "rule_id": "missing-source",
+            "rule_version": "1.0.0",
+            "source_event_ids": [uuid::Uuid::new_v4().to_string()]
+        });
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[ordinary, alert])
+            .await
+            .unwrap();
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            event_retention_days: 1,
+            ..Default::default()
+        };
+        let report = run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
+        assert!(report.evidence_deletes_blocked);
+        assert!(report.errors.iter().any(|error| error.contains("missing_source_events=1")), "{:?}", report.errors);
+        assert_eq!(report.ordinary_events_deleted, 0);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(&ordinary_id)
+            .fetch_one(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "ordinary deletion must be blocked while source evidence is missing");
+        db.close().await;
+    }
+
+    /// 结构性异常期间证据字典 GC 也必须被阻止（即使零引用且过安全窗）。
+    #[tokio::test]
+    async fn retention_blocks_evidence_gc_when_integrity_is_inconsistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("gc-blocked.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let old = Utc::now() - TimeDelta::hours(48);
+
+        let source = mk(EventType::File, Severity::Low);
+        let evidence_id = source.event_id.to_string();
+        let mut alert = mk(EventType::Alert, Severity::High);
+        alert.event_time = old;
+        alert.payload = serde_json::json!({
+            "rule_id": "main",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence_id]
+        });
+        let garbage_source = mk(EventType::File, Severity::Low);
+        let garbage_evidence = garbage_source.event_id.to_string();
+        let mut garbage_alert = mk(EventType::Alert, Severity::High);
+        garbage_alert.payload = serde_json::json!({
+            "rule_id": "garbage",
+            "rule_version": "1.0.0",
+            "source_event_ids": [garbage_evidence]
+        });
+        let garbage_alert_id = garbage_alert.event_id.to_string();
+        writer
+            .write_batch(&db, &[source, alert, garbage_source, garbage_alert])
+            .await
+            .unwrap();
+        crate::alert_version::tombstone_alert(&db, &garbage_alert_id)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM security_event WHERE event_id = ?")
+            .bind(&garbage_alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        crate::alert_evidence_store::reconcile_pin_states(pool).await.unwrap();
+        let old_text = (Utc::now() - TimeDelta::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE evidence_pin_state SET zero_since = ?")
+            .bind(&old_text)
+            .execute(pool)
+            .await
+            .unwrap();
+        // 破坏主告警的反向索引，触发结构性阻断。
+        sqlx::query("DELETE FROM alert_evidence_index")
+            .execute(pool)
+            .await
+            .unwrap();
+        let dict_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            event_retention_days: 1,
+            ..Default::default()
+        };
+        let report = run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
+        assert!(report.evidence_deletes_blocked);
+        let dict_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(dict_after, dict_before, "GC must be blocked while integrity is inconsistent");
+        let garbage_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map WHERE evidence_id = ?")
+                .bind(&garbage_evidence)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(garbage_left, 1, "aged zero-ref evidence must not be GC'd during block");
+        db.close().await;
+    }
+
+    /// 计数漂移但反向索引仍在：对账应报告；DELETE 语句内的反向索引复验仍保护证据，
+    /// 且 reconcile 将计数恢复到真实值。
+    #[tokio::test]
+    async fn retention_protects_referenced_evidence_despite_stale_refcount() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("stale-count.db")).await;
+        let old = Utc::now() - TimeDelta::hours(48);
+        let mut evidence = mk(EventType::File, Severity::Low);
+        evidence.event_time = old;
+        let evidence_id = evidence.event_id.to_string();
+        let mut ordinary = mk(EventType::File, Severity::Low);
+        ordinary.event_time = old;
+        let ordinary_id = ordinary.event_id.to_string();
+        let mut alert = mk(EventType::Alert, Severity::High);
+        alert.event_time = old;
+        alert.payload = serde_json::json!({
+            "rule_id": "stale",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence_id]
+        });
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[evidence, ordinary, alert])
+            .await
+            .unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let old_text = (Utc::now() - TimeDelta::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE evidence_pin_state SET ref_count = 0, zero_since = ?")
+            .bind(&old_text)
+            .execute(pool)
+            .await
+            .unwrap();
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            event_retention_days: 1,
+            ..Default::default()
+        };
+        let report = run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
+        assert!(!report.evidence_deletes_blocked, "count drift is reconcilable, not structural");
+        assert!(report.evidence_integrity_issues >= 1, "count mismatch must be detected/reported");
+        assert_eq!(report.ordinary_events_deleted, 1, "only unreferenced ordinary event removed");
+        for (id, expected) in [(&evidence_id, 1i64), (&ordinary_id, 0)] {
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, expected, "event {id}");
+        }
+        let ref_count: i64 = sqlx::query_scalar(
+            "SELECT s.ref_count FROM evidence_pin_state s JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+        )
+        .bind(&evidence_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(ref_count, 1, "refcount refreshed from reverse index");
         db.close().await;
     }
 }

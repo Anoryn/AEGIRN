@@ -124,14 +124,30 @@ if ($freeBytes -lt 15GB) {
 }
 
 # --- 6) Execute --------------------------------------------------------------
+# Windows PowerShell 5.1 treats native-command stderr lines as ErrorRecords when
+# $ErrorActionPreference is Stop, and in non-interactive mode that aborts the
+# script before `$LASTEXITCODE` can be inspected. Keep Stop for our own cmdlets,
+# but temporarily use Continue while invoking cargo and relay stderr as text.
+$cargoExit = 0
+$previousErrorAction = $ErrorActionPreference
 Push-Location $BackendRoot
 try {
-    & cargo check --locked --package $Package
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
+    $ErrorActionPreference = 'Continue'
+    & cargo check --locked --package $Package 2>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            Write-Output $_.ToString()
+        }
+        else {
+            Write-Output $_
+        }
     }
+    $cargoExit = $LASTEXITCODE
 }
 finally {
+    $ErrorActionPreference = $previousErrorAction
     Pop-Location
     Write-Output ('target usage   : {0} after check' -f (Format-Gb (Get-DirBytes $TargetDir)))
+}
+if ($cargoExit -ne 0) {
+    exit $cargoExit
 }

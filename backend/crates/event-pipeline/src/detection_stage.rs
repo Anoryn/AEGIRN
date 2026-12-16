@@ -82,6 +82,9 @@ pub struct DetectionStage {
     counters: DetectionCounters,
     /// 最近一次 scan 产生的截断记录；由持久化层取走并写耐久丢弃记录。
     pending_truncation: Option<TruncationNotice>,
+    /// 仅测试用：向下一次 scan 注入已构造的告警（验证批量超限/Critical 跨批路径）。
+    #[cfg(test)]
+    injected_alerts: Vec<UnifiedEvent>,
 }
 
 impl DetectionStage {
@@ -110,7 +113,14 @@ impl DetectionStage {
             aggregator: AlertAggregator::new(aggregation),
             counters: DetectionCounters::default(),
             pending_truncation: None,
+            #[cfg(test)]
+            injected_alerts: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_alerts_for_test(&mut self, alerts: Vec<UnifiedEvent>) {
+        self.injected_alerts = alerts;
     }
 
     pub fn max_alerts_per_batch(&self) -> usize {
@@ -192,40 +202,22 @@ impl DetectionStage {
             alerts.extend(result.closed);
         }
         alerts.extend(self.aggregator.flush_due(now));
+        #[cfg(test)]
+        if !self.injected_alerts.is_empty() {
+            alerts.extend(std::mem::take(&mut self.injected_alerts));
+        }
 
-        if alerts.len() > limit {
-            // 关键告警首报不受批量上限截断：先保留全部 Critical，再用剩余配额
-            // 保留普通告警（普通告警超限部分才计入 dropped）。
-            let mut critical = Vec::new();
-            let mut ordinary = Vec::new();
-            for alert in alerts {
-                if alert.severity == aegirn_event_model::Severity::Critical {
-                    critical.push(alert);
-                } else {
-                    ordinary.push(alert);
-                }
-            }
-            let dropped = ordinary.len().saturating_sub(limit);
-            ordinary.truncate(limit);
+        let (alerts, notice) = select_alerts_within_limit(alerts, limit);
+        self.counters
+            .alerts_dropped
+            .fetch_add(notice.as_ref().map_or(0, |n| n.dropped_ordinary), Relaxed);
+        if let Some(notice) = notice {
+            // 截断不再静默：登记时间戳并保留本批截断明细，
+            // 由持久化层写耐久丢弃记录（record_drop），可查询、可告警。
             self.counters
-                .alerts_dropped
-                .fetch_add(dropped as u64, Relaxed);
-            if dropped > 0 {
-                // 截断不再静默：登记时间戳并保留本批截断明细，
-                // 由持久化层写耐久丢弃记录（record_drop），可查询、可告警。
-                self.counters
-                    .last_truncation_at_ms
-                    .store(now.timestamp_millis(), Relaxed);
-                self.pending_truncation = Some(TruncationNotice {
-                    dropped_ordinary: dropped as u64,
-                    critical_kept: critical.len(),
-                    ordinary_kept: ordinary.len(),
-                    limit,
-                });
-            }
-            let mut kept = critical;
-            kept.extend(ordinary);
-            alerts = kept;
+                .last_truncation_at_ms
+                .store(now.timestamp_millis(), Relaxed);
+            self.pending_truncation = Some(notice);
         }
         self.counters
             .alerts_generated
@@ -271,6 +263,38 @@ impl DetectionStage {
         alert.dedup_key = Some(format!("alert:{}", dedup_key));
         Some(alert)
     }
+}
+
+/// 按批量上限筛选告警：Critical 无条件保留；普通告警只能使用 `limit` 中
+/// 除去 Critical 后的剩余配额，超出部分被截断并返回截断记录。
+fn select_alerts_within_limit(
+    alerts: Vec<UnifiedEvent>,
+    limit: usize,
+) -> (Vec<UnifiedEvent>, Option<TruncationNotice>) {
+    if alerts.len() <= limit {
+        return (alerts, None);
+    }
+    let mut critical = Vec::new();
+    let mut ordinary = Vec::new();
+    for alert in alerts {
+        if alert.severity == aegirn_event_model::Severity::Critical {
+            critical.push(alert);
+        } else {
+            ordinary.push(alert);
+        }
+    }
+    let ordinary_budget = limit.saturating_sub(critical.len());
+    let dropped = ordinary.len().saturating_sub(ordinary_budget);
+    ordinary.truncate(ordinary_budget);
+    let notice = (dropped > 0).then(|| TruncationNotice {
+        dropped_ordinary: dropped as u64,
+        critical_kept: critical.len(),
+        ordinary_kept: ordinary.len(),
+        limit,
+    });
+    let mut kept = critical;
+    kept.extend(ordinary);
+    (kept, notice)
 }
 
 #[cfg(test)]
@@ -463,5 +487,35 @@ mod tests {
         );
         // take 是一次性取走：再取应为空。
         assert!(stage.take_truncation_notice().is_none());
+    }
+
+    #[test]
+    fn critical_alerts_are_never_dropped_and_use_quota_first() {
+        let make = |severity: Severity, index: usize| {
+            let mut event = UnifiedEvent::new(
+                DeviceId::new(),
+                EventType::Alert,
+                Utc::now(),
+                "truncation-test",
+                severity,
+                serde_json::json!({"rule_id": format!("r{index}")}),
+            );
+            event.event_id = Uuid::new_v4();
+            event
+        };
+        let mut input = Vec::new();
+        for i in 0..3 {
+            input.push(make(Severity::Critical, i));
+        }
+        for i in 0..5 {
+            input.push(make(Severity::Medium, 100 + i));
+        }
+        let (kept, notice) = select_alerts_within_limit(input, 2);
+        let notice = notice.expect("ordinary alerts beyond quota must be reported");
+        assert_eq!(notice.critical_kept, 3, "all critical alerts kept");
+        assert_eq!(notice.ordinary_kept, 0, "critical consumes the whole quota");
+        assert_eq!(notice.dropped_ordinary, 5);
+        assert_eq!(kept.len(), 3, "critical alerts are never dropped");
+        assert!(kept.iter().all(|alert| alert.severity == Severity::Critical));
     }
 }

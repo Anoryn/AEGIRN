@@ -12,10 +12,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Value;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
-use crate::alert_version::now_text;
+use crate::alert_version::{content_hash_parts, derive_version, now_text};
 use crate::Database;
 
 /// 证据字典零引用后的安全窗（秒）：期间允许重放/恢复，期满随 Retention 回收。
@@ -100,6 +102,58 @@ async fn refresh_pin_states(
     Ok(())
 }
 
+/// 从持久化高水位分配器原子分配一个 pin_id。
+///
+/// - 高水位永久递增，即使字典条目被 GC/清空也不复用旧 pin_id；
+/// - 与调用方处于同一 SQLite 写事务（`BEGIN IMMEDIATE`）中，天然串行原子；
+/// - `pin_id` 域为 `u32`：分配完 `u32::MAX` 后置 `exhausted=1`，后续分配返回
+///   明确错误并由调用方事务整体回滚，绝不回绕或覆盖既有映射。
+async fn allocate_pin_id(tx: &mut Transaction<'_, Sqlite>) -> AEGIRNResult<u32> {
+    let now = now_text();
+    let max_pin = i64::from(u32::MAX);
+    let allocated: Option<i64> = sqlx::query_scalar(
+        "UPDATE evidence_pin_allocator \
+         SET high_water_pin_id = next_pin_id, \
+             next_pin_id = next_pin_id + 1, \
+             exhausted = CASE WHEN next_pin_id >= ? THEN 1 ELSE 0 END, \
+             updated_at = ? \
+         WHERE singleton = 1 AND exhausted = 0 \
+           AND next_pin_id >= 1 AND next_pin_id <= ? \
+         RETURNING high_water_pin_id",
+    )
+    .bind(max_pin)
+    .bind(&now)
+    .bind(max_pin)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| AEGIRNError::Database(format!("evidence pin allocator update failed: {e}")))?;
+    let Some(raw) = allocated else {
+        return Err(AEGIRNError::Database(
+            "evidence pin_id range exhausted (u32); refusing to reuse or wrap pin_id".to_string(),
+        ));
+    };
+    u32::try_from(raw)
+        .map_err(|_| AEGIRNError::Database(format!("evidence pin allocator returned out-of-range id {raw}")))
+}
+
+async fn lookup_pin_id(
+    tx: &mut Transaction<'_, Sqlite>,
+    evidence_id: &str,
+) -> AEGIRNResult<Option<u32>> {
+    let existing: Option<i64> =
+        sqlx::query_scalar("SELECT pin_id FROM evidence_id_map WHERE evidence_id = ?")
+            .bind(evidence_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("evidence dictionary lookup failed: {e}")))?;
+    match existing {
+        None => Ok(None),
+        Some(raw) => u32::try_from(raw).map(Some).map_err(|_| {
+            AEGIRNError::Database(format!("evidence dictionary id exceeds u32: {raw}"))
+        }),
+    }
+}
+
 /// 将完整证据引用写入字典化存储。调用方必须保证告警事件已在同一事务插入。
 pub(crate) async fn persist_alert_references(
     tx: &mut Transaction<'_, Sqlite>,
@@ -131,26 +185,35 @@ pub(crate) async fn persist_alert_references(
             let pin_id = match pin_cache.get(&evidence_id) {
                 Some(id) => *id,
                 None => {
-                    let inserted: Option<i64> = sqlx::query_scalar(
-                        "INSERT OR IGNORE INTO evidence_id_map(evidence_id) VALUES (?) RETURNING pin_id",
-                    )
-                    .bind(evidence_id.as_str())
-                    .fetch_optional(&mut **tx)
-                    .await
-                    .map_err(|e| AEGIRNError::Database(format!("evidence dictionary insert failed: {e}")))?;
-                    let raw_id = match inserted {
-                        Some(id) => id,
-                        None => sqlx::query_scalar(
-                            "SELECT pin_id FROM evidence_id_map WHERE evidence_id = ?",
-                        )
-                        .bind(evidence_id.as_str())
-                        .fetch_one(&mut **tx)
-                        .await
-                        .map_err(|e| AEGIRNError::Database(format!("evidence dictionary lookup failed: {e}")))?,
+                    let id = match lookup_pin_id(tx, &evidence_id).await? {
+                        Some(existing) => existing,
+                        None => {
+                            // 只在字典中确实不存在时分配新 pin_id；高水位持久化，
+                            // 不复用已回收的旧 pin_id。
+                            let fresh = allocate_pin_id(tx).await?;
+                            let inserted = sqlx::query(
+                                "INSERT INTO evidence_id_map(pin_id, evidence_id) VALUES (?, ?) \
+                                 ON CONFLICT(evidence_id) DO NOTHING",
+                            )
+                            .bind(i64::from(fresh))
+                            .bind(evidence_id.as_str())
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(|e| {
+                                AEGIRNError::Database(format!("evidence dictionary insert failed: {e}"))
+                            })?;
+                            if inserted.rows_affected() == 0 {
+                                // 极端并发/迁移竞态：保留已分配高水位（不复用），返回既有 id。
+                                lookup_pin_id(tx, &evidence_id).await?.ok_or_else(|| {
+                                    AEGIRNError::Database(
+                                        "evidence dictionary conflict without existing row".to_string(),
+                                    )
+                                })?
+                            } else {
+                                fresh
+                            }
+                        }
                     };
-                    let id = u32::try_from(raw_id).map_err(|_| {
-                        AEGIRNError::Database("evidence dictionary id exceeds u32".to_string())
-                    })?;
                     pin_cache.insert(evidence_id, id);
                     id
                 }
@@ -311,6 +374,377 @@ pub async fn gc_unreferenced_pins(
     .await?;
     tx.commit().await?;
     Ok(result.rows_affected())
+}
+
+/// 证据字典/引用/反向索引/状态/分配器的对账报告。
+///
+/// 只读检查，不做任何静默修正或删除；调用方（Retention/运维）据 `blocks_deletion()`
+/// 决定是否暂停危险删除。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EvidenceReconcileReport {
+    pub map_rows: u64,
+    pub ref_bundles: u64,
+    pub index_rows: u64,
+    pub scanned_bundles: u64,
+    pub scan_truncated: bool,
+    /// 字典条目缺少 `evidence_pin_state` 行。
+    pub missing_pin_states: u64,
+    /// `evidence_pin_state` 行缺少字典条目（孤儿状态）。
+    pub orphan_pin_states: u64,
+    /// 引用计数或 zero_since 与反向索引不一致（可由索引重算，但必须显式暴露）。
+    pub state_count_mismatches: u64,
+    /// 引用 blob 中引用了字典不存在的 pin_id（缺失引用目标）。
+    pub dangling_ref_pins: u64,
+    /// 反向索引行缺少字典条目。
+    pub orphan_index_map: u64,
+    /// 反向索引行缺少对应引用束或告警事件（孤儿记录）。
+    pub orphan_index_alert: u64,
+    /// 索引中存在但对应告警的引用 blob 未包含该 pin_id。
+    pub index_not_in_bundle: u64,
+    /// 引用 blob 包含但反向索引缺失该 (pin_id, alert_id)。
+    pub missing_reverse_index: u64,
+    /// 引用束对应的告警事件不存在。
+    pub bundle_without_alert: u64,
+    /// 引用 blob 长度非法/无法解码的条数。
+    pub corrupt_bundles: u64,
+    /// 告警引用束中的证据 ID 在 `security_event` 中找不到对应源事件（按去重后的证据 ID 计数）。
+    pub missing_source_events: u64,
+    /// 扫描的告警快照数量（受 `max_bundles` 限制）。
+    pub alert_snapshots_scanned: u64,
+    /// 告警快照扫描被上限截断。
+    pub alert_scan_truncated: bool,
+    /// 告警行存在但缺少 `alert_version_state`。
+    pub alert_missing_version_state: u64,
+    /// `alert_version_state`（非墓碑）对应告警行不存在。
+    pub version_state_without_alert: u64,
+    /// `alert_version_state` 已标记墓碑但告警行仍存在。
+    pub tombstone_with_live_alert: u64,
+    /// 告警行与版本状态不一致（accepted_version 或 content_hash 不匹配）。
+    pub alert_version_mismatches: u64,
+    /// `alert_evidence_ref_v2.alert_time` 与对应告警事件时间不一致。
+    pub bundle_alert_time_mismatches: u64,
+    /// 告警载荷声明了引用，但缺少证据引用束。
+    pub alerts_missing_evidence_bundle: u64,
+    /// 告警载荷保留的 `source_event_ids` 未包含在证据引用束中。
+    pub alert_payload_ref_mismatches: u64,
+    /// 不可恢复的缺失证据登记数（`alert_evidence_missing`）。
+    pub unrecoverable_missing: u64,
+    pub allocator_missing: u64,
+    pub allocator_below_used: u64,
+    pub allocator_high_water: u64,
+    pub allocator_exhausted: bool,
+}
+
+impl EvidenceReconcileReport {
+    /// 是否存在结构性不一致：此时必须阻止证据/事件清理与 GC，
+    /// 而不是静默修正或继续删除。
+    pub fn blocks_deletion(&self) -> bool {
+        self.corrupt_bundles > 0
+            || self.dangling_ref_pins > 0
+            || self.orphan_index_map > 0
+            || self.orphan_index_alert > 0
+            || self.index_not_in_bundle > 0
+            || self.missing_reverse_index > 0
+            || self.bundle_without_alert > 0
+            || self.missing_source_events > 0
+            || self.alert_missing_version_state > 0
+            || self.version_state_without_alert > 0
+            || self.tombstone_with_live_alert > 0
+            || self.alert_version_mismatches > 0
+            || self.bundle_alert_time_mismatches > 0
+            || self.alerts_missing_evidence_bundle > 0
+            || self.alert_payload_ref_mismatches > 0
+            || self.allocator_missing > 0
+            || self.allocator_below_used > 0
+    }
+
+    /// 是否存在任何需要人工关注的发现（含可重算的计数不一致与历史缺失登记）。
+    pub fn has_findings(&self) -> bool {
+        self.blocks_deletion()
+            || self.missing_pin_states > 0
+            || self.orphan_pin_states > 0
+            || self.state_count_mismatches > 0
+            || self.unrecoverable_missing > 0
+            || self.scan_truncated
+            || self.alert_scan_truncated
+    }
+}
+
+/// 全量/有界只读对账：检查缺失引用、孤儿记录、计数不一致与不可恢复的缺失证据。
+///
+/// `max_bundles` 限制扫描的引用束数量（`usize::MAX` 表示全量）；被截断时
+/// `scan_truncated=true`，未扫描部分的逐告警反向索引比对不参与结论。
+pub async fn reconcile_evidence_integrity(
+    pool: &SqlitePool,
+    max_bundles: usize,
+) -> Result<EvidenceReconcileReport, sqlx::Error> {
+    let mut report = EvidenceReconcileReport::default();
+    let count = |sql: &'static str| async move {
+        let value: i64 = sqlx::query_scalar(sql).fetch_one(pool).await?;
+        Ok::<u64, sqlx::Error>(value.max(0) as u64)
+    };
+
+    report.map_rows = count("SELECT COUNT(*) FROM evidence_id_map").await?;
+    report.ref_bundles = count("SELECT COUNT(*) FROM alert_evidence_ref_v2").await?;
+    report.index_rows = count("SELECT COUNT(*) FROM alert_evidence_index").await?;
+    report.missing_pin_states = count(
+        "SELECT COUNT(*) FROM evidence_id_map m \
+         LEFT JOIN evidence_pin_state s ON s.pin_id = m.pin_id WHERE s.pin_id IS NULL",
+    )
+    .await?;
+    report.orphan_pin_states = count(
+        "SELECT COUNT(*) FROM evidence_pin_state s \
+         LEFT JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.pin_id IS NULL",
+    )
+    .await?;
+    report.state_count_mismatches = count(
+        "SELECT COUNT(*) FROM evidence_pin_state s \
+         WHERE s.ref_count != (SELECT COUNT(*) FROM alert_evidence_index i WHERE i.pin_id = s.pin_id) \
+            OR (s.ref_count > 0 AND s.zero_since IS NOT NULL) \
+            OR (s.ref_count = 0 AND s.zero_since IS NULL)",
+    )
+    .await?;
+    report.orphan_index_map = count(
+        "SELECT COUNT(*) FROM alert_evidence_index i \
+         LEFT JOIN evidence_id_map m ON m.pin_id = i.pin_id WHERE m.pin_id IS NULL",
+    )
+    .await?;
+    report.orphan_index_alert = count(
+        "SELECT COUNT(*) FROM alert_evidence_index i \
+         LEFT JOIN alert_evidence_ref_v2 r ON r.alert_id = i.alert_id WHERE r.alert_id IS NULL",
+    )
+    .await?;
+    report.bundle_without_alert = count(
+        "SELECT COUNT(*) FROM alert_evidence_ref_v2 r \
+         LEFT JOIN security_event e ON e.event_id = r.alert_id WHERE e.event_id IS NULL",
+    )
+    .await?;
+    report.unrecoverable_missing = count("SELECT COUNT(*) FROM alert_evidence_missing").await?;
+
+    let map_rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT pin_id, evidence_id FROM evidence_id_map")
+            .fetch_all(pool)
+            .await?;
+    let mut map_set: HashSet<u32> = HashSet::with_capacity(map_rows.len());
+    let mut pin_to_evidence: HashMap<u32, String> = HashMap::with_capacity(map_rows.len());
+    for (id, evidence_id) in map_rows {
+        if let Ok(pin) = u32::try_from(id) {
+            map_set.insert(pin);
+            pin_to_evidence.insert(pin, evidence_id);
+        }
+    }
+
+    let allocator: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT next_pin_id, high_water_pin_id, exhausted FROM evidence_pin_allocator WHERE singleton = 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    match allocator {
+        None => report.allocator_missing = 1,
+        Some((next, high_water, exhausted)) => {
+            report.allocator_high_water = high_water.max(0) as u64;
+            report.allocator_exhausted = exhausted != 0;
+            let used_max = map_set.iter().copied().max().unwrap_or(0) as i64;
+            if high_water < used_max || next <= used_max {
+                report.allocator_below_used = 1;
+            }
+        }
+    }
+
+    let limit = max_bundles.max(1) as i64;
+    let bundles: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT alert_id, evidence_ids FROM alert_evidence_ref_v2 ORDER BY alert_id LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    report.scanned_bundles = bundles.len() as u64;
+    report.scan_truncated = report.ref_bundles > report.scanned_bundles;
+
+    let mut bundle_pins: HashMap<String, HashSet<u32>> = HashMap::with_capacity(bundles.len());
+    for (alert_id, blob) in &bundles {
+        match decode_pin_blob(blob) {
+            Ok(pins) => {
+                let set: HashSet<u32> = pins.iter().copied().collect();
+                for pin in &set {
+                    if !map_set.contains(pin) {
+                        report.dangling_ref_pins += 1;
+                    }
+                }
+                bundle_pins.insert(alert_id.clone(), set);
+            }
+            Err(_) => report.corrupt_bundles += 1,
+        }
+    }
+
+    // 逐告警读取反向索引（只针对本次扫描的告警，分块避免占位符上限）。
+    for chunk in bundles.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT alert_id, pin_id FROM alert_evidence_index WHERE alert_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
+        for (alert_id, _) in chunk {
+            query = query.bind(alert_id.as_str());
+        }
+        let rows = query.fetch_all(pool).await?;
+        let mut indexed: HashMap<String, HashSet<u32>> = HashMap::new();
+        for (alert_id, pin_id) in rows {
+            if let Ok(pin) = u32::try_from(pin_id) {
+                indexed.entry(alert_id).or_default().insert(pin);
+            }
+        }
+        for (alert_id, _) in chunk {
+            let Some(expected) = bundle_pins.get(alert_id) else {
+                continue;
+            };
+            let actual = indexed.get(alert_id);
+            for pin in expected {
+                if !actual.is_some_and(|set| set.contains(pin)) {
+                    report.missing_reverse_index += 1;
+                }
+            }
+            if let Some(actual) = actual {
+                for pin in actual {
+                    if !expected.contains(pin) {
+                        report.index_not_in_bundle += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 源事件存在性：扫描到的引用束里每个 pin 解析到证据 ID，必须在 security_event 存在。
+    let mut referenced_pins: HashSet<u32> = HashSet::new();
+    for pins in bundle_pins.values() {
+        referenced_pins.extend(pins.iter().copied());
+    }
+    let evidence_ids: HashSet<String> = referenced_pins
+        .iter()
+        .filter_map(|pin| pin_to_evidence.get(pin).cloned())
+        .collect();
+    let evidence_ids: Vec<String> = evidence_ids.into_iter().collect();
+    let mut existing_evidence: HashSet<String> = HashSet::with_capacity(evidence_ids.len());
+    for chunk in evidence_ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT event_id FROM security_event WHERE event_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (String,)>(&sql);
+        for id in chunk {
+            query = query.bind(id.as_str());
+        }
+        for (event_id,) in query.fetch_all(pool).await? {
+            existing_evidence.insert(event_id);
+        }
+    }
+    report.missing_source_events = evidence_ids
+        .iter()
+        .filter(|id| !existing_evidence.contains(*id))
+        .count() as u64;
+
+    // 告警版本 / 证据快照与源实体一致性。
+    report.version_state_without_alert = count(
+        "SELECT COUNT(*) FROM alert_version_state s \
+         LEFT JOIN security_event e ON e.event_id = s.alert_id AND e.event_type = 'alert' \
+         WHERE e.event_id IS NULL AND s.tombstone = 0",
+    )
+    .await?;
+    report.tombstone_with_live_alert = count(
+        "SELECT COUNT(*) FROM alert_version_state s \
+         JOIN security_event e ON e.event_id = s.alert_id AND e.event_type = 'alert' \
+         WHERE s.tombstone = 1",
+    )
+    .await?;
+    report.bundle_alert_time_mismatches = count(
+        "SELECT COUNT(*) FROM alert_evidence_ref_v2 r \
+         WHERE EXISTS (SELECT 1 FROM security_event e WHERE e.event_id = r.alert_id AND e.event_type = 'alert') \
+           AND NOT EXISTS (SELECT 1 FROM security_event e \
+                           WHERE e.event_id = r.alert_id AND e.event_type = 'alert' \
+                             AND e.event_time = r.alert_time)",
+    )
+    .await?;
+
+    let total_alerts = count("SELECT COUNT(*) FROM security_event WHERE event_type = 'alert'").await?;
+    let alerts: Vec<(String, DateTime<Utc>, i8, Value, Option<i64>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT e.event_id, e.event_time, e.severity, e.payload, \
+                    s.accepted_version, s.content_hash \
+             FROM security_event e \
+             LEFT JOIN alert_version_state s ON s.alert_id = e.event_id \
+             WHERE e.event_type = 'alert' ORDER BY e.event_id LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    report.alert_snapshots_scanned = alerts.len() as u64;
+    report.alert_scan_truncated = total_alerts > report.alert_snapshots_scanned;
+
+    // 逐告警加载引用束，核对载荷保留引用与快照一致性。
+    let mut alert_bundles: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+    for chunk in alerts.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT alert_id, evidence_ids FROM alert_evidence_ref_v2 WHERE alert_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (String, Vec<u8>)>(&sql);
+        for (alert_id, _, _, _, _, _) in chunk {
+            query = query.bind(alert_id.as_str());
+        }
+        let rows = query.fetch_all(pool).await?;
+        let mut found: HashMap<String, Vec<u8>> = rows.into_iter().collect();
+        for (alert_id, _, _, _, _, _) in chunk {
+            alert_bundles.insert(alert_id.clone(), found.remove(alert_id));
+        }
+    }
+    for (alert_id, event_time, severity, payload, accepted_version, stored_hash) in &alerts {
+        match (accepted_version, stored_hash) {
+            (Some(version), Some(hash)) => {
+                let recomputed = content_hash_parts(*event_time, *severity, payload);
+                if *version != derive_version(payload) || *hash != recomputed {
+                    report.alert_version_mismatches += 1;
+                }
+            }
+            _ => report.alert_missing_version_state += 1,
+        }
+        let payload_refs: Vec<String> = payload
+            .get("source_event_ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(|id| id.trim().to_ascii_lowercase())
+                    .filter(|id| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if payload_refs.is_empty() {
+            continue;
+        }
+        match alert_bundles.get(alert_id).and_then(Option::as_ref) {
+            None => report.alerts_missing_evidence_bundle += 1,
+            Some(blob) => match decode_pin_blob(blob) {
+                Ok(pins) => {
+                    let bundle_ids: HashSet<String> = pins
+                        .into_iter()
+                        .filter_map(|pin| pin_to_evidence.get(&pin).cloned())
+                        .collect();
+                    for referenced in &payload_refs {
+                        if !bundle_ids.contains(referenced) {
+                            report.alert_payload_ref_mismatches += 1;
+                        }
+                    }
+                }
+                Err(_) => {
+                    // 已在引用束扫描阶段计为 corrupt_bundles；载荷无法核对也属于异常。
+                    report.alert_payload_ref_mismatches += 1;
+                }
+            },
+        }
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -478,6 +912,419 @@ mod tests {
         assert_eq!(removed, 0, "新增引用后不得误删字典条目");
         let refs = alert_evidence_ids(&db, &alert2.event_id.to_string()).await.unwrap();
         assert_eq!(refs, vec![evidence]);
+        db.close().await;
+    }
+
+    fn alert_event(rule: &str, version: &str, evidence_ids: &[String]) -> UnifiedEvent {
+        UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Alert,
+            Utc::now(),
+            "store-test",
+            Severity::High,
+            serde_json::json!({
+                "rule_id": rule,
+                "rule_version": version,
+                "source_event_ids": evidence_ids,
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn pin_id_allocator_is_persistent_and_never_reuses_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("alloc.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+
+        let evidence1 = uuid::Uuid::new_v4().to_string();
+        let alert1 = alert_event("r1", "1.0.0", std::slice::from_ref(&evidence1));
+        let alert1_id = alert1.event_id.to_string();
+        writer.write_batch(&db, &[alert1]).await.unwrap();
+        let pin1: i64 = sqlx::query_scalar("SELECT pin_id FROM evidence_id_map WHERE evidence_id = ?")
+            .bind(&evidence1)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(pin1, 1, "first allocated pin_id starts at 1");
+
+        // 删除告警并完成安全窗后的 GC：字典条目清空。
+        sqlx::query("DELETE FROM security_event WHERE event_id = ?")
+            .bind(&alert1_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        reconcile_pin_states(pool).await.unwrap();
+        let old = (Utc::now() - chrono::TimeDelta::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query("UPDATE evidence_pin_state SET zero_since = ?")
+            .bind(&old)
+            .execute(pool)
+            .await
+            .unwrap();
+        let removed = gc_unreferenced_pins(pool, Utc::now()).await.unwrap();
+        assert_eq!(removed, 1);
+        let map_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(map_rows, 0, "dictionary is empty after GC");
+
+        // 新证据必须获得新的 pin_id，不能复用已回收的 1。
+        let evidence2 = uuid::Uuid::new_v4().to_string();
+        let alert2 = alert_event("r2", "1.0.0", std::slice::from_ref(&evidence2));
+        writer.write_batch(&db, &[alert2]).await.unwrap();
+        let pin2: i64 = sqlx::query_scalar("SELECT pin_id FROM evidence_id_map WHERE evidence_id = ?")
+            .bind(&evidence2)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(pin2, 2, "pin_id must not be reused after GC");
+        let (next, high_water): (i64, i64) = sqlx::query_as(
+            "SELECT next_pin_id, high_water_pin_id FROM evidence_pin_allocator WHERE singleton = 1",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(high_water, 2);
+        assert_eq!(next, 3);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn pin_id_exhaustion_fails_without_wrapping_or_partial_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("exhaust.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let max_pin = i64::from(u32::MAX);
+        sqlx::query(
+            "UPDATE evidence_pin_allocator SET next_pin_id = ?, high_water_pin_id = ?, exhausted = 0 WHERE singleton = 1",
+        )
+        .bind(max_pin)
+        .bind(max_pin - 1)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let last_evidence = uuid::Uuid::new_v4().to_string();
+        let last_alert = alert_event("last", "1.0.0", std::slice::from_ref(&last_evidence));
+        writer.write_batch(&db, &[last_alert]).await.unwrap();
+        let allocated: i64 = sqlx::query_scalar("SELECT pin_id FROM evidence_id_map WHERE evidence_id = ?")
+            .bind(&last_evidence)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(allocated, max_pin, "last valid u32 pin_id is allocatable");
+        let (next, exhausted): (i64, i64) = sqlx::query_as(
+            "SELECT next_pin_id, exhausted FROM evidence_pin_allocator WHERE singleton = 1",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(next, max_pin + 1);
+        assert_eq!(exhausted, 1, "allocator must be durably marked exhausted");
+
+        let before_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let new_evidence = uuid::Uuid::new_v4().to_string();
+        let overflow_alert = alert_event("overflow", "1.0.0", std::slice::from_ref(&new_evidence));
+        let error = writer.write_batch(&db, &[overflow_alert]).await.unwrap_err();
+        assert!(
+            error.to_string().contains("exhausted"),
+            "range exhaustion must fail explicitly, got: {error}"
+        );
+        let after_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let map_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(before_events, after_events, "whole batch must roll back on exhaustion");
+        assert_eq!(map_rows, 1, "no partial dictionary row written on exhaustion");
+        let (next_after, exhausted_after): (i64, i64) = sqlx::query_as(
+            "SELECT next_pin_id, exhausted FROM evidence_pin_allocator WHERE singleton = 1",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(next_after, max_pin + 1);
+        assert_eq!(exhausted_after, 1);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn shared_evidence_refcount_tracks_add_update_delete_and_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("refcount.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+
+        let shared = uuid::Uuid::new_v4().to_string();
+        let second = uuid::Uuid::new_v4().to_string();
+        let alert1 = alert_event("r1", "1.0.0", std::slice::from_ref(&shared));
+        let alert2 = alert_event("r2", "1.0.0", std::slice::from_ref(&shared));
+        let alert1_id = alert1.event_id.to_string();
+        let alert2_id = alert2.event_id.to_string();
+        writer
+            .write_batch(&db, &[alert1.clone(), alert2.clone()])
+            .await
+            .unwrap();
+        async fn ref_count(pool: &SqlitePool, evidence_id: String) -> i64 {
+            sqlx::query_scalar(
+                "SELECT s.ref_count FROM evidence_pin_state s \
+                 JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+            )
+            .bind(evidence_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+        assert_eq!(ref_count(pool, shared.clone()).await, 2, "two alerts share one evidence");
+
+        // 重放同一批：不得重复增加引用计数。
+        writer.write_batch(&db, &[alert1.clone(), alert2.clone()]).await.unwrap();
+        assert_eq!(ref_count(pool, shared.clone()).await, 2, "replay must be idempotent");
+
+        // 更新 alert2 的证据集：旧引用被剪除，新引用建立，计数准确。
+        let mut updated = alert2.clone();
+        updated.payload["rule_version"] = serde_json::json!("2.0.0");
+        updated.payload["source_event_ids"] = serde_json::json!([second]);
+        writer.write_batch(&db, &[updated]).await.unwrap();
+        assert_eq!(ref_count(pool, shared.clone()).await, 1, "alert2 no longer references shared");
+        assert_eq!(ref_count(pool, second.clone()).await, 1);
+        let refs = alert_evidence_ids(&db, &alert2_id).await.unwrap();
+        assert_eq!(refs, vec![second.clone()]);
+
+        // 删除 alert1：级联清理反向索引并在同一事务边界重算计数。
+        sqlx::query("DELETE FROM security_event WHERE event_id = ?")
+            .bind(&alert1_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        reconcile_pin_states(pool).await.unwrap();
+        assert_eq!(ref_count(pool, shared.clone()).await, 0);
+        let zero_since: Option<String> = sqlx::query_scalar(
+            "SELECT s.zero_since FROM evidence_pin_state s \
+             JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+        )
+        .bind(&shared)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(zero_since.is_some(), "zero reference must start safety window");
+        assert_eq!(ref_count(pool, second.clone()).await, 1);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_detects_missing_reverse_and_dangling_and_missing_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("reconcile.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let source_event = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::File,
+            Utc::now(),
+            "store-test",
+            Severity::Low,
+            serde_json::json!({}),
+        );
+        let evidence = source_event.event_id.to_string();
+        let alert = alert_event("r1", "1.0.0", std::slice::from_ref(&evidence));
+        writer.write_batch(&db, &[source_event, alert]).await.unwrap();
+
+        let clean = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert!(!clean.has_findings(), "fresh store must be consistent: {clean:?}");
+
+        // 缺失反向索引。
+        sqlx::query("DELETE FROM alert_evidence_index")
+            .execute(pool)
+            .await
+            .unwrap();
+        let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert_eq!(report.missing_reverse_index, 1);
+        assert!(report.blocks_deletion(), "missing reverse index must block deletions");
+
+        // 引用 blob 指向字典中不存在的 pin_id。
+        let corrupt = encode_pin_blob(&[424242]);
+        sqlx::query("UPDATE alert_evidence_ref_v2 SET evidence_ids = ?")
+            .bind(&corrupt)
+            .execute(pool)
+            .await
+            .unwrap();
+        let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert_eq!(report.dangling_ref_pins, 1);
+        assert!(report.blocks_deletion());
+
+        // 不可恢复的缺失证据登记必须被报告（但不伪装成可修复）。
+        sqlx::query(
+            "INSERT INTO alert_evidence_missing(alert_id, alert_time, evidence_id, reason, detail, recorded_at) \
+             VALUES ('ghost', ?, 'missing-evidence', 'source_event_missing', 'test', ?)",
+        )
+        .bind(Utc::now())
+        .bind(now_text())
+        .execute(pool)
+        .await
+        .unwrap();
+        let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert_eq!(report.unrecoverable_missing, 1);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_detects_orphan_index_and_ref_bundle_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("orphans.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let source_event = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::File,
+            Utc::now(),
+            "store-test",
+            Severity::Low,
+            serde_json::json!({}),
+        );
+        let evidence = source_event.event_id.to_string();
+        let alert = alert_event("r1", "1.0.0", std::slice::from_ref(&evidence));
+        writer.write_batch(&db, &[source_event, alert]).await.unwrap();
+        let pin: i64 = sqlx::query_scalar("SELECT pin_id FROM evidence_id_map LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+
+        // 用独立连接关闭外键，模拟历史损坏/手工写入的孤儿记录。
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("orphans.db"))
+            .foreign_keys(false);
+        use sqlx::Connection;
+        let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+        sqlx::query("INSERT INTO alert_evidence_index(pin_id, alert_id) VALUES (?, 'ghost-alert')")
+            .bind(pin)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO alert_evidence_ref_v2(alert_id, alert_time, evidence_ids) VALUES ('ghost-bundle', ?, ?)",
+        )
+        .bind(Utc::now())
+        .bind(encode_pin_blob(&[pin as u32]))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert!(report.orphan_index_alert >= 1, "orphan index row detected: {report:?}");
+        assert!(report.bundle_without_alert >= 1, "bundle without alert detected: {report:?}");
+        assert!(report.blocks_deletion());
+        db.close().await;
+    }
+
+    fn source_event() -> UnifiedEvent {
+        UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::File,
+            Utc::now(),
+            "store-test",
+            Severity::Low,
+            serde_json::json!({}),
+        )
+    }
+
+    #[tokio::test]
+    async fn reconcile_detects_missing_source_events_and_blocks_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("missing-source.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        // 告警引用一个从未写入 security_event 的证据 ID。
+        let missing_evidence = uuid::Uuid::new_v4().to_string();
+        let alert = alert_event("r1", "1.0.0", std::slice::from_ref(&missing_evidence));
+        writer.write_batch(&db, &[alert]).await.unwrap();
+
+        let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert_eq!(report.missing_source_events, 1, "missing source event must be detected: {report:?}");
+        assert!(report.blocks_deletion(), "missing referenced source event must block deletion");
+        assert!(report.has_findings());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_detects_alert_version_mismatch_and_tombstone_with_live_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("version.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let source = source_event();
+        let evidence = source.event_id.to_string();
+        let alert = alert_event("r1", "1.0.0", std::slice::from_ref(&evidence));
+        let alert_id = alert.event_id.to_string();
+        writer.write_batch(&db, &[source, alert]).await.unwrap();
+        assert!(
+            !reconcile_evidence_integrity(pool, usize::MAX).await.unwrap().has_findings(),
+            "fresh version/snapshot must be consistent"
+        );
+
+        // 版本状态与告警行快照不一致（accepted_version 被篡改）。
+        sqlx::query("UPDATE alert_version_state SET accepted_version = 7 WHERE alert_id = ?")
+            .bind(&alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert_eq!(report.alert_version_mismatches, 1, "{report:?}");
+        assert!(report.blocks_deletion());
+
+        // 恢复版本后，对存活告警写入墓碑也必须被判为结构性异常。
+        sqlx::query("UPDATE alert_version_state SET accepted_version = 1000000 WHERE alert_id = ?")
+            .bind(&alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        crate::alert_version::tombstone_alert(&db, &alert_id).await.unwrap();
+        let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert_eq!(report.tombstone_with_live_alert, 1, "{report:?}");
+        assert!(report.blocks_deletion());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_detects_evidence_snapshot_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("snapshot.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let source = source_event();
+        let evidence = source.event_id.to_string();
+        let alert = alert_event("r1", "1.0.0", std::slice::from_ref(&evidence));
+        let alert_id = alert.event_id.to_string();
+        writer.write_batch(&db, &[source, alert.clone()]).await.unwrap();
+
+        // 快照引用束被清空，但告警载荷仍声明 source_event_ids -> 双向不一致。
+        sqlx::query("UPDATE alert_evidence_ref_v2 SET evidence_ids = ? WHERE alert_id = ?")
+            .bind(Vec::<u8>::new())
+            .bind(&alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert_eq!(report.alert_payload_ref_mismatches, 1, "{report:?}");
+        assert!(report.blocks_deletion());
+
+        // 引用束整行缺失：告警载荷有引用但无证据快照。
+        sqlx::query("DELETE FROM alert_evidence_ref_v2 WHERE alert_id = ?")
+            .bind(&alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert_eq!(report.alerts_missing_evidence_bundle, 1, "{report:?}");
+        assert!(report.blocks_deletion());
         db.close().await;
     }
 }

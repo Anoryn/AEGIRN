@@ -277,8 +277,20 @@ impl AlertAggregator {
     /// 未到期时只合并；到期时先输出该周期，再开启新周期（旧告警随 `closed` 返回）。
     pub fn offer(&mut self, alert: UnifiedEvent, now: DateTime<Utc>) -> OfferResult {
         self.counters.raw_triggers.fetch_add(1, Relaxed);
-        // 关键告警（Critical）首报不受普通冷却/聚合窗口抑制，立即输出。
+        // 关键告警（Critical）首报不受普通冷却/聚合窗口抑制，立即输出；
+        // 但完全相同身份（event_id）的重复重放仍按幂等抑制，避免同异常重复生成。
         if alert.severity == aegirn_event_model::Severity::Critical {
+            if self.emitted_ids.iter().any(|id| *id == alert.event_id) {
+                self.counters.dedup_suppressed.fetch_add(1, Relaxed);
+                return OfferResult {
+                    outcome: Some(OfferOutcome::CooldownSuppressed),
+                    closed: Vec::new(),
+                };
+            }
+            if self.emitted_ids.len() >= self.config.max_emitted_ids {
+                self.emitted_ids.pop_front();
+            }
+            self.emitted_ids.push_back(alert.event_id);
             self.counters.alerts_emitted.fetch_add(1, Relaxed);
             return OfferResult {
                 outcome: Some(OfferOutcome::Emitted),

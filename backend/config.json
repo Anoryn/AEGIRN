@@ -44,9 +44,9 @@
     "required": false,
     "session_name": "AEGIRN-FileCollector",
     "include_read_write": false,
-    "bridge_capacity": 16384,
-    "path_cache_capacity": 16384,
-    "path_cache_ttl_sec": 120,
+    "bridge_capacity": 32768,
+    "path_cache_capacity": 65536,
+    "path_cache_ttl_sec": 300,
     "resolve_process_instance": true,
     "shutdown_timeout_ms": 5000,
     "persist_open_summary_only": true,
@@ -137,8 +137,9 @@
     }
   },
   "maintenance": {
-    "enabled": true,
+    "enabled": false,
     "interval_sec": 300,
+    "capacity_interval_sec": 30,
     "delete_batch_size": 500,
     "max_batches_per_cycle": 200,
     "event_retention_days": 1,

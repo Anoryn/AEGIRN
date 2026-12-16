@@ -20,7 +20,8 @@ pub mod wal;
 
 pub use alert_evidence_store::{
     alert_evidence_ids, alerts_for_evidence, evidence_is_referenced,
-    gc_unreferenced_pins, reconcile_pin_states,
+    gc_unreferenced_pins, reconcile_evidence_integrity, reconcile_pin_states,
+    EvidenceReconcileReport,
 };
 pub use alert_version::tombstone_alert;
 pub use batch_writer::{record_drop, BatchMetrics, BatchWriteResult, BatchWriter, BatchWriterConfig};

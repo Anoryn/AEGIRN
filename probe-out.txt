@@ -1,0 +1,17 @@
+    Finished `release` profile [optimized] target(s) in 0.19s
+     Running `D:\AEGIRN\backend\target\release\examples\etw_file_probe.exe`
+session=AEGIRN-FileProbe-28516 keywords=0x1fb0 enable_code=0
+
+--- file operations in C:\Users\anysg\AppData\Local\Temp\aegirn-file-probe-28516 ---
+>>> MARK create
+>>> MARK read
+>>> MARK wait
+>>> MARK rename
+>>> MARK wait2
+>>> MARK delete
+>>> MARK wait3
+>>> MARK cleanup
+
+stop_code=0
+
+--- event id histogram (Kernel-File) ---

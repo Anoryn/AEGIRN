@@ -440,7 +440,12 @@ fn capacity_metrics(guard: &CapacityGuard) -> CapacityMetrics {
 }
 
 /// 递归统计目录总字节数（容量预算的“其他存储”口径，供 bootstrap 与观测任务共用）。
-pub(crate) fn storage_directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+///
+/// `exclude_files` 中的文件（SQLite 主库/WAL/SHM）不重复计入目录口径。
+fn storage_directory_bytes_excluding(
+    path: &std::path::Path,
+    exclude_files: &[std::path::PathBuf],
+) -> std::io::Result<u64> {
     let entries = match std::fs::read_dir(path) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -449,18 +454,68 @@ pub(crate) fn storage_directory_bytes(path: &std::path::Path) -> std::io::Result
     let mut total = 0u64;
     for entry in entries {
         let entry = entry?;
+        let entry_path = entry.path();
+        if exclude_files.iter().any(|excluded| excluded == &entry_path) {
+            continue;
+        }
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
         let bytes = if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            storage_directory_bytes(&entry.path())?
+            storage_directory_bytes_excluding(&entry_path, exclude_files)?
         } else if metadata.is_file() {
             metadata.len()
         } else {
             0
         };
+        total = total.saturating_add(bytes);
+    }
+    Ok(total)
+}
+
+/// 容量预算中除 SQLite 主库/WAL/SHM 之外的实际占用：
+/// WAL 应用日志 + 运行日志 + 隔离区。
+///
+/// 去重规则：
+/// - 三个根目录若相同或存在嵌套，只统计最外层一次（避免重复计算）；
+/// - SQLite 主库及 `-wal`/`-shm` 侧车文件从目录口径中排除（由
+///   `sqlite_file_bytes` 单独统计），即使它们恰好位于 WAL/日志目录内。
+pub(crate) fn other_storage_bytes(paths: &ResolvedPaths) -> Result<u64, String> {
+    let mut roots: Vec<std::path::PathBuf> = vec![
+        paths.wal_dir.clone(),
+        paths.log_dir.clone(),
+        paths.data_root.join("quarantine"),
+    ];
+    // 规范化已存在目录用于去重；不存在的目录直接丢弃（占用为 0）。
+    roots.retain(|path| path.is_dir());
+    let mut canonical: Vec<std::path::PathBuf> = Vec::new();
+    for root in roots {
+        let resolved = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if canonical.iter().any(|existing| resolved.starts_with(existing)) {
+            continue;
+        }
+        canonical.retain(|existing| !existing.starts_with(&resolved));
+        canonical.push(resolved);
+    }
+    let sqlite = &paths.sqlite_path;
+    let mut exclude = vec![sqlite.clone()];
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = sqlite.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        exclude.push(std::path::PathBuf::from(sidecar));
+    }
+    // Windows 下 canonicalize 会带 `\\?\` 前缀；统一规范化后再比较，
+    // 避免因路径表示差异导致 SQLite 侧车文件被目录口径重复计入。
+    let exclude: Vec<std::path::PathBuf> = exclude
+        .into_iter()
+        .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+        .collect();
+    let mut total = 0u64;
+    for root in canonical {
+        let bytes = storage_directory_bytes_excluding(&root, &exclude)
+            .map_err(|error| format!("storage directory size ({}): {error}", root.display()))?;
         total = total.saturating_add(bytes);
     }
     Ok(total)
@@ -495,18 +550,16 @@ fn spawn_capacity_observer_task(
         let mut failures = 0u64;
         loop {
             // 物理磁盘探测：失败不伪造数值（None），只按逻辑预算判定。
+            let mut disk_probe_failed = false;
             let disk_free = match database.data_volume_free_bytes().await {
                 Ok(free) => Some(free),
                 Err(error) => {
+                    disk_probe_failed = true;
                     tracing::warn!(%error, "capacity observer: disk free-space probe failed");
                     None
                 }
             };
-            let other_bytes = storage_directory_bytes(&paths.wal_dir)
-                .and_then(|wal| storage_directory_bytes(&paths.log_dir).map(|logs| wal.saturating_add(logs)))
-                .and_then(|bytes| storage_directory_bytes(&paths.data_root.join("quarantine"))
-                    .map(|quarantine| bytes.saturating_add(quarantine)))
-                .map_err(|error| format!("storage directory size: {error}"));
+            let other_bytes = other_storage_bytes(&paths);
             let observation = retention::observe_capacity(
                 &database,
                 &guard,
@@ -515,7 +568,16 @@ fn spawn_capacity_observer_task(
                 disk_floor,
             )
             .await;
-            if observation.errors.is_empty() {
+            if disk_probe_failed && observation.errors.is_empty() {
+                // 卷剩余空间探测失败同样属于观测不完整：保留已测得的 used_bytes，
+                // 但标记 stale，避免把旧/不完整观测当作 Normal 实时状态。
+                guard.observe_failed();
+                failures += 1;
+                tracing::warn!(
+                    consecutive_failures = failures,
+                    "capacity observer: disk probe failed; observation marked stale"
+                );
+            } else if observation.errors.is_empty() {
                 if failures > 0 {
                     tracing::info!(recovered_after = failures, "capacity observer recovered");
                 }
@@ -582,11 +644,7 @@ fn spawn_retention_task(
                         None
                     }
                 };
-                let other_bytes = storage_directory_bytes(&paths.wal_dir)
-                    .and_then(|wal| storage_directory_bytes(&paths.log_dir).map(|logs| wal.saturating_add(logs)))
-                    .and_then(|bytes| storage_directory_bytes(&paths.data_root.join("quarantine"))
-                        .map(|quarantine| bytes.saturating_add(quarantine)))
-                    .map_err(|error| format!("storage directory size: {error}"));
+                let other_bytes = other_storage_bytes(&paths);
                 let report = retention::run_cycle(
                     db,
                     &guard,
@@ -715,5 +773,38 @@ async fn sample(
             history: window.samples().iter().cloned().collect(),
             expires_at: now + period * 3,
         })));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_storage_bytes_excludes_sqlite_and_deduplicates_overlapping_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let var = root.join("var");
+        let log = var.join("log");
+        let quarantine = root.join("quarantine");
+        std::fs::create_dir_all(&log).unwrap();
+        std::fs::create_dir_all(&quarantine).unwrap();
+        let sqlite = var.join("aegirn.db");
+        std::fs::write(&sqlite, vec![0u8; 100]).unwrap();
+        std::fs::write(var.join("aegirn.db-wal"), vec![0u8; 20]).unwrap();
+        std::fs::write(var.join("aegirn.db-shm"), vec![0u8; 10]).unwrap();
+        std::fs::write(var.join("segment-1.wal"), vec![0u8; 30]).unwrap();
+        std::fs::write(log.join("service.log"), vec![0u8; 40]).unwrap();
+        std::fs::write(quarantine.join("quarantined.bin"), vec![0u8; 50]).unwrap();
+
+        let paths = ResolvedPaths {
+            data_root: root,
+            // wal_dir 与 SQLite 主库同目录，且 log_dir 嵌套其中：必须去重并排除 db 侧车。
+            wal_dir: var,
+            log_dir: log,
+            sqlite_path: sqlite,
+        };
+        let other = other_storage_bytes(&paths).unwrap();
+        assert_eq!(other, 30 + 40 + 50, "no double counting and no SQLite duplication");
     }
 }

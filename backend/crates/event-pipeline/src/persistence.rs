@@ -122,6 +122,8 @@ pub struct SchedulerMetrics {
     pub alerts_cooldown_suppressed: u64,
     /// 聚合层：与已输出身份重复而被抑制的次数。
     pub alerts_dedup_suppressed: u64,
+    /// 普通告警去重/幂等抑制总数（与 `alerts_dedup_suppressed` 同口径的显式别名口径）。
+    pub alerts_deduplicated: u64,
     /// 聚合层：周期表满载强制冲出的周期数。
     pub alerts_forced_flushes: u64,
     /// 聚合层：当前打开的聚合周期数（有界）。
@@ -300,6 +302,7 @@ impl SchedulerCounters {
             alerts_aggregated: self.alerts_aggregated.load(Relaxed),
             alerts_cooldown_suppressed: self.alerts_cooldown_suppressed.load(Relaxed),
             alerts_dedup_suppressed: self.alerts_dedup_suppressed.load(Relaxed),
+            alerts_deduplicated: self.alerts_dedup_suppressed.load(Relaxed),
             alerts_forced_flushes: self.alerts_forced_flushes.load(Relaxed),
             alerts_active_buckets: self.alerts_active_buckets.load(Relaxed),
             lanes: lanes
@@ -775,6 +778,24 @@ impl PersistenceScheduler {
                     .fetch_add(hits.len() as u64, Relaxed);
                 events.extend(hits);
             }
+            if let Some(notice) = behavior.take_drop_notice() {
+                if let Err(error) = self
+                    .sink
+                    .record_drop(
+                        "behavior.batch_limit",
+                        "ordinary_truncated",
+                        notice.dropped_ordinary,
+                        &notice.detail(),
+                    )
+                    .await
+                {
+                    error!(
+                        count = notice.dropped_ordinary,
+                        %error,
+                        "durable drop record failed for behavior alert drop"
+                    );
+                }
+            }
             let metrics = behavior.metrics();
             self.counters
                 .behavior_alerts_dropped
@@ -839,65 +860,89 @@ impl PersistenceScheduler {
             .last_batch_size
             .store(events.len() as u64, Relaxed);
 
-        // 2) 写 WAL（一次），得到连续序号区间。失败则退避重试；关闭时如实报告未落盘。
-        let staged = match self.stage_with_retry(&events, &metadata).await {
-            Some(staged) => staged,
-            None => return,
-        };
-        self.counters
-            .events_staged
-            .fetch_add(staged.events as u64, Relaxed);
+        // 2) 写 WAL：Critical 告警可能超出单批硬上限，必须跨批拆分为多个连续批次，
+        // 并在任何 commit 之前把所有批次都 stage 进 WAL —— 这样进程在提交中途
+        // 重启时，未确认批次仍可从 WAL 重放恢复，且事件 ID 确定性保证重放幂等。
+        let chunk_size = hard_limit.max(1);
+        let chunks: Vec<&[UnifiedEvent]> = events.chunks(chunk_size).collect();
+        let mut staged_chunks = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            let Some(staged) = self.stage_with_retry(chunk, &metadata).await else {
+                return;
+            };
+            self.counters
+                .events_staged
+                .fetch_add(staged.events as u64, Relaxed);
+            staged_chunks.push(staged);
+        }
 
-        // 3) 提交流程：可重试，绝不重复 stage。
+        // 3) 提交流程：可重试，绝不重复 stage；按 WAL 顺序逐批提交。
         let started = Instant::now();
-        let mut attempt = 0u32;
-        let mut backoff = self.config.retry_backoff_ms;
-        let outcome = loop {
-            match self.sink.commit(&staged, &events).await {
-                Ok(outcome) => break outcome,
-                Err(error) => {
-                    attempt += 1;
-                    self.counters.persist_failures.fetch_add(1, Relaxed);
-                    for lane in distinct_lanes(&metadata) {
-                        self.lane_counters(lane).failures.fetch_add(1, Relaxed);
+        let mut total_persisted = 0u64;
+        let mut total_duplicates = 0u64;
+        let mut total_quarantined = 0u64;
+        let mut total_attempt = 0u32;
+        for (chunk, staged) in chunks.iter().zip(staged_chunks.iter()) {
+            let mut attempt = 0u32;
+            let mut backoff = self.config.retry_backoff_ms;
+            let outcome = loop {
+                match self.sink.commit(staged, chunk).await {
+                    Ok(outcome) => break outcome,
+                    Err(error) => {
+                        attempt += 1;
+                        total_attempt += 1;
+                        self.counters.persist_failures.fetch_add(1, Relaxed);
+                        for lane in distinct_lanes(&metadata) {
+                            self.lane_counters(lane).failures.fetch_add(1, Relaxed);
+                        }
+                        warn!(
+                            code = error.code(),
+                            attempt,
+                            backoff_ms = backoff,
+                            events = chunk.len(),
+                            "batch commit failed; events remain in WAL, retrying"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff)).await;
+                        backoff = (backoff * 2).min(self.config.max_retry_backoff_ms);
                     }
-                    warn!(
-                        code = error.code(),
-                        attempt,
-                        backoff_ms = backoff,
-                        events = events.len(),
-                        "batch commit failed; events remain in WAL, retrying"
-                    );
-                    tokio::time::sleep(Duration::from_millis(backoff)).await;
-                    backoff = (backoff * 2).min(self.config.max_retry_backoff_ms);
                 }
-            }
-        };
+            };
+            total_persisted += outcome.persisted;
+            total_duplicates += outcome.duplicates;
+            total_quarantined += outcome.quarantined;
+            self.counters.batches.fetch_add(1, Relaxed);
+            self.counters
+                .events_persisted
+                .fetch_add(outcome.persisted, Relaxed);
+            self.counters
+                .events_quarantined
+                .fetch_add(outcome.quarantined, Relaxed);
+        }
         let elapsed = started.elapsed();
         self.counters.persist.record(elapsed);
-        self.counters.batches.fetch_add(1, Relaxed);
-        self.counters
-            .events_persisted
-            .fetch_add(outcome.persisted, Relaxed);
-        self.counters
-            .events_quarantined
-            .fetch_add(outcome.quarantined, Relaxed);
 
-        // 4) 逐 lane 记账（延迟以"入队 → 提交成功"计，含排队与组批等待）。
+        // 4) 逐 lane 记账（延迟以"入队 → 全部批次提交成功"计，含排队与组批等待）。
         for (lane, received_at) in &metadata {
             let counters = self.lane_counters(*lane);
             counters.persisted.fetch_add(1, Relaxed);
             counters.latency.record(received_at.elapsed());
         }
+        let first_sequence = staged_chunks
+            .first()
+            .map_or(0, |staged| staged.first_sequence);
+        let last_sequence = staged_chunks
+            .last()
+            .map_or(0, |staged| staged.last_sequence);
         info!(
             events = events.len(),
-            persisted = outcome.persisted,
-            duplicates = outcome.duplicates,
-            quarantined = outcome.quarantined,
-            attempt,
+            persisted = total_persisted,
+            duplicates = total_duplicates,
+            quarantined = total_quarantined,
+            attempts = total_attempt,
+            chunks = staged_chunks.len(),
             elapsed_ms = elapsed.as_millis(),
-            first_sequence = staged.first_sequence,
-            last_sequence = staged.last_sequence,
+            first_sequence,
+            last_sequence,
             "batch persisted"
         );
     }
@@ -1422,6 +1467,275 @@ mod tests {
         );
         assert_eq!(metrics.persist_failures, 0);
         pipeline.shutdown().await.unwrap();
+    }
+
+    /// 记录 stage/commit 顺序与已提交事件（按确定性主键幂等，模拟 WAL 重放落库）。
+    struct CaptureSink {
+        staged_log: Arc<Mutex<Vec<Vec<UnifiedEvent>>>>,
+        order_log: Arc<Mutex<Vec<&'static str>>>,
+        committed: Mutex<std::collections::HashSet<(String, i64)>>,
+        duplicates: AtomicU64,
+        next_sequence: AtomicU64,
+        block_commit: AtomicBool,
+    }
+
+    impl CaptureSink {
+        fn new() -> Self {
+            Self {
+                staged_log: Arc::new(Mutex::new(Vec::new())),
+                order_log: Arc::new(Mutex::new(Vec::new())),
+                committed: Mutex::new(std::collections::HashSet::new()),
+                duplicates: AtomicU64::new(0),
+                next_sequence: AtomicU64::new(0),
+                block_commit: AtomicBool::new(false),
+            }
+        }
+
+        fn committed_count(&self) -> usize {
+            self.committed.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait]
+    impl BatchEventSink for CaptureSink {
+        async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
+            self.order_log.lock().unwrap().push("stage");
+            self.staged_log.lock().unwrap().push(events.to_vec());
+            let first = self.next_sequence.fetch_add(events.len() as u64, SeqCst) + 1;
+            Ok(StagedBatch {
+                first_sequence: first,
+                last_sequence: first + events.len() as u64 - 1,
+                events: events.len(),
+            })
+        }
+
+        async fn commit(
+            &self,
+            staged: &StagedBatch,
+            events: &[UnifiedEvent],
+        ) -> AEGIRNResult<BatchPersistOutcome> {
+            self.order_log.lock().unwrap().push("commit");
+            if self.block_commit.load(SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            assert_eq!(staged.events, events.len());
+            let mut committed = self.committed.lock().unwrap();
+            let mut persisted = 0u64;
+            let mut duplicates = 0u64;
+            for event in events {
+                let key = (event.event_id.to_string(), event.event_time.timestamp_millis());
+                if committed.insert(key) {
+                    persisted += 1;
+                } else {
+                    duplicates += 1;
+                }
+            }
+            self.duplicates.fetch_add(duplicates, SeqCst);
+            Ok(BatchPersistOutcome {
+                persisted,
+                duplicates,
+                quarantined: 0,
+            })
+        }
+
+        fn name(&self) -> &'static str {
+            "capture-sink"
+        }
+    }
+
+    fn critical_alert(index: u128) -> UnifiedEvent {
+        let mut event = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Alert,
+            chrono::DateTime::from_timestamp(1_800_000_000 + index as i64, 0).unwrap(),
+            "overflow-test",
+            Severity::Critical,
+            serde_json::json!({
+                "rule_id": "critical.overflow.test",
+                "rule_version": "1.0.0",
+                "source_event_ids": []
+            }),
+        );
+        event.event_id = uuid::Uuid::from_u128(0x1000 + index);
+        event
+    }
+
+    fn ordinary_alert(index: u128) -> UnifiedEvent {
+        let mut event = critical_alert(0x9000 + index);
+        event.severity = Severity::Medium;
+        event
+    }
+
+    fn overflow_scheduler(
+        sink: Arc<CaptureSink>,
+        batch_size: usize,
+        max_alerts: usize,
+        injected: Vec<UnifiedEvent>,
+    ) -> PersistenceScheduler {
+        let mut isolation = config(batch_size, 10_000, 1, 1);
+        isolation.behavior.enabled = false;
+        isolation.detection = crate::isolation::DetectionConfig {
+            enabled: true,
+            max_alerts_per_batch: max_alerts,
+        };
+        let (_tx, rx) = tokio::sync::mpsc::channel::<crate::queue::QueuedEvent>(1);
+        let state = Arc::new(crate::health::PipelineState::default());
+        let mut detection = crate::detection_stage::DetectionStage::new(
+            aegirn_detection::DetectorConfig::default(),
+            max_alerts,
+        );
+        detection.inject_alerts_for_test(injected);
+        PersistenceScheduler::new(
+            &isolation,
+            vec![(CollectorLane::File, 1, state, rx)],
+            Arc::new(PassThrough),
+            sink,
+            Arc::new(Notify::new()),
+            Some(detection),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn pending_source(seq: u64) -> PendingEvent {
+        PendingEvent {
+            lane: CollectorLane::File,
+            event: event(EventType::File, seq),
+            received_at: Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn critical_overflow_spills_into_staged_batches_without_dropping_critical() {
+        let sink = Arc::new(CaptureSink::new());
+        let mut injected = Vec::new();
+        for index in 0..8u128 {
+            injected.push(critical_alert(index));
+        }
+        for index in 0..5u128 {
+            injected.push(ordinary_alert(index));
+        }
+        let mut scheduler = overflow_scheduler(sink.clone(), 2, 2, injected);
+        // batch_size=2, detection budget=1 -> hard_limit=3；1 条源事件 + 8 条 Critical
+        // 需要 3 个批次，普通告警不得占用 Critical 的配额。
+        scheduler.persist_batch(vec![pending_source(1)]).await;
+
+        let chunks = sink.staged_log.lock().unwrap().clone();
+        assert_eq!(chunks.len(), 3, "overflow must spill into multiple durable batches");
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 3), "each chunk must respect hard limit");
+        let all_events: Vec<UnifiedEvent> = chunks.iter().flatten().cloned().collect();
+        let critical_count = all_events
+            .iter()
+            .filter(|event| event.event_type == EventType::Alert && event.severity == Severity::Critical)
+            .count();
+        let ordinary_count = all_events
+            .iter()
+            .filter(|event| event.event_type == EventType::Alert && event.severity != Severity::Critical)
+            .count();
+        assert_eq!(critical_count, 8, "every Critical alert must be kept across batches");
+        assert_eq!(ordinary_count, 0, "ordinary alerts must not consume Critical dedicated capacity");
+        assert_eq!(sink.committed_count(), 9, "source event + all Critical alerts committed");
+        let metrics = scheduler.counters.snapshot(&[], true);
+        assert_eq!(metrics.alerts_generated, 8);
+        assert_eq!(metrics.alerts_dropped, 5, "ordinary truncation is counted honestly");
+        // stage 全部先于任何 commit：崩溃时所有批次都已在 WAL 中。
+        let order = sink.order_log.lock().unwrap().clone();
+        let first_commit = order.iter().position(|entry| *entry == "commit").unwrap();
+        assert!(order[..first_commit].iter().all(|entry| *entry == "stage"));
+        assert_eq!(order[..first_commit].len(), 3);
+    }
+
+    #[tokio::test]
+    async fn critical_overflow_when_queue_full_still_drains_and_never_drops() {
+        let sink = Arc::new(CaptureSink::new());
+        let mut injected = Vec::new();
+        for index in 0..5u128 {
+            injected.push(critical_alert(0x100 + index));
+        }
+        for index in 0..3u128 {
+            injected.push(ordinary_alert(0x100 + index));
+        }
+        // batch_size=4，4 条源事件把采集批次/队列填满；Critical 仍必须全部写出。
+        let mut scheduler = overflow_scheduler(sink.clone(), 4, 4, injected);
+        let batch = (1..=4).map(pending_source).collect();
+        scheduler.persist_batch(batch).await;
+        let all_events: Vec<UnifiedEvent> =
+            sink.staged_log.lock().unwrap().iter().flatten().cloned().collect();
+        let critical_count = all_events
+            .iter()
+            .filter(|event| event.event_type == EventType::Alert && event.severity == Severity::Critical)
+            .count();
+        assert_eq!(critical_count, 5, "full queue must not lose Critical alerts");
+        assert_eq!(
+            all_events
+                .iter()
+                .filter(|event| event.event_type == EventType::Alert && event.severity != Severity::Critical)
+                .count(),
+            0,
+            "ordinary alerts cannot take Critical capacity under full queue"
+        );
+        assert_eq!(sink.committed_count(), 9);
+    }
+
+    #[tokio::test]
+    async fn critical_overflow_is_durable_before_commit_and_recovers_idempotently_after_restart() {
+        let sink = Arc::new(CaptureSink::new());
+        sink.block_commit.store(true, SeqCst);
+        let mut injected = Vec::new();
+        for index in 0..7u128 {
+            injected.push(critical_alert(0x200 + index));
+        }
+        let mut scheduler = overflow_scheduler(sink.clone(), 2, 2, injected);
+        // 模拟 stage 全部完成后、commit 之前进程崩溃/取消：所有批次必须已经在 WAL(暂存日志) 中。
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(80),
+            scheduler.persist_batch(vec![pending_source(1)]),
+        )
+        .await;
+        assert!(timed_out.is_err(), "commit is blocked to simulate crash before ack");
+        drop(scheduler);
+        let staged = sink.staged_log.lock().unwrap().clone();
+        assert_eq!(staged.len(), 3, "all overflow batches staged before any commit");
+        let staged_critical: std::collections::HashSet<String> = staged
+            .iter()
+            .flatten()
+            .filter(|event| event.event_type == EventType::Alert && event.severity == Severity::Critical)
+            .map(|event| event.event_id.to_string())
+            .collect();
+        assert_eq!(staged_critical.len(), 7, "no Critical lost at crash boundary");
+
+        // 重启：新进程对 WAL 中全部暂存批次做重放（模拟 DB 主键幂等），重复重放不新增。
+        let restarted = Arc::new(CaptureSink::new());
+        for _replay in 0..2 {
+            for (index, chunk) in staged.iter().enumerate() {
+                let first = (index as u64) * 100 + 1;
+                let staged_batch = StagedBatch {
+                    first_sequence: first,
+                    last_sequence: first + chunk.len() as u64 - 1,
+                    events: chunk.len(),
+                };
+                restarted.commit(&staged_batch, chunk).await.unwrap();
+            }
+        }
+        assert_eq!(restarted.committed_count(), 8, "1 source event + 7 Critical recovered");
+        let recovered_critical: std::collections::HashSet<String> = restarted
+            .committed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| {
+                staged_critical
+                    .iter()
+                    .any(|critical_id| critical_id == id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        assert_eq!(recovered_critical.len(), 7, "all Critical alerts recovered after restart");
+        assert_eq!(
+            restarted.duplicates.load(SeqCst),
+            8,
+            "second replay is absorbed as duplicates (idempotent)"
+        );
     }
 
     #[tokio::test]
