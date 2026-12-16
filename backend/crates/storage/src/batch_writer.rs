@@ -263,6 +263,16 @@ struct AlertCooldownState {
     last_seen: HashMap<String, (DateTime<Utc>, uuid::Uuid)>,
 }
 
+/// 通过冷却准入、但尚未确认落库的告警候选。
+///
+/// 冷却位只能在整批提交成功、且该告警确被版本门禁接受后登记；
+/// 写失败、被容量保护丢弃或被版本门禁拒绝时都不得占位。
+#[derive(Clone)]
+struct AlertCooldownCandidate {
+    key: String,
+    event_id: uuid::Uuid,
+}
+
 /// 将进程事件投影到 `process_instance`：启动写入、退出按 instance_id 幂等更新。
 ///
 /// 仅在 `security_event` 批次提交成功后执行；它是派生数据，任何失败都不能
@@ -391,11 +401,18 @@ impl BatchWriter {
         db.health_check().await
     }
 
-    /// 持久化层告警冷却：只抑制低/中危、非聚合摘要的重复告警。
+    /// 持久化层告警冷却准入：只抑制低/中危、非聚合摘要的重复告警。
     ///
     /// 检测、关联、证据固定均在调用本函数之前完成，因此该冷却不降低检测能力；
     /// 高危与聚合器产出的摘要告警一律保留，避免丢掉升级信号。
-    fn apply_alert_cooldown(&self, events: Vec<UnifiedEvent>) -> (Vec<UnifiedEvent>, u64) {
+    ///
+    /// 本函数**只读取**冷却状态并返回待登记候选，不在此写 `last_seen`：
+    /// 写失败、整批被容量保护丢弃或版本门禁拒绝时，冷却位必须保持空闲，
+    /// 否则同一 rule+subject 的告警会在 180s 内被误抑制（而库中并没有该告警）。
+    fn apply_alert_cooldown(
+        &self,
+        events: Vec<UnifiedEvent>,
+    ) -> (Vec<UnifiedEvent>, u64, Vec<AlertCooldownCandidate>) {
         let mut state = self.alert_cooldown.lock().expect("alert cooldown lock");
         let now = Utc::now();
         let window = chrono::Duration::seconds(ALERT_PERSIST_COOLDOWN_SECS);
@@ -405,6 +422,9 @@ impl BatchWriter {
         }
 
         let mut kept = Vec::with_capacity(events.len());
+        let mut candidates = Vec::new();
+        // 登记推迟到提交后，但同一批内的重复仍需当场抑制，保持原有同批语义。
+        let mut pending: HashMap<String, uuid::Uuid> = HashMap::new();
         let mut suppressed = 0u64;
         for event in events {
             let should_check = event.event_type == EventType::Alert
@@ -423,14 +443,44 @@ impl BatchWriter {
                             continue;
                         }
                     }
-                    state
-                        .last_seen
-                        .insert(key, (now, event.event_id));
+                    if let Some(pending_id) = pending.get(&key) {
+                        if *pending_id != event.event_id {
+                            suppressed += 1;
+                            continue;
+                        }
+                    }
+                    pending.insert(key.clone(), event.event_id);
+                    candidates.push(AlertCooldownCandidate {
+                        key,
+                        event_id: event.event_id,
+                    });
                 }
             }
             kept.push(event);
         }
-        (kept, suppressed)
+        (kept, suppressed, candidates)
+    }
+
+    /// 仅在持久化成功且候选告警确被写入后登记冷却。
+    ///
+    /// 调用方负责先把候选与版本门禁接受的 event_id 求交，再调用本函数，
+    /// 保证失败/丢弃/被拒绝的告警不占用 180s 冷却窗。
+    fn register_alert_cooldown(&self, candidates: &[AlertCooldownCandidate]) {
+        if candidates.is_empty() {
+            return;
+        }
+        let mut state = self.alert_cooldown.lock().expect("alert cooldown lock");
+        let now = Utc::now();
+        let window = chrono::Duration::seconds(ALERT_PERSIST_COOLDOWN_SECS);
+        state.last_seen.retain(|_, (seen, _)| now - *seen < window);
+        for candidate in candidates {
+            if state.last_seen.len() >= MAX_ALERT_COOLDOWN_KEYS {
+                state.last_seen.clear();
+            }
+            state
+                .last_seen
+                .insert(candidate.key.clone(), (now, candidate.event_id));
+        }
     }
 
     /// 写入前准入：固定告警证据，并在限制水位下按优先级过滤。
@@ -578,7 +628,8 @@ impl BatchWriter {
             (events.to_vec(), 0)
         };
         // 持久化冷却：检测已完成，这里只减少重复低/中危告警的落库量。
-        let (cooldown_filtered, suppressed_by_alert_cooldown) =
+        // 候选仅先记账；真正登记推迟到持久化成功之后（失败/丢弃不得占位）。
+        let (cooldown_filtered, suppressed_by_alert_cooldown, cooldown_candidates) =
             self.apply_alert_cooldown(trusted_filtered);
         if suppressed_by_alert_cooldown > 0 {
             self.operations
@@ -647,7 +698,7 @@ impl BatchWriter {
                 .write_once(db, events, &alert_refs, capacity_dropped as u64)
                 .await
             {
-                Ok((inserted, duplicates, stale, conflicts)) => {
+                Ok((inserted, duplicates, stale, conflicts, accepted_ids)) => {
                     result.inserted = inserted;
                     result.duplicates = duplicates;
                     result.suppressed_stale = stale;
@@ -659,6 +710,14 @@ impl BatchWriter {
                         .fetch_max(Utc::now().timestamp_millis(), Relaxed);
                     ops.write_latency.record(start.elapsed());
                     ops.successes.fetch_add(1, Relaxed);
+                    // 冷却登记必须在提交成功之后；只登记版本门禁实际接受的告警，
+                    // 被容量丢弃/旧版本/冲突的告警不得占用 180s 冷却位。
+                    let persisted: Vec<AlertCooldownCandidate> = cooldown_candidates
+                        .iter()
+                        .filter(|candidate| accepted_ids.contains(&candidate.event_id))
+                        .cloned()
+                        .collect();
+                    self.register_alert_cooldown(&persisted);
                     // 进程实例投影：事件已提交后写入，失败只告警，不影响安全事件主链路。
                     persist_process_lifecycle(db, events).await;
                     return Ok(result);
@@ -689,7 +748,7 @@ impl BatchWriter {
         events: &[UnifiedEvent],
         alert_refs: &[AlertReferenceBatch],
         capacity_dropped: u64,
-    ) -> AEGIRNResult<(u64, u64, u64, u64)> {
+    ) -> AEGIRNResult<(u64, u64, u64, u64, HashSet<uuid::Uuid>)> {
         match db.inner() {
             crate::dialect::DbInner::Sqlite(pool) => Self::write_once__impl_sqlite(self, db, pool, crate::dialect::Dialect::SQLITE, events, alert_refs, capacity_dropped).await,
         }
@@ -703,7 +762,7 @@ impl BatchWriter {
         events: &[UnifiedEvent],
         alert_refs: &[AlertReferenceBatch],
         capacity_dropped: u64,
-    ) -> AEGIRNResult<(u64, u64, u64, u64)>
+    ) -> AEGIRNResult<(u64, u64, u64, u64, HashSet<uuid::Uuid>)>
     
     {
         let mut tx: Transaction<'_, Sqlite> = db.begin_immediate_sqlite().await?;
@@ -794,6 +853,9 @@ impl BatchWriter {
         // INSERT IGNORE 下 rows_affected = 实际插入行数；
         // 差值即为被幂等跳过的重复事件数。
         let duplicates = accepted.len() as u64 - affected + screen.duplicates;
+        // 版本门禁实际接受的事件（含幂等重复的 event_id），供上层只对这些告警登记冷却。
+        let accepted_ids: HashSet<uuid::Uuid> =
+            screen.events.iter().map(|event| event.event_id).collect();
         debug!(
             inserted = affected,
             duplicates = duplicates,
@@ -806,6 +868,7 @@ impl BatchWriter {
             duplicates,
             screen.stale_suppressed,
             screen.conflicts,
+            accepted_ids,
         ))
     }
 }
@@ -1674,6 +1737,114 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(mismatch, 0);
+        db.close().await;
+    }
+
+    /// 冷却只在持久化成功后登记：成功的同 rule+subject 告警仍被抑制（既有语义保持）。
+    #[tokio::test]
+    async fn alert_cooldown_registers_after_successful_persistence() {
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("cooldown-ok.db")).await;
+        let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
+        let device = DeviceId::new();
+        let make = |source: &str| {
+            UnifiedEvent::new(
+                device,
+                EventType::Alert,
+                Utc::now(),
+                source,
+                Severity::Medium,
+                serde_json::json!({"rule_id": "cooldown.registry"}),
+            )
+        };
+
+        let first = writer.write_batch(&db, &[make("cooldown-first")]).await.unwrap();
+        assert_eq!(first.inserted, 1);
+        assert_eq!(first.suppressed_by_alert_cooldown, 0);
+
+        let second = writer.write_batch(&db, &[make("cooldown-second")]).await.unwrap();
+        assert_eq!(second.inserted, 0);
+        assert_eq!(second.suppressed_by_alert_cooldown, 1, "写成功后冷却必须生效");
+        assert_eq!(writer.metrics().alert_cooldown_suppressed, 1);
+        db.close().await;
+    }
+
+    /// 同批内相同 rule+subject 的重复告警仍当场抑制（登记推迟不改变批内语义）。
+    #[tokio::test]
+    async fn alert_cooldown_suppresses_same_rule_subject_within_one_batch() {
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("cooldown-batch.db")).await;
+        let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
+        let device = DeviceId::new();
+        let make = |source: &str| {
+            UnifiedEvent::new(
+                device,
+                EventType::Alert,
+                Utc::now(),
+                source,
+                Severity::Medium,
+                serde_json::json!({"rule_id": "cooldown.inbatch"}),
+            )
+        };
+        let result = writer
+            .write_batch(&db, &[make("batch-a"), make("batch-b")])
+            .await
+            .unwrap();
+        assert_eq!(result.inserted, 1);
+        assert_eq!(result.suppressed_by_alert_cooldown, 1);
+        db.close().await;
+    }
+
+    /// 写失败不得提前占用冷却位：失败后同一 rule+subject 的新告警必须能正常落库。
+    #[tokio::test]
+    async fn failed_write_does_not_occupy_alert_cooldown() {
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("cooldown-fail.db")).await;
+        let pool = db.sqlite_pool().unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_cooldown_alert BEFORE INSERT ON security_event \
+             WHEN NEW.source = 'cooldown-fail' \
+             BEGIN SELECT RAISE(ABORT, 'forced cooldown write failure'); END",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let writer = BatchWriter::new(BatchWriterConfig {
+            max_retries: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let device = DeviceId::new();
+        let make = |source: &str| {
+            UnifiedEvent::new(
+                device,
+                EventType::Alert,
+                Utc::now(),
+                source,
+                Severity::Medium,
+                serde_json::json!({"rule_id": "cooldown.registry"}),
+            )
+        };
+
+        assert!(writer.write_batch(&db, &[make("cooldown-fail")]).await.is_err());
+        sqlx::query("DROP TRIGGER fail_cooldown_alert")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let retry = writer.write_batch(&db, &[make("cooldown-retry")]).await.unwrap();
+        assert_eq!(retry.inserted, 1, "写失败未落库的告警不得占用冷却位");
+        assert_eq!(retry.suppressed_by_alert_cooldown, 0);
+        assert_eq!(writer.metrics().alert_cooldown_suppressed, 0);
         db.close().await;
     }
 }

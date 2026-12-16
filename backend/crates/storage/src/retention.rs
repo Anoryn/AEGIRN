@@ -1026,8 +1026,11 @@ async fn run_cycle_inner(
     }
 
     // 5) 进程归因实例（与重要数据保留期对齐，保护仍在引用的上下文；0 = 停用）。
+    // protected_retention_days=0 表示重要数据永不按时间删除；归因上下文与之对齐，
+    // 也必须停止按时间删除，否则会删掉仍被留存告警引用的实例。
     if delete_safe
         && report.evidence_index_complete
+        && params.protected_retention_days > 0
         && params.process_retention_days > 0
         && failures.process < params.max_consecutive_failures
     {
@@ -1097,8 +1100,11 @@ pub struct CapacityObservation {
     pub used_bytes: Option<u64>,
     /// 实测的卷剩余空间；探测失败时为 None。
     pub disk_free_bytes: Option<u64>,
-    /// 本次观测产生的容量状态迁移（旧, 新）。
+    /// 本次观测产生的**逻辑容量状态**迁移（旧, 新）。
+    /// 物理磁盘/binlog 压力边沿不在此列，避免伪 (state,state) 自迁移误触发加压清理。
     pub transitions: Vec<(CapacityState, CapacityState)>,
+    /// 本次观测中的物理磁盘压力边沿（旧, 新）；与容量状态迁移独立记录。
+    pub disk_pressure_transition: Option<(bool, bool)>,
     /// 观测错误明细（非空即代表本次结果不可信，guard 已标记 stale）。
     pub errors: Vec<String>,
     /// 进入加压区（Pressure/Strict/Protect）边沿触发的有界清理结果。
@@ -1223,21 +1229,23 @@ pub async fn observe_capacity_and_respond(
     }
     if let Some(free) = disk_free_bytes {
         result.disk_free_bytes = Some(free);
-        if let Some((from, to)) = guard.observe_disk(free, disk_floor_bytes) {
-            if to {
+        if let Some(edge) = guard.observe_disk(free, disk_floor_bytes) {
+            if edge.1 {
                 warn!(
                     free,
                     floor = disk_floor_bytes,
                     "capacity observer: disk free space below the safety floor; ordinary event writes are protected"
                 );
             } else {
-                info!(free, from, "capacity observer: disk free space recovered above the safety floor");
+                info!(free, from = edge.0, "capacity observer: disk free space recovered above the safety floor");
             }
-            result.transitions.push((guard.state(), guard.state()));
+            // 磁盘压力与逻辑容量相互独立：单独记录边沿，不写入 transitions，
+            // 也不参与 entered_pressure 判定（容量状态未变时不得触发有界清理）。
+            result.disk_pressure_transition = Some(edge);
         }
     }
-    // 85% 加压响应：进入加压区的边沿上执行一次有界清理轮（maintenance.enabled
-    // 与否均可执行——该入口由独立容量观测任务调用）。
+    // 85% 加压响应：仅真实容量状态迁移进入加压区的边沿上执行一次有界清理轮
+    // （maintenance.enabled 与否均可执行——该入口由独立容量观测任务调用）。
     let entered_pressure = result
         .transitions
         .iter()
@@ -2898,6 +2906,131 @@ mod tests {
         assert!(second.errors.is_empty(), "{:?}", second.errors);
         assert_eq!(second.stats_deleted, 5);
         assert_eq!(second.ordinary_events_deleted, 10);
+        db.close().await;
+    }
+
+    /// 容量状态未变时，磁盘压力边沿不得伪造自迁移，也不得触发有界清理。
+    #[tokio::test]
+    async fn disk_pressure_edge_does_not_trigger_pressure_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("disk-edge.db")).await;
+        let pool = db.sqlite_pool().unwrap();
+        let old = Utc::now() - TimeDelta::hours(48);
+        let make_expired = || {
+            let mut event = mk(EventType::File, Severity::Low);
+            event.event_time = old;
+            event
+        };
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            delete_batch_size: 10,
+            max_batches_per_cycle: 10,
+            ..Default::default()
+        };
+
+        // 预算 1 字节：首次观测必然产生真实容量迁移（Normal→Protect），触发一次清理。
+        let guard = CapacityGuard::new(1, 80);
+        let first_batch: Vec<_> = (0..4).map(|_| make_expired()).collect();
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &first_batch)
+            .await
+            .unwrap();
+        let first = observe_capacity_and_respond(
+            &db, &guard, Ok(0), Some(1 << 34), 0, None, Some(&params),
+        )
+        .await;
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(
+            first.pressure_cleanup.expect("真实容量迁移必须触发一次清理").deleted_rows,
+            4
+        );
+
+        // 容量仍在 Protect（无新迁移），仅磁盘压力边沿翻转：不得再触发清理。
+        let second_batch: Vec<_> = (0..4).map(|_| make_expired()).collect();
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &second_batch)
+            .await
+            .unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let second = observe_capacity_and_respond(
+            &db, &guard, Ok(0), Some(1), 1 << 34, None, Some(&params),
+        )
+        .await;
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert!(second.transitions.is_empty(), "磁盘边沿不得伪造容量状态迁移");
+        assert_eq!(second.disk_pressure_transition, Some((false, true)));
+        assert!(guard.disk_pressure());
+        assert!(second.pressure_cleanup.is_none(), "磁盘边沿不得触发有界清理");
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(after, rows, "容量状态未变时不得删除任何事件");
+        db.close().await;
+    }
+
+    /// protected_retention_days=0（重要数据永不按时间删除）时，归因实例同样不得删除。
+    #[tokio::test]
+    async fn process_instances_survive_when_protected_retention_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("process-retention.db")).await;
+        let pool = db.sqlite_pool().unwrap();
+        let old = (Utc::now() - TimeDelta::days(100))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let instance_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO process_instance (instance_id, device_id, pid, process_name, create_time) \
+             VALUES (?, ?, 1, 'p', ?)",
+        )
+        .bind(&instance_id)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&old)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let guard = CapacityGuard::new(0, 80);
+        let disabled = RetentionParams {
+            protected_retention_days: 0,
+            process_retention_days: 1,
+            event_retention_hours: Some(1),
+            ..Default::default()
+        };
+        let report = run_cycle(
+            &db, &guard, &disabled, &mut FailureCounters::default(), None, None, Ok(0),
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            report.processes_deleted, 0,
+            "protected_retention_days=0 时归因实例不得按时间删除"
+        );
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM process_instance WHERE instance_id = ?")
+                .bind(&instance_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+
+        // 恢复重要数据保留期后，进程实例仍按 process_retention_days 正常清理。
+        let enabled = RetentionParams {
+            protected_retention_days: 90,
+            process_retention_days: 1,
+            event_retention_hours: Some(1),
+            ..Default::default()
+        };
+        let report2 = run_cycle(
+            &db, &guard, &enabled, &mut FailureCounters::default(), None, None, Ok(0),
+        )
+        .await;
+        assert!(report2.errors.is_empty(), "{:?}", report2.errors);
+        assert_eq!(report2.processes_deleted, 1);
         db.close().await;
     }
 }
