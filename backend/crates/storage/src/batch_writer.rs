@@ -1249,4 +1249,139 @@ mod tests {
         assert_eq!(drop.1, 1);
         db.close().await;
     }
+
+    #[tokio::test]
+    async fn alert_reference_boundaries_duplicates_and_replay_keep_full_references() {
+        use aegirn_app_common::DeviceId;
+        use aegirn_event_model::{EventType, Severity};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("f6-boundary.db")).await;
+        let writer = BatchWriter::new(BatchWriterConfig::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+
+        let make_alert = |ids: Vec<String>, rule: &str| {
+            UnifiedEvent::new(
+                DeviceId::new(),
+                EventType::Alert,
+                Utc::now(),
+                "f6-boundary",
+                Severity::Medium,
+                serde_json::json!({"rule_id": rule, "source_event_ids": ids}),
+            )
+        };
+
+        // 1) 恰好 64 条唯一引用：不得标记截断。
+        let ids64: Vec<String> = (0..64).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        let alert64 = make_alert(ids64.clone(), "f6.exact64");
+        writer.write_batch(&db, &[alert64.clone()]).await.unwrap();
+        let stored64: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM security_event WHERE event_id = ?")
+                .bind(alert64.event_id.to_string())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(stored64["source_event_ids"].as_array().unwrap().len(), 64);
+        assert!(stored64.get("source_event_ids_truncated").is_none());
+        let refs64 = crate::alert_evidence_store::alert_evidence_ids(&db, &alert64.event_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(refs64, ids64);
+
+        // 2) 65 条唯一引用：载荷截断为 64，完整引用保留 65。
+        let ids65: Vec<String> = (0..65).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        let alert65 = make_alert(ids65.clone(), "f6.exact65");
+        writer.write_batch(&db, &[alert65.clone()]).await.unwrap();
+        let stored65: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM security_event WHERE event_id = ?")
+                .bind(alert65.event_id.to_string())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(stored65["source_event_ids"].as_array().unwrap().len(), 64);
+        assert_eq!(stored65["source_event_ids_total"], 65);
+        assert_eq!(stored65["source_event_ids_truncated"], true);
+        let refs65 = crate::alert_evidence_store::alert_evidence_ids(&db, &alert65.event_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(refs65, ids65, "all 65 unique references kept in dictionary/index");
+        let index65: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM alert_evidence_index WHERE alert_id = ?")
+                .bind(alert65.event_id.to_string())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(index65, 65);
+        let count_mismatch: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM evidence_pin_state s JOIN alert_evidence_index i ON i.pin_id = s.pin_id              WHERE i.alert_id = ? AND s.ref_count != 1",
+        )
+        .bind(alert65.event_id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(count_mismatch, 0, "each referenced pin has ref_count=1");
+
+        // 3) 重复/大小写/空白引用：按规范化去重后统计，不因重复条目误判超限。
+        let uniq: Vec<String> = (0..40).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        let mut duplicated = Vec::new();
+        for id in &uniq {
+            duplicated.push(format!("  {}  ", id.to_uppercase()));
+            duplicated.push(id.clone());
+        }
+        assert_eq!(duplicated.len(), 80);
+        let alert_dup = make_alert(duplicated, "f6.duplicates");
+        writer.write_batch(&db, &[alert_dup.clone()]).await.unwrap();
+        let stored_dup: serde_json::Value =
+            sqlx::query_scalar("SELECT payload FROM security_event WHERE event_id = ?")
+                .bind(alert_dup.event_id.to_string())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert!(
+            stored_dup.get("source_event_ids_truncated").is_none(),
+            "duplicates must be deduplicated before truncation decision"
+        );
+        let refs_dup = crate::alert_evidence_store::alert_evidence_ids(&db, &alert_dup.event_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(refs_dup.len(), 40);
+        assert_eq!(refs_dup, uniq, "first-occurrence order preserved, normalized lowercase");
+        let reverse = crate::alert_evidence_store::alerts_for_evidence(&db, &format!("  {}  ", uniq[0].to_uppercase()))
+            .await
+            .unwrap();
+        assert_eq!(reverse, vec![alert_dup.event_id.to_string()]);
+
+        // 4) 重放同一批：字典/引用束/反向索引/计数均不重复增加。
+        let replay = writer.write_batch(&db, &[alert_dup.clone(), alert65.clone()]).await.unwrap();
+        assert_eq!(replay.inserted, 0);
+        assert!(replay.duplicates >= 2);
+        let refs_dup_after = crate::alert_evidence_store::alert_evidence_ids(&db, &alert_dup.event_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(refs_dup_after, refs_dup);
+        let dup_index: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM alert_evidence_index WHERE alert_id = ?")
+                .bind(alert_dup.event_id.to_string())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(dup_index, 40, "replay must not duplicate reverse index rows");
+        let bad_counts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM evidence_pin_state s WHERE s.pin_id IN              (SELECT pin_id FROM alert_evidence_index WHERE alert_id = ?) AND s.ref_count != 1",
+        )
+        .bind(alert_dup.event_id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(bad_counts, 0);
+        // 完整引用核对：所有 pin 都在字典中有映射且源引用可反查。
+        let orphan_pins: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alert_evidence_index i LEFT JOIN evidence_id_map m ON m.pin_id = i.pin_id              WHERE i.alert_id = ? AND m.pin_id IS NULL",
+        )
+        .bind(alert65.event_id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(orphan_pins, 0);
+        db.close().await;
+    }
 }

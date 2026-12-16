@@ -112,11 +112,26 @@ pub fn normalize_nt_path(raw: &str) -> Option<String> {
     if path.len() >= 3 && path.as_bytes()[1] == b':' {
         return Some(path.to_string());
     }
-    if path.starts_with(r"\\?\") {
-        return Some(path.trim_start_matches(r"\\?\").to_string());
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        // 扩展 UNC（`\\?\UNC\server\share\...`）保留 UNC 根，不能只剥掉前缀。
+        if rest.len() >= 4 && rest.as_bytes()[..4].eq_ignore_ascii_case(b"unc\\") {
+            let unc = &rest[4..];
+            return (!unc.is_empty()).then(|| format!(r"\\{unc}"));
+        }
+        // 仅接受扩展盘符路径（`\\?\C:\...`）；`\\?\Volume{...}`、`\\?\GLOBALROOT\...`
+        // 等未知命名空间不构造伪相对路径。
+        return (rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\')
+            .then(|| rest.to_string());
     }
     if let Some(rest) = path.strip_prefix(r"\??\") {
-        return Some(rest.to_string());
+        return (rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\')
+            .then(|| rest.to_string());
     }
     if let Some(rest) = path.strip_prefix(r"\SystemRoot\") {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
@@ -182,6 +197,24 @@ mod tests {
             normalize_nt_path(r"\??\C:\Windows\notepad.exe").as_deref(),
             Some(r"C:\Windows\notepad.exe")
         );
+        // 扩展 UNC 保留 UNC 根；未知扩展命名空间不构造伪路径。
+        assert_eq!(
+            normalize_nt_path(r"\\?\UNC\server\share\dir\file.txt").as_deref(),
+            Some(r"\\server\share\dir\file.txt")
+        );
+        assert_eq!(
+            normalize_nt_path(r"\\?\unc\server\share\file.txt").as_deref(),
+            Some(r"\\server\share\file.txt")
+        );
+        assert_eq!(
+            normalize_nt_path(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\Windows\a.dll"),
+            None
+        );
+        assert_eq!(
+            normalize_nt_path(r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows\a.dll"),
+            None
+        );
+        assert_eq!(normalize_nt_path(r"\??\Volume{guid}\a.dll"), None);
     }
 
     #[test]

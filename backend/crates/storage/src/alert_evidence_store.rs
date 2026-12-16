@@ -56,6 +56,20 @@ fn encode_pin_blob(pin_ids: &[u32]) -> Vec<u8> {
         .collect()
 }
 
+fn require_rows(
+    result: sqlx::sqlite::SqliteQueryResult,
+    expected: u64,
+    operation: &str,
+) -> AEGIRNResult<()> {
+    let actual = result.rows_affected();
+    if actual != expected {
+        return Err(AEGIRNError::Database(format!(
+            "{operation} affected {actual} rows, expected {expected}"
+        )));
+    }
+    Ok(())
+}
+
 async fn refresh_pin_states(
     tx: &mut Transaction<'_, Sqlite>,
     pin_ids: &BTreeSet<u32>,
@@ -79,7 +93,7 @@ async fn refresh_pin_states(
                 .map_err(|e| AEGIRNError::Database(format!("pin refcount failed: {e}")))?;
 
         if count > 0 {
-            sqlx::query(
+            let result = sqlx::query(
                 "UPDATE evidence_pin_state SET ref_count = ?, zero_since = NULL WHERE pin_id = ?",
             )
             .bind(count)
@@ -87,8 +101,9 @@ async fn refresh_pin_states(
             .execute(&mut **tx)
             .await
             .map_err(|e| AEGIRNError::Database(format!("pin state update failed: {e}")))?;
+            require_rows(result, 1, "pin state update")?;
         } else {
-            sqlx::query(
+            let result = sqlx::query(
                 "UPDATE evidence_pin_state \
                  SET ref_count = 0, zero_since = COALESCE(zero_since, ?) WHERE pin_id = ?",
             )
@@ -97,6 +112,7 @@ async fn refresh_pin_states(
             .execute(&mut **tx)
             .await
             .map_err(|e| AEGIRNError::Database(format!("pin state zero failed: {e}")))?;
+            require_rows(result, 1, "pin state zero")?;
         }
     }
     Ok(())
@@ -223,16 +239,17 @@ pub(crate) async fn persist_alert_references(
 
         let new_pins: BTreeSet<u32> = pin_ids.iter().copied().collect();
         for stale in old_pins.difference(&new_pins) {
-            sqlx::query("DELETE FROM alert_evidence_index WHERE alert_id = ? AND pin_id = ?")
+            let result = sqlx::query("DELETE FROM alert_evidence_index WHERE alert_id = ? AND pin_id = ?")
                 .bind(batch.alert_id.as_str())
                 .bind(i64::from(*stale))
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| AEGIRNError::Database(format!("alert evidence index prune failed: {e}")))?;
+            require_rows(result, 1, "alert evidence index prune")?;
         }
 
         let blob = encode_pin_blob(&pin_ids);
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT INTO alert_evidence_ref_v2 (alert_id, alert_time, evidence_ids) VALUES (?, ?, ?) \
              ON CONFLICT(alert_id) DO UPDATE SET \
                alert_time = excluded.alert_time, evidence_ids = excluded.evidence_ids",
@@ -243,6 +260,7 @@ pub(crate) async fn persist_alert_references(
         .execute(&mut **tx)
         .await
         .map_err(|e| AEGIRNError::Database(format!("alert evidence bundle insert failed: {e}")))?;
+        require_rows(result, 1, "alert evidence bundle upsert")?;
 
         for pin_id in &new_pins {
             sqlx::query(
@@ -339,7 +357,10 @@ pub(crate) async fn reconcile_pin_states_tx(
     .bind(&now)
     .execute(&mut **tx)
     .await?;
-    sqlx::query(
+    let expected: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_pin_state")
+        .fetch_one(&mut **tx)
+        .await?;
+    let result = sqlx::query(
         "UPDATE evidence_pin_state SET \
            ref_count = (SELECT COUNT(*) FROM alert_evidence_index i WHERE i.pin_id = evidence_pin_state.pin_id), \
            zero_since = CASE \
@@ -350,6 +371,12 @@ pub(crate) async fn reconcile_pin_states_tx(
     .bind(&now)
     .execute(&mut **tx)
     .await?;
+    if result.rows_affected() as i64 != expected {
+        return Err(sqlx::Error::Protocol(format!(
+            "pin state reconcile affected {} rows, expected {expected}",
+            result.rows_affected()
+        )));
+    }
     Ok(())
 }
 
@@ -1325,6 +1352,342 @@ mod tests {
         let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
         assert_eq!(report.alerts_missing_evidence_bundle, 1, "{report:?}");
         assert!(report.blocks_deletion());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn corrupt_reference_blob_errors_and_rolls_back_alert_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("decode-rollback.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let source = source_event();
+        let evidence1 = source.event_id.to_string();
+        let alert = alert_event("r1", "1.0.0", std::slice::from_ref(&evidence1));
+        let alert_id = alert.event_id.to_string();
+        writer.write_batch(&db, &[source, alert.clone()]).await.unwrap();
+
+        // 损坏引用 blob（长度非 4 的倍数）：更新必须失败并整体回滚。
+        sqlx::query("UPDATE alert_evidence_ref_v2 SET evidence_ids = ? WHERE alert_id = ?")
+            .bind(vec![1u8, 2, 3])
+            .bind(&alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(alert_evidence_ids(&db, &alert_id).await.is_err(), "decode error must surface");
+        let evidence2 = uuid::Uuid::new_v4().to_string();
+        let mut updated = alert.clone();
+        updated.payload["rule_version"] = serde_json::json!("2.0.0");
+        updated.payload["source_event_ids"] = serde_json::json!([evidence2]);
+        let error = writer.write_batch(&db, &[updated]).await.unwrap_err();
+        assert!(error.to_string().contains("corrupt") || error.to_string().contains("bundle"), "{error}");
+        let accepted: i64 = sqlx::query_scalar(
+            "SELECT accepted_version FROM alert_version_state WHERE alert_id = ?",
+        )
+        .bind(&alert_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(accepted, 1_000_000, "version state must roll back on decode failure");
+        let new_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map WHERE evidence_id = ?")
+                .bind(&evidence2)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(new_rows, 0, "no partial dictionary write on decode failure");
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn unexpected_rows_affected_rolls_back_reference_prune() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("rows.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let source = source_event();
+        let evidence1 = source.event_id.to_string();
+        let alert = alert_event("r1", "1.0.0", std::slice::from_ref(&evidence1));
+        let alert_id = alert.event_id.to_string();
+        writer.write_batch(&db, &[source, alert.clone()]).await.unwrap();
+        // 人工删除反向索引，模拟存储不一致：旧引用剪除将影响 0 行而非期望 1 行。
+        sqlx::query("DELETE FROM alert_evidence_index WHERE alert_id = ?")
+            .bind(&alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let evidence2 = uuid::Uuid::new_v4().to_string();
+        let mut updated = alert.clone();
+        updated.payload["rule_version"] = serde_json::json!("2.0.0");
+        updated.payload["source_event_ids"] = serde_json::json!([evidence2]);
+        let error = writer.write_batch(&db, &[updated]).await.unwrap_err();
+        assert!(
+            error.to_string().contains("affected 0 rows, expected 1"),
+            "unexpected rows_affected must not be ignored: {error}"
+        );
+        let new_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map WHERE evidence_id = ?")
+                .bind(&evidence2)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(new_rows, 0, "update transaction must roll back");
+        let blob: Vec<u8> = sqlx::query_scalar(
+            "SELECT evidence_ids FROM alert_evidence_ref_v2 WHERE alert_id = ?",
+        )
+        .bind(&alert_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(decode_pin_blob(&blob).unwrap(), vec![1], "old blob preserved");
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn manual_delete_alert_is_idempotent_tombstoned_and_replay_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("delete-alert.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let source = source_event();
+        let evidence = source.event_id.to_string();
+        let alert = alert_event("r1", "1.0.0", std::slice::from_ref(&evidence));
+        let alert_id = alert.event_id.to_string();
+        writer.write_batch(&db, &[source, alert.clone()]).await.unwrap();
+
+        let first = crate::alert_version::delete_alert(&db, &alert_id).await.unwrap();
+        assert!(first.deleted);
+        assert!(!first.already_deleted);
+        assert_eq!(first.evidence_refs_removed, 1);
+        let alerts_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                .bind(&alert_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(alerts_left, 0);
+        let tombstone: i64 = sqlx::query_scalar(
+            "SELECT tombstone FROM alert_version_state WHERE alert_id = ?",
+        )
+        .bind(&alert_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(tombstone, 1, "manual delete must write tombstone");
+        let refs_left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alert_evidence_ref_v2 WHERE alert_id = ?",
+        )
+        .bind(&alert_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(refs_left, 0);
+        let index_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM alert_evidence_index WHERE alert_id = ?")
+                .bind(&alert_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(index_left, 0);
+        let state: (i64, Option<String>) = sqlx::query_as(
+            "SELECT s.ref_count, s.zero_since FROM evidence_pin_state s JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+        )
+        .bind(&evidence)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(state.0, 0, "reference count reconciled in same transaction");
+        assert!(state.1.is_some(), "zero_since started for deleted alert evidence");
+
+        let second = crate::alert_version::delete_alert(&db, &alert_id).await.unwrap();
+        assert!(!second.deleted);
+        assert!(second.already_deleted, "repeat delete is idempotent");
+        assert_eq!(second.evidence_refs_removed, 0);
+
+        // 重放旧告警：墓碑拒绝复活，证据引用不得重新增加。
+        let replay = writer.write_batch(&db, &[alert]).await.unwrap();
+        assert_eq!(replay.inserted, 0);
+        assert!(replay.suppressed_stale >= 1, "tombstone must reject replay");
+        let alerts_after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                .bind(&alert_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(alerts_after, 0);
+        let refs_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alert_evidence_ref_v2 WHERE alert_id = ?",
+        )
+        .bind(&alert_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(refs_after, 0);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn gc_zero_since_is_monotonic_across_reconcile_and_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("gc-monotonic.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let shared = uuid::Uuid::new_v4().to_string();
+        let alert1 = alert_event("m1", "1.0.0", std::slice::from_ref(&shared));
+        let alert2 = alert_event("m2", "1.0.0", std::slice::from_ref(&shared));
+        let id1 = alert1.event_id.to_string();
+        let id2 = alert2.event_id.to_string();
+        writer.write_batch(&db, &[alert1, alert2]).await.unwrap();
+
+        // 删除一条：仍有一条引用，zero_since 必须保持 NULL。
+        crate::alert_version::delete_alert(&db, &id1).await.unwrap();
+        let row: (i64, Option<String>) = sqlx::query_as(
+            "SELECT s.ref_count, s.zero_since FROM evidence_pin_state s JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+        )
+        .bind(&shared)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, 1);
+        assert!(row.1.is_none(), "zero_since must stay NULL while another alert references evidence");
+
+        // 删除最后一条：进入安全窗，记录 zero_since。
+        crate::alert_version::delete_alert(&db, &id2).await.unwrap();
+        let first_zero: String = sqlx::query_scalar(
+            "SELECT s.zero_since FROM evidence_pin_state s JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+        )
+        .bind(&shared)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        // 重复对账/清理不得延后或提前重置 zero_since（COALESCE 单调保持）。
+        reconcile_pin_states(pool).await.unwrap();
+        reconcile_pin_states(pool).await.unwrap();
+        let after_repeat: String = sqlx::query_scalar(
+            "SELECT s.zero_since FROM evidence_pin_state s JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+        )
+        .bind(&shared)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(after_repeat, first_zero, "repeat cleanup must not shift zero_since");
+
+        // 安全窗内重新引用：zero_since 清空；再次清零时从新的时刻开始，而非沿用旧值。
+        let alert3 = alert_event("m3", "1.0.0", std::slice::from_ref(&shared));
+        let id3 = alert3.event_id.to_string();
+        writer.write_batch(&db, &[alert3]).await.unwrap();
+        let row: (i64, Option<String>) = sqlx::query_as(
+            "SELECT s.ref_count, s.zero_since FROM evidence_pin_state s JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+        )
+        .bind(&shared)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, 1);
+        assert!(row.1.is_none(), "new reference clears zero_since");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        crate::alert_version::delete_alert(&db, &id3).await.unwrap();
+        let new_zero: String = sqlx::query_scalar(
+            "SELECT s.zero_since FROM evidence_pin_state s JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+        )
+        .bind(&shared)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(new_zero >= first_zero, "zero_since must be monotonic (not earlier)");
+        assert!(new_zero > first_zero, "recycled zero window starts at new zero time");
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn gc_two_cycle_sla_and_recheck_protects_live_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("gc-two-cycle.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let shared = uuid::Uuid::new_v4().to_string();
+        let alert1 = alert_event("g1", "1.0.0", std::slice::from_ref(&shared));
+        let alert2 = alert_event("g2", "1.0.0", std::slice::from_ref(&shared));
+        let id1 = alert1.event_id.to_string();
+        let id2 = alert2.event_id.to_string();
+        writer.write_batch(&db, &[alert1, alert2]).await.unwrap();
+
+        // 第一周期前：删除一条，另一条仍引用 -> GC 不得删除。
+        crate::alert_version::delete_alert(&db, &id1).await.unwrap();
+        let window = chrono::TimeDelta::seconds(EVIDENCE_PIN_SAFETY_WINDOW_SECS);
+        let cycle1_cutoff = Utc::now() - window;
+        assert_eq!(gc_unreferenced_pins(pool, cycle1_cutoff).await.unwrap(), 0);
+
+        // 删除第二条后进入安全窗：模拟第一个完整 GC 周期（窗内不删）。
+        crate::alert_version::delete_alert(&db, &id2).await.unwrap();
+        assert_eq!(gc_unreferenced_pins(pool, Utc::now() - window).await.unwrap(), 0, "safety window must hold");
+        let _zero_before: String = sqlx::query_scalar(
+            "SELECT s.zero_since FROM evidence_pin_state s JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+        )
+        .bind(&shared)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+
+        // 篡改 ref_count=0 但反向索引仍存在（残留引用）：删除语句必须重新检查反向索引并拒绝删除。
+        let pin: i64 = sqlx::query_scalar("SELECT pin_id FROM evidence_id_map WHERE evidence_id = ?")
+            .bind(&shared)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        {
+            use sqlx::Connection;
+            let opts = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.path().join("gc-two-cycle.db"))
+                .foreign_keys(false);
+            let mut conn = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+            sqlx::query("INSERT INTO alert_evidence_index(pin_id, alert_id) VALUES (?, 'sentinel-alert')")
+                .bind(pin)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let old_text = (Utc::now() - window - chrono::TimeDelta::seconds(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        // 注意：zero_since 精度毫秒；cycle2_cutoff = now+1s-window 保证 >= old zero_since。
+        sqlx::query("UPDATE evidence_pin_state SET ref_count = 0, zero_since = ? WHERE pin_id = ?")
+            .bind(&old_text)
+            .bind(pin)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            gc_unreferenced_pins(pool, Utc::now()).await.unwrap(),
+            0,
+            "delete statement re-checks reverse index and refuses live reference"
+        );
+        sqlx::query("DELETE FROM alert_evidence_index WHERE alert_id = 'sentinel-alert'")
+            .execute(pool)
+            .await
+            .unwrap();
+        // 恢复已过安全窗的 zero_since（模拟时间推进一个安全窗，不改变单调方向）。
+        sqlx::query("UPDATE evidence_pin_state SET zero_since = ? WHERE pin_id = ?")
+            .bind(&old_text)
+            .bind(pin)
+            .execute(pool)
+            .await
+            .unwrap();
+
+        // 第二个完整 GC 周期：安全窗已满 -> 删除一次；再次执行同周期删除幂等为 0。
+        let cycle2_cutoff = Utc::now();
+        let removed = gc_unreferenced_pins(pool, cycle2_cutoff).await.unwrap();
+        assert_eq!(removed, 1, "second cycle reclaims aged zero-reference pin");
+        assert_eq!(
+            gc_unreferenced_pins(pool, cycle2_cutoff).await.unwrap(),
+            0,
+            "repeat GC in same cycle is idempotent"
+        );
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map WHERE evidence_id = ?")
+            .bind(&shared)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
         db.close().await;
     }
 }

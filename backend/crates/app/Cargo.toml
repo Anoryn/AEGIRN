@@ -20,6 +20,7 @@ aegirn-diagnostics.workspace = true
 aegirn-storage.workspace = true
 aegirn-event-pipeline.workspace = true
 aegirn-event-model.workspace = true
+async-trait.workspace = true
 aegirn-collector-core.workspace = true
 aegirn-collector-windows.workspace = true
 tokio.workspace = true

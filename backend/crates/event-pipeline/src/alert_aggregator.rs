@@ -203,8 +203,12 @@ struct Bucket {
     /// 周期内首条命中的事件时间（仅作载荷 `window_start` 展示，不参与身份派生）。
     first_seen: DateTime<Utc>,
     last_seen: DateTime<Utc>,
-    /// 本轮累积的触发次数。
+    /// 本轮累积的触发次数（本周期内尚未输出/待汇总的命中数）。
     triggers: u64,
+    /// 本周期累计原始命中总数（含首次输出），用于窗口汇总与口径核对。
+    cumulative_hits: u64,
+    /// 本周期已输出的告警事件数（1 = 首报；2 = 首个摘要；依此类推）。
+    emitted_count: u64,
     /// 有界证据引用（去重后保留前 `max_evidence_ids` 条）。
     evidence: Vec<Uuid>,
     /// 本轮出现过的证据引用总数（可大于 `evidence.len()`）。
@@ -320,6 +324,7 @@ impl AlertAggregator {
         match self.buckets.get_mut(&key) {
             Some(bucket) if now < bucket.due_at => {
                 bucket.triggers = bucket.triggers.saturating_add(1);
+                bucket.cumulative_hits = bucket.cumulative_hits.saturating_add(1);
                 bucket.last_seen = bucket.last_seen.max(alert.event_time);
                 bucket.evidence_total = bucket.evidence_total.saturating_add(1);
                 let emitted_first = bucket.emitted_first;
@@ -373,6 +378,8 @@ impl AlertAggregator {
             first_seen: alert.event_time,
             last_seen: alert.event_time,
             triggers: 1,
+            cumulative_hits: 1,
+            emitted_count: 0,
             evidence: Vec::new(),
             evidence_total: 1,
             suppressed: 0,
@@ -451,6 +458,9 @@ impl AlertAggregator {
         // 周期内已输出过首条告警时，本周期剩下的命中必须收敛为一条汇总告警；
         // 否则（延迟窗口模式）当且仅当累积了多条时才聚合，单条保持 P2 的原始身份。
         let aggregated = bucket.emitted_first || bucket.triggers > 1;
+        let mut bucket = bucket;
+        bucket.emitted_count = bucket.emitted_count.saturating_add(1);
+        let digest_seq = bucket.emitted_count.saturating_sub(1);
         if aggregated {
             let id = aggregate_id(&bucket.identity, bucket.cycle);
             alert.event_id = id;
@@ -463,6 +473,7 @@ impl AlertAggregator {
                 self.config.max_evidence_ids,
                 window_secs,
                 cooldown_secs,
+                digest_seq,
             );
         }
 
@@ -489,6 +500,8 @@ impl AlertAggregator {
                     first_seen: bucket.first_seen,
                     last_seen: bucket.last_seen,
                     triggers: 0,
+                    cumulative_hits: bucket.cumulative_hits,
+                    emitted_count: bucket.emitted_count,
                     evidence: Vec::new(),
                     evidence_total: 0,
                     suppressed: 0,
@@ -560,6 +573,7 @@ fn rewrite_payload(
     max_ids: usize,
     window_secs: u64,
     cooldown_secs: u64,
+    digest_seq: u64,
 ) {
     let evidence: Vec<String> = bucket
         .evidence
@@ -587,6 +601,10 @@ fn rewrite_payload(
             "window_secs": window_secs,
             "cooldown_secs": cooldown_secs,
             "triggers": bucket.triggers,
+            "hit_count": bucket.triggers,
+            "episode_count": bucket.emitted_count,
+            "digest_seq": digest_seq,
+            "cumulative_hits": bucket.cumulative_hits,
             "window_start": bucket.first_seen,
             "window_end": bucket.last_seen,
             "evidence_total": bucket.evidence_total,
@@ -985,6 +1003,71 @@ mod tests {
         let metrics = agg.metrics();
         assert_eq!(metrics.alerts_emitted, 5);
         assert_eq!(metrics.cooldown_suppressed, 0, "关键告警不得计入普通冷却抑制");
+    }
+
+    #[test]
+    fn hit_count_episode_count_digest_seq_are_distinct_and_replay_deterministic() {
+        let instance = InstanceId::new();
+        // 重放必须使用完全相同的输入事件（同一 event_id / 载荷），否则随机证据 ID
+        // 会改变确定性 event_id，无法验证重放幂等。
+        let inputs: Vec<UnifiedEvent> = (0..100i64)
+            .map(|tick| {
+                alert("net.high_conn_rate", Some(instance), Severity::Medium, at(tick))
+            })
+            .collect();
+        let run = || {
+            let mut agg = AlertAggregator::new(cfg());
+            let mut first_payload = None;
+            let mut first_id = None;
+            for (tick, input) in inputs.iter().enumerate() {
+                let result = agg.offer(input.clone(), at(tick as i64));
+                if let Some(event) = result.closed.first() {
+                    if first_payload.is_none() {
+                        first_payload = Some(event.payload.clone());
+                        first_id = Some(event.event_id);
+                    }
+                }
+            }
+            let flushed = agg.flush_due(at(400));
+            assert_eq!(flushed.len(), 1);
+            let summary_payload = flushed[0].payload.clone();
+            let summary_id = flushed[0].event_id;
+            (agg.metrics(), first_id, summary_id, first_payload.unwrap(), summary_payload)
+        };
+        let (metrics, first_id, summary_id, first_payload, summary_payload) = run();
+        // 原始触发 100 次；只有 2 条告警事件；99 次处于冷却/累积抑制；
+        // 聚合合并与去重抑制各自独立，不与冷却抑制混算。
+        assert_eq!(metrics.raw_triggers, 100);
+        assert_eq!(metrics.alerts_emitted, 2);
+        assert_eq!(metrics.cooldown_suppressed, 99);
+        assert_eq!(metrics.aggregated_triggers, 0);
+        assert_eq!(metrics.dedup_suppressed, 0);
+
+        // 单次触发告警不写聚合元数据（保持 P2 载荷兼容）；其隐式口径为
+        // hit_count=1 / episode_count=1 / digest_seq=0，由聚合摘要中的显式字段
+        // 与 cumulative_hits 共同闭合验证（1 + 99 = 100）。
+        assert!(
+            first_payload.get("aggregation").is_none(),
+            "single trigger keeps P2 payload without aggregation metadata"
+        );
+        let summary = &summary_payload["aggregation"];
+        assert_eq!(summary["hit_count"], 99, "summary hit_count = hits collapsed into this digest");
+        assert_eq!(summary["episode_count"], 2, "second alert event of the same episode");
+        assert_eq!(summary["digest_seq"], 1, "first digest after initial report");
+        assert_eq!(summary["cumulative_hits"], 100, "implicit first hit (1) + 99 summarized hits");
+        assert_eq!(summary["triggers"], 99);
+        assert!(first_id.is_some());
+        assert_ne!(first_id.unwrap(), summary_id);
+
+        // 重放：新聚合器/同一输入生成相同确定性 event_id 与相同计数字段（不重复累加）。
+        let (metrics_replay, first_id_replay, summary_id_replay, first_replay, summary_replay) = run();
+        assert_eq!(first_id_replay, Some(first_id.unwrap()));
+        assert_eq!(summary_id_replay, summary_id);
+        assert_eq!(first_replay, first_payload);
+        assert_eq!(summary_replay, summary_payload);
+        assert_eq!(metrics_replay.raw_triggers, 100);
+        assert_eq!(metrics_replay.alerts_emitted, 2);
+        assert_eq!(metrics_replay.cooldown_suppressed, 99);
     }
 }
 

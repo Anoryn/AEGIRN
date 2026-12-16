@@ -12,6 +12,7 @@ pub mod dialect;
 pub mod dead_letter;
 pub mod evidence_integrity;
 pub mod evidence_pins;
+pub mod measurement;
 pub mod migrate;
 pub mod repositories;
 pub mod retention;
@@ -23,7 +24,7 @@ pub use alert_evidence_store::{
     gc_unreferenced_pins, reconcile_evidence_integrity, reconcile_pin_states,
     EvidenceReconcileReport,
 };
-pub use alert_version::tombstone_alert;
+pub use alert_version::{delete_alert, tombstone_alert, AlertDeleteOutcome};
 pub use batch_writer::{record_drop, BatchMetrics, BatchWriteResult, BatchWriter, BatchWriterConfig};
 pub use database::{Database, DatabaseMetrics, SchemaSize};
 pub use dead_letter::DeadLetter;
@@ -35,6 +36,12 @@ pub use evidence_pins::{
     HydrationReport,
 };
 pub use migrate::run_migrations;
+pub use measurement::{
+    measure_app_wal, measure_database, measure_pool, migration_phase_measurement,
+    sqlite_wal_bytes, AppWalFootprint, LogicalPageBytes, MigrationPhaseMeasurement,
+    SqliteFileBytes, SqliteRuntimeConfig, StorageMeasurement, APP_WAL_BYTE_BASIS,
+    JOURNAL_SIZE_LIMIT_BASIS, LOGICAL_BYTE_BASIS, PHYSICAL_BYTE_BASIS,
+};
 pub use trust::{filter_trusted_alerts, TrustEntry, TrustKind};
 pub use repositories::{EventRepository, IngestStatRepository, ProcessRepository, ProcessTreeNode};
 pub use retention::{

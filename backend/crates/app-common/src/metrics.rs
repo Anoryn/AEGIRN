@@ -85,6 +85,258 @@ impl LatencyHistogram {
     }
 }
 
+/// 默认统计窗口：1 秒、60 秒、5 分钟（固定窗，按同一采样时刻对齐）。
+pub const WINDOW_1S: Duration = Duration::from_secs(1);
+pub const WINDOW_60S: Duration = Duration::from_secs(60);
+pub const WINDOW_5MIN: Duration = Duration::from_secs(300);
+
+/// 单个固定窗口内的观测摘要。分位数为最近秩（nearest-rank）口径。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowSummary {
+    pub label: String,
+    pub window_ms: u64,
+    pub sample_count: usize,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+}
+
+/// 多窗口统计器：同时维护 1s / 60s / 5min 的固定窗最大值与分位数。
+///
+/// 口径与边界：
+/// - 窗口为左开右闭 `(now - window, now]`：恰好位于 `now - window` 的样本不计入，
+///   恰好位于 `now` 的样本计入；
+/// - 乱序观测（时间戳早于已接收样本）按时间戳有序插入，不会污染已有窗口；
+///   乱序计数器采样（`now < previous_time`）被忽略，不产生负时间差或错误速率；
+/// - 空窗口（没有任何样本）返回 `None`，不伪造 0；
+/// - 重启边界：`restart()` 或计数器回退（`total < previous_total`）会开启新 epoch
+///   并清空旧观测，重启后的首个采样只建立基线、不计算跨重启差值；
+/// - 观测值必须有限，NaN/Inf 被忽略。
+pub struct MultiWindowStats {
+    windows: Vec<(String, Duration)>,
+    observations: VecDeque<(Instant, f64)>,
+    previous_counter: Option<(Instant, u64)>,
+    previous_gauge: Option<(Instant, f64)>,
+    epoch: u64,
+    max_observations: usize,
+}
+
+impl Default for MultiWindowStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MultiWindowStats {
+    pub const DEFAULT_MAX_OBSERVATIONS: usize = 100_000;
+
+    pub fn new() -> Self {
+        Self::with_windows(vec![
+            ("1s".to_string(), WINDOW_1S),
+            ("60s".to_string(), WINDOW_60S),
+            ("5min".to_string(), WINDOW_5MIN),
+        ])
+    }
+
+    pub fn with_windows(windows: Vec<(String, Duration)>) -> Self {
+        let windows = windows
+            .into_iter()
+            .filter(|(_, duration)| !duration.is_zero())
+            .collect();
+        Self {
+            windows,
+            observations: VecDeque::new(),
+            previous_counter: None,
+            previous_gauge: None,
+            epoch: 0,
+            max_observations: Self::DEFAULT_MAX_OBSERVATIONS,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn len(&self) -> usize {
+        self.observations.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.observations.is_empty()
+    }
+
+    fn max_window(&self) -> Duration {
+        self.windows
+            .iter()
+            .map(|(_, duration)| *duration)
+            .max()
+            .unwrap_or(WINDOW_5MIN)
+    }
+
+    fn clear_for_new_epoch(&mut self) {
+        self.epoch += 1;
+        self.observations.clear();
+        self.previous_counter = None;
+        self.previous_gauge = None;
+    }
+
+    /// 记录一次原始数值观测（例如每秒字节增量）。允许乱序时间戳。
+    pub fn observe_value(&mut self, at: Instant, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        self.push_observation(at, value);
+    }
+
+    /// 记录累计计数器并计算本次区间速率；返回 `None` 表示未产生速率样本
+    /// （首次基线、同刻重复、乱序采样或计数器回退/重启边界）。
+    pub fn observe_counter(&mut self, now: Instant, total: u64) -> Option<f64> {
+        let (previous_time, previous_total) = match self.previous_counter {
+            None => {
+                self.previous_counter = Some((now, total));
+                return None;
+            }
+            Some(previous) => previous,
+        };
+        if now <= previous_time {
+            // 乱序或同刻重复：保持基线不变，不产生速率。
+            return None;
+        }
+        if total < previous_total {
+            // 计数器回退视为重启边界：清空旧样本，仅建立新基线。
+            self.clear_for_new_epoch();
+            self.previous_counter = Some((now, total));
+            return None;
+        }
+        let elapsed = now.duration_since(previous_time).as_secs_f64();
+        let delta = total - previous_total;
+        self.previous_counter = Some((now, total));
+        let rate = delta as f64 / elapsed;
+        self.push_observation(now, rate);
+        Some(rate)
+    }
+
+    /// 记录瞬时值（gauge）并计算相邻两次采样间的变化速率。
+    /// 负变化是真实下降（例如 WAL 段回收），按有符号速率记录。
+    pub fn observe_gauge(&mut self, now: Instant, value: f64) -> Option<f64> {
+        if !value.is_finite() {
+            return None;
+        }
+        let (previous_time, previous_value) = match self.previous_gauge {
+            None => {
+                self.previous_gauge = Some((now, value));
+                return None;
+            }
+            Some(previous) => previous,
+        };
+        if now <= previous_time {
+            return None;
+        }
+        let elapsed = now.duration_since(previous_time).as_secs_f64();
+        self.previous_gauge = Some((now, value));
+        let rate = (value - previous_value) / elapsed;
+        self.push_observation(now, rate);
+        Some(rate)
+    }
+
+    /// 显式重启边界：清空窗口样本并重置计数器/瞬时值基线。
+    pub fn restart(&mut self, now: Instant, total: u64) {
+        self.clear_for_new_epoch();
+        self.previous_counter = Some((now, total));
+    }
+
+    fn push_observation(&mut self, at: Instant, value: f64) {
+        // 按时间戳有序插入，乱序到达的观测不会打乱窗口过滤。
+        let index = self
+            .observations
+            .partition_point(|(timestamp, _)| *timestamp <= at);
+        self.observations.insert(index, (at, value));
+
+        let max_window = self.max_window();
+        if let Some(&(latest, _)) = self.observations.back() {
+            while let Some(&(oldest, _)) = self.observations.front() {
+                if latest.saturating_duration_since(oldest) >= max_window {
+                    self.observations.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+        while self.observations.len() > self.max_observations {
+            self.observations.pop_front();
+        }
+    }
+
+    /// 统计截至 `now`、左开右闭 `(now - window, now]` 的窗口摘要；空窗返回 `None`。
+    pub fn stats_at(&self, now: Instant, window: Duration) -> Option<WindowSummary> {
+        if window.is_zero() {
+            return None;
+        }
+        let mut values: Vec<f64> = self
+            .observations
+            .iter()
+            .filter(|(timestamp, _)| {
+                *timestamp <= now && now.saturating_duration_since(*timestamp) < window
+            })
+            .map(|(_, value)| *value)
+            .collect();
+        if values.is_empty() {
+            return None;
+        }
+        values.sort_by(|left, right| left.total_cmp(right));
+        let count = values.len();
+        let sum: f64 = values.iter().sum();
+        let percentile = |percent: usize| {
+            let rank = (count * percent).div_ceil(100).max(1);
+            values[rank.min(count) - 1]
+        };
+        Some(WindowSummary {
+            label: format!("{}ms", window.as_millis()),
+            window_ms: window.as_millis().min(u64::MAX as u128) as u64,
+            sample_count: count,
+            min: values[0],
+            max: values[count - 1],
+            mean: sum / count as f64,
+            p50: percentile(50),
+            p95: percentile(95),
+            p99: percentile(99),
+        })
+    }
+
+    /// 在同一个 `now` 下输出全部已配置窗口的摘要（保证各窗口同窗、同采样点）。
+    pub fn summaries_at(&self, now: Instant) -> Vec<WindowSummary> {
+        self.windows
+            .iter()
+            .filter_map(|(label, window)| {
+                self.stats_at(now, *window).map(|mut summary| {
+                    summary.label = label.clone();
+                    summary
+                })
+            })
+            .collect()
+    }
+
+    /// 返回所有配置窗口的摘要；空窗口以 `None` 表示（不伪造 0）。
+    pub fn all_windows_at(&self, now: Instant) -> Vec<(String, u64, Option<WindowSummary>)> {
+        self.windows
+            .iter()
+            .map(|(label, window)| {
+                (
+                    label.clone(),
+                    window.as_millis().min(u64::MAX as u128) as u64,
+                    self.stats_at(now, *window).map(|mut summary| {
+                        summary.label = label.clone();
+                        summary
+                    }),
+                )
+            })
+            .collect()
+    }
+}
+
 /// State owned by one sampler. Snapshot readers consume published values.
 pub struct SampleWindow<T> {
     capacity: usize,
@@ -171,5 +423,90 @@ mod tests {
         }
         assert_eq!(window.samples(), &[1, 2]);
         assert!(SampleWindow::<u64>::new(2).samples().is_empty());
+    }
+
+    #[test]
+    fn multi_window_stats_handle_out_of_order_boundary_and_empty_windows() {
+        let start = Instant::now();
+        let mut stats = MultiWindowStats::new();
+        assert!(stats.summaries_at(start).is_empty(), "empty windows yield no summary");
+        assert!(stats.stats_at(start, WINDOW_1S).is_none());
+
+        // 乱序写入：先到 2s，再到 1s，最后 0s；按时间戳有序归位。
+        stats.observe_value(start + Duration::from_secs(2), 20.0);
+        stats.observe_value(start + Duration::from_secs(1), 15.0);
+        stats.observe_value(start, 10.0);
+
+        // 1s 窗口左开右闭 (start+1s, start+2s]：1s 边界样本被排除，只含 2s 的 20。
+        let one_second = stats.stats_at(start + Duration::from_secs(2), WINDOW_1S).unwrap();
+        assert_eq!(one_second.sample_count, 1);
+        assert_eq!(one_second.max, 20.0);
+        assert_eq!(one_second.p50, 20.0);
+
+        // 60s 窗口包含全部 3 个样本，且分位数来自真实排序值。
+        let sixty = stats.stats_at(start + Duration::from_secs(2), WINDOW_60S).unwrap();
+        assert_eq!(sixty.sample_count, 3);
+        assert_eq!((sixty.min, sixty.max), (10.0, 20.0));
+        assert_eq!((sixty.p50, sixty.p95, sixty.p99), (15.0, 20.0, 20.0));
+        assert_eq!(sixty.mean, 15.0);
+
+        // 边界：恰好位于 now-window 的样本不计入。now=start+61s 时 start+1s 正好是边界，
+        // 只剩 start+2s 的样本（start 也在窗口外）。
+        let boundary = stats.stats_at(start + Duration::from_secs(61), WINDOW_60S).unwrap();
+        assert_eq!(boundary.sample_count, 1, "start+1s at exact boundary is excluded");
+        assert_eq!(boundary.min, 20.0);
+        assert_eq!(boundary.max, 20.0);
+
+        // 空窗口：远未来窗口内没有样本 -> None，不伪造 0。
+        assert!(stats.stats_at(start + Duration::from_secs(1_000), WINDOW_1S).is_none());
+        assert!(stats.stats_at(start + Duration::from_secs(1_000), WINDOW_60S).is_none());
+        assert!(stats.stats_at(start + Duration::from_secs(1_000), WINDOW_5MIN).is_none());
+        let labels: Vec<String> = stats
+            .summaries_at(start + Duration::from_secs(2))
+            .into_iter()
+            .map(|summary| summary.label)
+            .collect();
+        assert_eq!(labels, vec!["1s", "60s", "5min"]);
+        assert!(stats.observe_gauge(start + Duration::from_secs(1), f64::NAN).is_none());
+    }
+
+    #[test]
+    fn multi_window_counter_rate_handles_restart_and_out_of_order_samples() {
+        let start = Instant::now();
+        let mut stats = MultiWindowStats::new();
+        assert_eq!(stats.observe_counter(start, 100), None, "first sample is baseline only");
+        assert_eq!(
+            stats.observe_counter(start + Duration::from_secs(1), 110),
+            Some(10.0)
+        );
+        // 乱序计数器采样（时间倒退）被忽略，不改变基线。
+        assert_eq!(stats.observe_counter(start + Duration::from_millis(500), 200), None);
+        assert_eq!(
+            stats.observe_counter(start + Duration::from_secs(2), 130),
+            Some(20.0)
+        );
+
+        // 显式重启边界：旧观测清空，重启后首个采样只建基线。
+        stats.restart(start + Duration::from_secs(3), 0);
+        assert_eq!(stats.epoch(), 1);
+        assert!(stats.is_empty());
+        assert!(stats.summaries_at(start + Duration::from_secs(3)).is_empty());
+        assert_eq!(
+            stats.observe_counter(start + Duration::from_secs(4), 7),
+            Some(7.0),
+            "no cross-restart delta"
+        );
+
+        // 计数器回退（未显式 restart）同样按重启边界处理，不产生负速率或巨大速率。
+        assert_eq!(stats.observe_counter(start + Duration::from_secs(5), 2), None);
+        assert_eq!(stats.epoch(), 2);
+        assert!(stats.is_empty());
+        assert_eq!(
+            stats.observe_counter(start + Duration::from_secs(6), 5),
+            Some(3.0)
+        );
+        let one_second = stats.stats_at(start + Duration::from_secs(6), WINDOW_1S).unwrap();
+        assert_eq!(one_second.max, 3.0);
+        assert_eq!(one_second.sample_count, 1, "old epoch samples were cleared");
     }
 }

@@ -107,10 +107,12 @@ pub struct FileCollectorConfig {
     pub resolve_process_instance: bool,
     /// 停止时等待分发任务排空队列的最长时间（毫秒）。
     pub shutdown_timeout_ms: u64,
-    /// 路径黑名单：命中（忽略大小写）的文件事件在分发层直接丢弃，不进入 pipeline。
+    /// 路径黑名单：命中（忽略大小写）的纯 Open 文件事件在分发层直接丢弃，不进入 pipeline。
     ///
     /// 默认覆盖系统目录、编译产物目录、包管理器缓存目录等高频垃圾路径。
-    /// 匹配语义为「子串包含」：条目写成前后带 `\\` 的目录片段，可命中任意盘符下的该片段。
+    /// 匹配语义为「按卷根与路径组件连续匹配」（见 [`crate::excluded_paths::ExcludedPathMatcher`]）：
+    /// 条目写成目录路径（前后可带 `\\`），必须完整对齐路径组件且位于该目录的后代，
+    /// 不再使用原始子串包含；未知命名空间、含 `..`/ADS 的不确定路径与重解析点一律保留。
     pub excluded_paths: Vec<String>,
     /// Open 事件落库策略：仅落库"聚合摘要"（窗口内同一进程对同一路径重复打开过）的 Open，
     /// 单次孤立 Open 只参与路径关联、不逐条落库。Open 不进任何检测规则，路径关联在解码/
@@ -149,10 +151,12 @@ impl Default for FileCollectorConfig {
 
 /// 默认路径黑名单：系统目录、编译产物、包管理器缓存、应用运行时缓存。
 ///
-/// 匹配语义为**子串包含**（忽略大小写），因此条目写成「前后带反斜杠的目录片段」，
-/// 可命中任意盘符/用户目录下的该片段（如 `\target\release\` 命中
-/// `D:\AEGIRN\backend\target\release\...`）。这些路径是公认的高频噪声源，
-/// 与终端安全检测无关，源头过滤可显著降低采集与存储压力。
+/// 匹配语义为**按卷根与路径组件匹配**（忽略大小写，见
+/// [`crate::excluded_paths::ExcludedPathMatcher`]）：带盘符的条目只命中该卷，
+/// 以 `\\` 开头的条目可命中任意盘符/UNC 共享根下的同名完整目录组件，
+/// 且必须位于该目录的后代（如 `\target\release\` 命中
+/// `D:\AEGIRN\backend\target\release\...`，但不命中 `target\release-old\...` 或含 `..` 的穿越路径）。
+/// 这些路径是公认的高频噪声源，与终端安全检测无关，源头过滤可显著降低采集与存储压力。
 fn default_excluded_paths() -> Vec<String> {
     vec![
         "c:\\windows\\system32\\".to_string(),

@@ -127,6 +127,19 @@ impl BehaviorStage {
         self.correlator.config()
     }
 
+    /// 估算阶段保留状态字节数（关联引擎全量状态 + 暂存告警及其负载），
+    /// 不含聚合器（其本身有独立配置上限）。用于 F5 全局内存上界与并发峰值计量。
+    pub fn retained_state_bytes(&self) -> usize {
+        let pending_payload: usize = self
+            .pending
+            .iter()
+            .map(|alert| alert.payload.to_string().len())
+            .sum();
+        self.correlator.retained_bytes()
+            + self.pending.capacity() * std::mem::size_of::<UnifiedEvent>()
+            + pending_payload
+    }
+
     pub fn metrics(&self) -> BehaviorStageMetrics {
         let stats = self.correlator.stats();
         BehaviorStageMetrics {
@@ -628,5 +641,259 @@ mod tests {
         assert!(notice.detail().contains("behavior"));
         assert!(stage.take_drop_notice().is_none());
         assert!(stage.metrics().alerts_dropped > 0);
+    }
+
+    // ---- F5：全局上限、PID 复用、异常退出、并发与多进程实测 ----
+
+    fn f5_tight_behavior_config() -> BehaviorConfig {
+        BehaviorConfig {
+            max_subjects: 8,
+            max_observations_per_subject: 8,
+            max_dedup_entries: 64,
+            max_scan_per_observation: 8,
+            ..BehaviorConfig::default()
+        }
+    }
+
+    #[cfg(windows)]
+    fn f5_peak_working_set_bytes() -> Option<u64> {
+        use windows_sys::Win32::System::ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        unsafe {
+            let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            if GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut counters,
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ) == 0
+            {
+                return None;
+            }
+            Some(counters.PeakWorkingSetSize as u64)
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn f5_peak_working_set_bytes() -> Option<u64> {
+        None
+    }
+
+    struct F5Report {
+        retained: usize,
+        subjects: u64,
+        alerts: usize,
+        peak: Option<u64>,
+    }
+
+    fn f5_run_bounded_workload(instances: usize) -> F5Report {
+        let mut stage = BehaviorStage::with_aggregation(
+            f5_tight_behavior_config(),
+            16,
+            AlertAggregationConfig::default(),
+        );
+        let long_path = format!("C:\\{}", "x".repeat(8_000));
+        let long_remote = format!("{}203.0.113.7", "9".repeat(2_000));
+        let answers: Vec<String> = (0..300)
+            .map(|index| format!("{}-{index}", "5".repeat(120)))
+            .collect();
+        let mut alerts = 0usize;
+        for index in 0..instances {
+            let instance = InstanceId::new();
+            let base_sec = (index as i64 % 100) * 20;
+            for step in 0..10i64 {
+                let at = t(base_sec + step);
+                alerts += stage.scan(&[file_event(instance, at, &long_path)], 16).len();
+                if step % 3 == 0 {
+                    alerts += stage
+                        .scan(&[network_event(instance, at, &long_remote)], 16)
+                        .len();
+                }
+                if step == 4 {
+                    let dns = event(
+                        Some(instance),
+                        EventType::Dns,
+                        at,
+                        json!({
+                            "query_name": long_path.as_str(), "query_type": "A",
+                            "answer_ips": answers.as_slice(), "response_code": 0, "duration_ms": 1,
+                            "query_status": "success", "completeness": [], "pid": 4242
+                        }),
+                    );
+                    alerts += stage.scan(&[dns], 16).len();
+                }
+            }
+            // 异常退出事件不进入行为关联，也不得放大状态。
+            let exit = event(
+                Some(instance),
+                EventType::Process,
+                t(base_sec + 20),
+                json!({
+                    "action": "exit", "pid": 4321, "parent_pid": 1000,
+                    "image_path": long_path.as_str(), "command_line": null,
+                    "user_name": null, "signature_status": 0, "signer": null,
+                    "sha256": null, "process_name": "beh.exe", "completeness": [],
+                    "exit_status": 1
+                }),
+            );
+            alerts += stage.scan(&[exit], 16).len();
+        }
+        let metrics = stage.metrics();
+        F5Report {
+            retained: stage.retained_state_bytes(),
+            subjects: metrics.active_subjects,
+            alerts,
+            peak: f5_peak_working_set_bytes(),
+        }
+    }
+
+    /// F5：多实例 + 超长字段 + PID 复用 + 淘汰后的全局状态上限（不是单容器有界）。
+    #[test]
+    fn f5_global_state_bounded_with_pid_reuse_and_oversized_fields() {
+        let report = f5_run_bounded_workload(64);
+        assert!(report.subjects <= 8, "active subjects must be capped");
+        let limit = 2 * 1024 * 1024;
+        assert!(
+            report.retained <= limit,
+            "global stage retained state {} > {}",
+            report.retained,
+            limit
+        );
+        let mut stage = BehaviorStage::with_aggregation(
+            f5_tight_behavior_config(),
+            16,
+            AlertAggregationConfig::default(),
+        );
+        let long_path = format!("C:\\{}", "x".repeat(20_000));
+        for index in 0..64i64 {
+            let instance = InstanceId::new();
+            for step in 0..12i64 {
+                stage.scan(
+                    &[file_event(instance, t(index * 20 + step), &long_path)],
+                    16,
+                );
+            }
+        }
+        let metrics = stage.metrics();
+        assert!(metrics.active_subjects <= 8);
+        assert!(metrics.subjects_evicted >= 56, "eviction count must advance");
+        assert!(metrics.observations_dropped > 0, "per-subject cap must evict");
+        assert!(stage.retained_state_bytes() <= limit);
+    }
+
+    /// F5：PID 复用但 InstanceId 不同的两个进程不得跨实例成链/告警。
+    #[test]
+    fn f5_pid_reuse_across_instance_ids_does_not_cross_alert() {
+        let instance_a = InstanceId::new();
+        let instance_b = InstanceId::new();
+        let mut stage = BehaviorStage::new(BehaviorConfig::default(), 16);
+        assert!(stage
+            .scan(&[file_event(instance_a, t(0), "C:\\a.exe")], 16)
+            .is_empty());
+        let alerts = stage.scan(&[network_event(instance_b, t(5), "203.0.113.7")], 16);
+        assert!(alerts.is_empty(), "相同 PID 不得跨进程实例关联");
+        assert_eq!(stage.metrics().active_subjects, 2);
+    }
+
+    /// F5：固定 4 线程并发处理固定规模事件，聚合状态总量仍受全局上限约束。
+    #[test]
+    fn f5_concurrent_stages_state_total_is_bounded() {
+        const THREADS: usize = 4;
+        const INSTANCES_PER_THREAD: usize = 120;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| std::thread::spawn(move || f5_run_bounded_workload(INSTANCES_PER_THREAD)))
+            .collect();
+        let mut total_retained = 0usize;
+        for handle in handles {
+            let report = handle.join().expect("worker thread panicked");
+            assert!(report.subjects <= 8);
+            assert!(report.retained <= 2 * 1024 * 1024);
+            total_retained += report.retained;
+        }
+        assert!(total_retained <= THREADS * 2 * 1024 * 1024);
+    }
+
+    /// F5 多进程 worker：仅在父测试注入环境变量时执行有界负载并输出实测报告。
+    #[test]
+    fn f5_multiprocess_worker_emits_bounded_memory_report() {
+        if std::env::var("AEGIRN_F5_WORKER").as_deref() != Ok("1") {
+            return;
+        }
+        let report = f5_run_bounded_workload(300);
+        println!(
+            "F5_WORKER_REPORT retained={} subjects={} alerts={} peak={}",
+            report.retained,
+            report.subjects,
+            report.alerts,
+            report.peak.unwrap_or(0)
+        );
+    }
+
+    /// F5 多进程：固定 3 个真实 OS 子进程并行运行负载，统计各自真实峰值工作集
+    /// 与保留状态字节，验证跨进程规模下每进程仍有界（非单容器/单进程假证明）。
+    #[test]
+    fn f5_multiprocess_peak_memory_and_state_are_bounded() {
+        const PROCESSES: usize = 3;
+        let exe = std::env::current_exe().expect("current_exe");
+        let worker =
+            "behavior_stage::tests::f5_multiprocess_worker_emits_bounded_memory_report";
+        let mut children = Vec::new();
+        for _ in 0..PROCESSES {
+            let child = std::process::Command::new(&exe)
+                .args(["--exact", worker, "--nocapture", "--test-threads=1"])
+                .env("AEGIRN_F5_WORKER", "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn f5 worker process");
+            children.push(child);
+        }
+        let mut total_retained = 0usize;
+        for child in children {
+            let output = child.wait_with_output().expect("wait f5 worker");
+            assert!(
+                output.status.success(),
+                "worker failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let line = stdout
+                .lines()
+                .find(|line| line.contains("F5_WORKER_REPORT "))
+                .unwrap_or_else(|| panic!("missing worker report in stdout: {stdout}"));
+            let report_part = line
+                .split_once("F5_WORKER_REPORT ")
+                .map(|(_, rest)| rest)
+                .unwrap_or("");
+            let mut retained = None;
+            let mut subjects = None;
+            let mut peak = None;
+            for field in report_part.split_whitespace() {
+                let Some((key, value)) = field.split_once('=') else {
+                    continue;
+                };
+                match key {
+                    "retained" => retained = value.parse::<usize>().ok(),
+                    "subjects" => subjects = value.parse::<u64>().ok(),
+                    "peak" => peak = value.parse::<u64>().ok(),
+                    _ => {}
+                }
+            }
+            let retained = retained.expect("retained field");
+            assert!(retained <= 2 * 1024 * 1024, "retained={retained}");
+            let subjects = subjects.expect("subjects field");
+            assert!(subjects <= 8, "subjects={subjects}");
+            if let Some(peak) = peak {
+                assert!(peak > 0, "peak working set must be measured");
+                assert!(
+                    peak <= 512 * 1024 * 1024,
+                    "child peak working set {peak} exceeds 512 MiB"
+                );
+            }
+            total_retained += retained;
+        }
+        assert!(total_retained <= PROCESSES * 2 * 1024 * 1024);
     }
 }

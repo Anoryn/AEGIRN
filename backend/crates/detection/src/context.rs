@@ -172,6 +172,45 @@ impl DetectionContext {
         metrics
     }
 
+    /// 估算当前保留状态占用的结构体 + 堆缓冲字节数，覆盖**所有**主体窗口、
+    /// 父子/实例索引与去重环（用于全局上限测试，而非单个容器有界）。
+    /// 不含规则实现持有的临时分配与分配器元数据。
+    pub fn retained_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        bytes += self.windows.capacity()
+            * (std::mem::size_of::<SubjectKey>() + std::mem::size_of::<SubjectWindow>() + 1);
+        for window in self.windows.values() {
+            bytes += window.events.capacity() * std::mem::size_of::<Observation>();
+            bytes += window.process_events.capacity() * std::mem::size_of::<ProcessObservation>();
+            for observation in &window.process_events {
+                bytes += observation.image_path.as_ref().map_or(0, |s| s.capacity());
+            }
+            bytes += window.strings.capacity() * std::mem::size_of::<(u64, String)>();
+            for (_, text) in &window.strings {
+                bytes += text.capacity();
+            }
+        }
+        bytes += self.parent_children.capacity()
+            * (std::mem::size_of::<InstanceId>()
+                + std::mem::size_of::<(u64, VecDeque<ChildActivity>)>()
+                + 1);
+        for (_, (_, activities)) in &self.parent_children {
+            bytes += activities.capacity() * std::mem::size_of::<ChildActivity>();
+        }
+        bytes += self.instance_starts.capacity()
+            * (std::mem::size_of::<InstanceId>()
+                + std::mem::size_of::<(u64, ProcessObservation)>()
+                + 1);
+        for (_, (_, observation)) in &self.instance_starts {
+            bytes += observation.image_path.as_ref().map_or(0, |s| s.capacity());
+        }
+        bytes += self.seen.capacity() * std::mem::size_of::<String>();
+        for key in &self.seen {
+            bytes += key.capacity();
+        }
+        bytes
+    }
+
     /// 观测当前事件（若有界条件不满足则跳过），随后执行适用规则并去重。
     /// 顺序无关：窗口按 `event_time` 排序后交给规则评估。
     pub fn observe_and_evaluate(&mut self, event: &UnifiedEvent) -> Vec<RuleHit> {
@@ -361,7 +400,9 @@ impl DetectionContext {
     fn index_process_activity(&mut self, observation: &ProcessObservation) {
         let seq = self.seq;
         if observation.kind == ProcessObservationKind::Start {
-            if self.instance_starts.len() >= Thresholds::PROC_MAX_INDEXED_PARENTS {
+            if self.instance_starts.len() >= Thresholds::PROC_MAX_INDEXED_PARENTS
+                && !self.instance_starts.contains_key(&observation.instance_id)
+            {
                 if let Some(victim) = self
                     .instance_starts
                     .iter()
@@ -542,15 +583,18 @@ fn normalize_ip(text: &str) -> String {
     text.trim().to_string()
 }
 
+/// 按 UTF-8 **字节**上限截断（不切断多字节字符），保证每条缓存字符串的
+/// 实际字节数不超过 `MAX_STORED_STRING_BYTES`（而非按字符数放大 4 倍）。
 fn clipped(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(thresholds::MAX_STORED_STRING_BYTES));
-    for (index, ch) in text.chars().enumerate() {
-        if index >= thresholds::MAX_STORED_STRING_BYTES {
-            break;
-        }
-        out.push(ch);
+    let max_bytes = thresholds::MAX_STORED_STRING_BYTES;
+    if text.len() <= max_bytes {
+        return text.to_string();
     }
-    out
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 /// 构造进程行为观测：Start/Exit 各一条；Start 且有父实例时追加 ParentChild 一条。
@@ -693,5 +737,362 @@ fn dns_status(status: &str) -> u8 {
         "failure" => Thresholds::DNS_STATUS_FAILURE,
         "timeout" => Thresholds::DNS_STATUS_TIMEOUT,
         _ => Thresholds::DNS_STATUS_UNKNOWN,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+    use serde_json::json;
+
+    fn base() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    fn net_event(
+        device: DeviceId,
+        instance: InstanceId,
+        at: DateTime<Utc>,
+        remote: &str,
+    ) -> UnifiedEvent {
+        let mut event = UnifiedEvent::new(
+            device,
+            EventType::Network,
+            at,
+            "f5-test",
+            aegirn_event_model::Severity::Info,
+            json!({
+                "protocol": "tcp",
+                "local_addr": "10.0.0.1",
+                "local_port": 51000,
+                "remote_addr": remote,
+                "remote_port": 443,
+                "direction": "outbound",
+                "bytes_sent": 1,
+                "bytes_recv": 2,
+                "state": "connect",
+                "completeness": []
+            }),
+        );
+        event.process_instance_id = Some(instance);
+        event
+    }
+
+    fn dns_event(
+        device: DeviceId,
+        instance: InstanceId,
+        at: DateTime<Utc>,
+        query: &str,
+        answers: &[String],
+    ) -> UnifiedEvent {
+        let mut event = UnifiedEvent::new(
+            device,
+            EventType::Dns,
+            at,
+            "f5-test",
+            aegirn_event_model::Severity::Info,
+            json!({
+                "query_name": query,
+                "query_type": "A",
+                "answer_ips": answers,
+                "response_code": 0,
+                "duration_ms": 1,
+                "query_status": "success",
+                "completeness": []
+            }),
+        );
+        event.process_instance_id = Some(instance);
+        event
+    }
+
+    fn process_event(
+        device: DeviceId,
+        instance: InstanceId,
+        parent: Option<InstanceId>,
+        action: ProcessAction,
+        at: DateTime<Utc>,
+        image_path: &str,
+        exit_status: Option<i64>,
+    ) -> UnifiedEvent {
+        let mut event = UnifiedEvent::new(
+            device,
+            EventType::Process,
+            at,
+            "f5-test",
+            aegirn_event_model::Severity::Info,
+            json!({
+                "action": match action {
+                    ProcessAction::Start => "start",
+                    ProcessAction::Exit => "exit",
+                },
+                "pid": 4321,
+                "parent_pid": 1000,
+                "image_path": image_path,
+                "command_line": null,
+                "user_name": null,
+                "signature_status": 0,
+                "signer": null,
+                "sha256": null,
+                "process_name": "f5.exe",
+                "user_sid": null,
+                "session_id": null,
+                "exit_status": exit_status,
+                "completeness": []
+            }),
+        );
+        event.process_instance_id = Some(instance);
+        event.parent_instance_id = parent;
+        event
+    }
+
+    /// F5：全局（多主体 × 多容器）内存/状态上限 + 多字节字符串按字节截断，
+    /// 持续超量输入后 retained_bytes 不随运行时间线性增长。
+    #[test]
+    fn f5_global_state_bounded_and_strings_clipped_by_bytes() {
+        let cfg = DetectorConfig {
+            max_subjects: 8,
+            window_events: 16,
+            window_secs: 600,
+            max_rules_per_event: 1,
+        };
+        let mut ctx = DetectionContext::with_rules(cfg, Vec::new());
+        let device = DeviceId::new();
+        let big = "路".repeat(1024); // 3072 字节，远超 96 字节上限
+
+        for subject in 0..48usize {
+            let instance = InstanceId::new();
+            for step in 0..24i64 {
+                let at = base() + TimeDelta::seconds(step + subject as i64 * 30);
+                match step % 4 {
+                    0 => {
+                        let remote = format!("{big}-{subject}-{step}");
+                        ctx.observe_and_evaluate(&net_event(device, instance, at, &remote));
+                    }
+                    1 => {
+                        let domain = format!("{big}-{subject}-{step}.example");
+                        let answers = vec![format!("{big}a"), format!("{big}b")];
+                        ctx.observe_and_evaluate(&dns_event(
+                            device, instance, at, &domain, &answers,
+                        ));
+                    }
+                    2 => {
+                        let path = format!("C:\\{big}\\{subject}-{step}.exe");
+                        ctx.observe_and_evaluate(&process_event(
+                            device,
+                            instance,
+                            None,
+                            ProcessAction::Start,
+                            at,
+                            &path,
+                            None,
+                        ));
+                    }
+                    _ => {
+                        let path = format!("C:\\{big}\\{subject}-{step}.exe");
+                        ctx.observe_and_evaluate(&process_event(
+                            device,
+                            instance,
+                            None,
+                            ProcessAction::Exit,
+                            at,
+                            &path,
+                            Some(1),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let metrics = ctx.metrics();
+        assert!(metrics.subjects_tracked <= 8, "global subjects cap");
+        assert!(metrics.subjects_evicted >= 40, "old subjects must be evicted");
+        assert!(metrics.observations_dropped > 0);
+
+        assert_eq!(ctx.windows.len(), 8);
+        for window in ctx.windows.values() {
+            assert!(window.events.len() <= 16);
+            assert!(window.process_events.len() <= 16);
+            assert!(window.strings.len() <= thresholds::MAX_STORED_STRINGS_PER_SUBJECT);
+            for (_, text) in &window.strings {
+                assert!(
+                    text.len() <= thresholds::MAX_STORED_STRING_BYTES,
+                    "stored string must be clipped by bytes, got {} bytes",
+                    text.len()
+                );
+                assert!(text.capacity() <= thresholds::MAX_STORED_STRING_BYTES);
+            }
+            for observation in &window.process_events {
+                if let Some(path) = &observation.image_path {
+                    assert!(path.len() <= thresholds::MAX_STORED_STRING_BYTES);
+                }
+            }
+        }
+        assert!(ctx.parent_children.len() <= Thresholds::PROC_MAX_INDEXED_PARENTS);
+        assert!(ctx.instance_starts.len() <= Thresholds::PROC_MAX_INDEXED_PARENTS);
+        for (_, (_, activities)) in &ctx.parent_children {
+            assert!(activities.len() <= Thresholds::PROC_MAX_CHILDREN_PER_PARENT);
+        }
+        assert!(ctx.seen.len() <= thresholds::MAX_SEEN_DEDUP);
+
+        let limit = 2 * 1024 * 1024;
+        let saturated = ctx.retained_bytes();
+        assert!(saturated <= limit, "global retained bytes {saturated} > {limit}");
+
+        // 继续压入固定规模新主体，验证淘汰后全局占用不线性增长。
+        for subject in 48..96usize {
+            let instance = InstanceId::new();
+            for step in 0..12i64 {
+                let at = base() + TimeDelta::seconds(step + subject as i64 * 30);
+                let remote = format!("{big}-{subject}-{step}");
+                ctx.observe_and_evaluate(&net_event(device, instance, at, &remote));
+            }
+        }
+        assert!(ctx.windows.len() <= 8);
+        let after = ctx.retained_bytes();
+        assert!(
+            after <= limit,
+            "retained bytes must stay globally bounded after eviction, got {after}"
+        );
+        assert!(
+            after <= saturated + 256 * 1024,
+            "state grew beyond bounded steady-state: {saturated} -> {after}"
+        );
+    }
+
+    /// F5：PID 复用 + 淘汰 + 异常退出下，每父实例 256 环与全局实例索引仍有界且互不串扰。
+    #[test]
+    fn f5_pid_reuse_eviction_and_abnormal_exit_rings_are_bounded() {
+        let cfg = DetectorConfig {
+            max_subjects: 4,
+            window_events: 8,
+            window_secs: 3600,
+            max_rules_per_event: 1,
+        };
+        let mut ctx = DetectionContext::with_rules(cfg, Vec::new());
+        let device = DeviceId::new();
+        let path = "C:\\Windows\\System32\\f5.exe";
+
+        let mut parents = Vec::new();
+        let mut created_children: HashMap<InstanceId, Vec<InstanceId>> = HashMap::new();
+        let mut tick = 0i64;
+        for _ in 0..4 {
+            let parent = InstanceId::new();
+            parents.push(parent);
+            ctx.observe_and_evaluate(&process_event(
+                device,
+                parent,
+                None,
+                ProcessAction::Start,
+                base(),
+                path,
+                None,
+            ));
+            let mut children = Vec::new();
+            for _ in 0..(Thresholds::PROC_MAX_CHILDREN_PER_PARENT + 40) {
+                let child = InstanceId::new();
+                children.push(child);
+                tick += 1;
+                let at = base() + TimeDelta::milliseconds(tick);
+                ctx.observe_and_evaluate(&process_event(
+                    device,
+                    child,
+                    Some(parent),
+                    ProcessAction::Start,
+                    at,
+                    path,
+                    None,
+                ));
+                ctx.observe_and_evaluate(&process_event(
+                    device,
+                    child,
+                    Some(parent),
+                    ProcessAction::Exit,
+                    at,
+                    path,
+                    Some(1),
+                ));
+            }
+            created_children.insert(parent, children);
+        }
+
+        assert!(ctx.windows.len() <= 4);
+        assert_eq!(ctx.parent_children.len(), 4, "all parents indexed independently");
+        for (_, (_, activities)) in &ctx.parent_children {
+            assert!(activities.len() <= Thresholds::PROC_MAX_CHILDREN_PER_PARENT);
+        }
+        let at = base() + TimeDelta::milliseconds(tick + 10);
+        for parent in &parents {
+            let activities = ctx.child_activities(*parent, at, Thresholds::PROC_MAX_CHILDREN_PER_PARENT as u64 * 10);
+            assert!(activities.len() <= Thresholds::PROC_MAX_CHILDREN_PER_PARENT);
+            assert!(!activities.is_empty());
+            let known = &created_children[parent];
+            for activity in &activities {
+                // 同一 PID 被大量复用，但子活动严格按 parent InstanceId 隔离。
+                assert!(known.contains(&activity.child_instance));
+                match activity.kind {
+                    ProcessObservationKind::Exit => {
+                        assert_eq!(activity.abnormal_exit, Some(true), "异常退出码必须保留");
+                    }
+                    _ => assert_eq!(activity.abnormal_exit, None, "非退出不得伪造异常"),
+                }
+            }
+        }
+
+        // 大量 Start 推高实例索引，验证全局 4096 上限与最旧淘汰。
+        let mut first_instance = None;
+        let mut last_instance = InstanceId::new();
+        let start_tick = tick;
+        for index in 0..(Thresholds::PROC_MAX_INDEXED_PARENTS + 64) {
+            let instance = InstanceId::new();
+            if index == 0 {
+                first_instance = Some(instance);
+            }
+            last_instance = instance;
+            let at = base() + TimeDelta::milliseconds(start_tick + index as i64);
+            ctx.observe_and_evaluate(&process_event(
+                device,
+                instance,
+                None,
+                ProcessAction::Start,
+                at,
+                path,
+                None,
+            ));
+        }
+        assert!(ctx.instance_starts.len() <= Thresholds::PROC_MAX_INDEXED_PARENTS);
+        assert_eq!(ctx.instance_starts.len(), Thresholds::PROC_MAX_INDEXED_PARENTS);
+        let at_end = base() + TimeDelta::milliseconds(start_tick + 5_000);
+        assert!(
+            ctx.process_start_for_instance(first_instance.unwrap(), at_end, 86_400)
+                .is_none(),
+            "oldest instance start must be evicted"
+        );
+        assert!(
+            ctx.process_start_for_instance(last_instance, at_end, 86_400)
+                .is_some(),
+            "latest instance start must remain indexed"
+        );
+        let limit = 8 * 1024 * 1024;
+        assert!(
+            ctx.retained_bytes() <= limit,
+            "retained bytes exceeded global bound: {}",
+            ctx.retained_bytes()
+        );
+    }
+
+    #[test]
+    fn f5_clipped_keeps_utf8_boundary_and_byte_cap() {
+        let text = "a".repeat(95) + "路";
+        let clipped_text = clipped(&text);
+        assert!(clipped_text.len() <= thresholds::MAX_STORED_STRING_BYTES);
+        assert!(clipped_text.is_char_boundary(clipped_text.len()));
+        assert_eq!(clipped_text, "a".repeat(95));
+
+        let ascii = "b".repeat(200);
+        assert_eq!(
+            clipped(&ascii).len(),
+            thresholds::MAX_STORED_STRING_BYTES
+        );
     }
 }

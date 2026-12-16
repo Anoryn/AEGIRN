@@ -52,6 +52,7 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ("GET", "/api/v1/metrics") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/maintenance/retention/status") => Some(Permission::ReadHealth),
         ("POST", "/api/v1/maintenance/retention/run") => Some(Permission::DeleteData),
+        ("DELETE", "/api/v1/risk-events/{event_id}") => Some(Permission::DeleteData),
         ("GET", "/api/v1/pipeline/status" | "/api/v1/pipeline/metrics") => {
             Some(Permission::ReadHealth)
         }
@@ -111,7 +112,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/risk-events/stats", get(crate::monitoring_queries::risk_stats))
         .route(
             "/api/v1/risk-events/{event_id}",
-            get(crate::risk_events::detail),
+            get(crate::risk_events::detail).delete(crate::risk_events::delete_alert),
         )
         .route(
             "/api/v1/risk-events/{event_id}/evidence",
@@ -604,6 +605,10 @@ mod tests {
                 persistence: None,
                 capacity: None,
                 evidence_pins: None,
+                rate_windows: None,
+                tier_breakdown: None,
+                storage: None,
+                wal_quota: None,
             };
             let mut health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
             health.status = status;
@@ -711,6 +716,10 @@ mod tests {
             persistence: None,
             capacity: None,
             evidence_pins: None,
+            rate_windows: None,
+            tier_breakdown: None,
+            storage: None,
+            wal_quota: None,
         };
         let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
         let (sender, receiver) = tokio::sync::watch::channel(Some(Arc::new(MonitoringSnapshot {

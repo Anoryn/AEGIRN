@@ -231,6 +231,15 @@ pub fn encode_event_record(
     WalRecord::event(sequence, event_id, payload).encode_exact(max_payload)
 }
 
+/// 单条事件在应用 WAL 中的实际编码字节数（记录头 + 编码载荷，不含段头/ACK）。
+/// 用于按事件类别统计真实编码字节，而不是按行数占比估算字节占比。
+pub fn encoded_event_record_len(
+    event: &aegirn_event_model::UnifiedEvent,
+    max_payload: u32,
+) -> Result<u64, WalError> {
+    encode_event_record(event, 0, max_payload).map(|encoded| encoded.len() as u64)
+}
+
 /// 编码便捷函数：Ack 记录。
 pub fn encode_ack_record(
     acked_sequence: u64,

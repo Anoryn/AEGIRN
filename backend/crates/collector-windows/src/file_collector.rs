@@ -21,9 +21,10 @@ use tracing::{debug, error, info, warn};
 use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
 use aegirn_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
 use aegirn_collector_core::{
-    channel, FileAlert, FileAlertKind, FileCollectorConfig, FileCollectorMetrics, FileEventBridge,
-    FileEventKind, FileOpenSummary, FilePathCache, FileSignal, InstanceTracker, PathSource, ProcessAttribution,
-    RawFileEvent, ResolvedFileEvent, ResolvedFileEventSink, SubmitOutcome,
+    channel, ExcludedPathMatcher, FileAlert, FileAlertKind, FileCollectorConfig,
+    FileCollectorMetrics, FileEventBridge, FileEventKind, FileOpenSummary, FilePathCache,
+    FileSignal, InstanceTracker, PathSource, ProcessAttribution, RawFileEvent, ResolvedFileEvent,
+    ResolvedFileEventSink, SubmitOutcome, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
 use crate::constants::{FILE_KEYWORDS_DEFAULT, FILE_KEYWORDS_IO, KERNEL_FILE_PROVIDER};
@@ -693,21 +694,16 @@ impl Module for WindowsFileCollector {
 
 /// 只有明确的纯 Open 业务输出才允许按路径黑名单抑制；Write/Rename 等
 /// 操作及对象→路径关联源必须继续进入下游，避免丢弃证据或破坏后续关联。
+///
+/// 判定委托给 [`ExcludedPathMatcher`]：按卷根/路径组件边界匹配（非子串包含），
+/// 未知命名空间、含 `..`/ADS 的不确定路径与重解析点目标一律保留。
 fn should_filter_excluded_path(
     kind: FileEventKind,
     path: Option<&str>,
-    excluded_lower: &[String],
+    matcher: &ExcludedPathMatcher,
+    reparse_point: bool,
 ) -> bool {
-    if kind != FileEventKind::Open {
-        return false;
-    }
-    let Some(path) = path else {
-        return false;
-    };
-    let path_lower = path.to_lowercase();
-    excluded_lower
-        .iter()
-        .any(|frag| path_lower.contains(frag.as_str()))
+    matcher.should_filter(kind, path, reparse_point)
 }
 
 /// 分发循环：按到达顺序完成路径关联与进程归因，再交给下游。
@@ -724,8 +720,15 @@ async fn dispatch_loop(
     excluded_paths: Vec<String>,
     persist_open_summary_only: bool,
 ) {
-    // 路径黑名单：统一转小写，子串匹配时忽略大小写。
-    let excluded_lower: Vec<String> = excluded_paths.iter().map(|p| p.to_lowercase()).collect();
+    // 路径黑名单：按卷根与完整路径组件解析，仅在纯 Open 时抑制（不再做子串包含）。
+    let exclusion = ExcludedPathMatcher::new(&excluded_paths);
+    if exclusion.invalid_entries() > 0 {
+        warn!(
+            invalid_entries = exclusion.invalid_entries(),
+            valid_rules = exclusion.rule_count(),
+            "ignored malformed excluded_paths entries; matching events are retained"
+        );
+    }
     // 背压丢弃日志节流：高负载下每个丢弃事件一条 WARN 会在数分钟内写出数百 MB 日志。
     // 首条立即记录，之后每 10 秒汇总一次累计计数，保留可观测性同时避免日志爆炸。
     let mut drop_log_count: u64 = 0;
@@ -787,9 +790,18 @@ async fn dispatch_loop(
         }
 
         // 路径黑名单过滤：命中即丢弃，不进入 pipeline。
-        // 采用「子串包含」而非「开头匹配」：Windows 路径均带盘符前缀（如 D:\...\target\release\...），
-        // 若用 starts_with，则 "\target\release\" 这类中段目录规则永远无法命中，黑名单形同虚设。
-        if should_filter_excluded_path(resolved.kind, resolved.path.as_deref(), &excluded_lower) {
+        // 匹配按卷根与完整路径组件对齐（支持盘符/UNC/`\\?\`/正斜杠，忽略大小写）；
+        // 含 `..`/ADS 的不确定路径、未知命名空间以及重解析点对象一律保留。
+        let reparse_point = resolved
+            .raw
+            .create_attributes
+            .is_some_and(|attributes| attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0);
+        if should_filter_excluded_path(
+            resolved.kind,
+            resolved.path.as_deref(),
+            &exclusion,
+            reparse_point,
+        ) {
             FileCollectorMetrics::inc(&metrics.path_filtered);
             continue;
         }
@@ -1540,28 +1552,160 @@ mod tests {
 
     #[test]
     fn excluded_path_filter_only_suppresses_pure_open() {
-        let excluded = vec!["\\target\\release\\".to_string()];
+        let matcher = ExcludedPathMatcher::new(&[r"\target\release\".to_string()]);
         assert!(should_filter_excluded_path(
             FileEventKind::Open,
             Some("D:\\proj\\target\\release\\app.exe"),
-            &excluded
+            &matcher,
+            false
+        ));
+        // 子串误匹配/路径穿越/大小写与扩展前缀边界。
+        assert!(!should_filter_excluded_path(
+            FileEventKind::Open,
+            Some("D:\\proj\\target\\release-old\\app.exe"),
+            &matcher,
+            false
+        ));
+        assert!(!should_filter_excluded_path(
+            FileEventKind::Open,
+            Some("D:\\proj\\target\\release\\..\\secret\\a.txt"),
+            &matcher,
+            false
+        ));
+        assert!(should_filter_excluded_path(
+            FileEventKind::Open,
+            Some("D:/PROJ/Target/Release/app.exe"),
+            &matcher,
+            false
+        ));
+        assert!(should_filter_excluded_path(
+            FileEventKind::Open,
+            Some("\\\\?\\D:\\proj\\target\\release\\app.exe"),
+            &matcher,
+            false
+        ));
+        // 重解析点目标未知：保留。
+        assert!(!should_filter_excluded_path(
+            FileEventKind::Open,
+            Some("D:\\proj\\target\\release\\app.exe"),
+            &matcher,
+            true
         ));
         assert!(!should_filter_excluded_path(
             FileEventKind::Write,
             Some("D:\\proj\\target\\release\\app.exe"),
-            &excluded
+            &matcher,
+            false
         ));
         assert!(!should_filter_excluded_path(
             FileEventKind::Rename,
             Some("D:\\proj\\target\\release\\app.exe"),
-            &excluded
+            &matcher,
+            false
         ));
         assert!(!should_filter_excluded_path(
             FileEventKind::Create,
             Some("D:\\proj\\target\\release\\app.exe"),
-            &excluded
+            &matcher,
+            false
         ));
-        assert!(!should_filter_excluded_path(FileEventKind::Open, None, &excluded));
+        assert!(!should_filter_excluded_path(FileEventKind::Open, None, &matcher, false));
+    }
+
+    /// 分发层边界：排除目录下的纯 Open 被抑制，但同目录的 Create/Rename/Delete
+    /// 仍进入下游；Open 的路径关联（对象映射）在过滤前完成，不破坏后续事件。
+    #[tokio::test]
+    async fn dispatcher_filter_keeps_non_open_and_path_association_for_excluded_tree() {
+        let (bridge, receiver) = channel::<FileSignal>(32);
+        let cache = Arc::new(Mutex::new(FilePathCache::new(64, 120)));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let alerts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(CountingSink {
+            accepted: Arc::new(AtomicUsize::new(0)),
+            paths: paths.clone(),
+            alerts,
+        });
+        let metrics = Arc::new(FileCollectorMetrics::default());
+        let handle = tokio::spawn(dispatch_loop(
+            receiver,
+            cache.clone(),
+            Arc::new(Mutex::new(WriteTracker::new())),
+            Arc::new(HashBlacklist::default()),
+            None,
+            sink.clone(),
+            metrics.clone(),
+            vec![r"\target\release\".to_string()],
+            false,
+        ));
+
+        // 1) 排除目录内的纯 Open：抑制，且计数 path_filtered。
+        assert_eq!(
+            bridge.try_offer(FileSignal::Event(raw(
+                FileEventKind::Open,
+                10,
+                Some(r"D:\proj\target\release\app.exe")
+            ))),
+            aegirn_collector_core::BridgeOffer::Accepted
+        );
+        // 2) 同一路径字面量但不是完整组件：保留。
+        assert_eq!(
+            bridge.try_offer(FileSignal::Event(raw(
+                FileEventKind::Open,
+                11,
+                Some(r"D:\proj\target\release-old\app.exe")
+            ))),
+            aegirn_collector_core::BridgeOffer::Accepted
+        );
+        // 3) 重解析点（FILE_ATTRIBUTE_REPARSE_POINT）：即使路径命中排除目录也保留。
+        let mut reparse = raw(
+            FileEventKind::Open,
+            12,
+            Some(r"D:\proj\target\release\link.exe"),
+        );
+        reparse.create_attributes = Some(FILE_ATTRIBUTE_REPARSE_POINT | 0x80);
+        assert_eq!(
+            bridge.try_offer(FileSignal::Event(reparse)),
+            aegirn_collector_core::BridgeOffer::Accepted
+        );
+        // 4) 排除目录内的 Create/Rename/Delete：不抑制，且对象→路径关联保持。
+        assert_eq!(
+            bridge.try_offer(FileSignal::Event(raw(
+                FileEventKind::Create,
+                20,
+                Some(r"D:\proj\target\release\old.dll")
+            ))),
+            aegirn_collector_core::BridgeOffer::Accepted
+        );
+        assert_eq!(
+            bridge.try_offer(FileSignal::Event(raw(
+                FileEventKind::Rename,
+                20,
+                Some(r"D:\proj\target\release\new.dll")
+            ))),
+            aegirn_collector_core::BridgeOffer::Accepted
+        );
+        assert_eq!(
+            bridge.try_offer(FileSignal::Event(raw(
+                FileEventKind::Delete,
+                20,
+                Some(r"D:\proj\target\release\new.dll")
+            ))),
+            aegirn_collector_core::BridgeOffer::Accepted
+        );
+        drop(bridge);
+        handle.await.unwrap();
+
+        let snapshot = metrics.snapshot(None);
+        assert_eq!(snapshot.path_filtered, 1, "仅纯 Open 命中被过滤");
+        assert_eq!(snapshot.submitted, 5, "2 个合格 Open + Create + Rename + Delete");
+        let rows = paths.lock().unwrap();
+        assert_eq!(rows.len(), 5);
+        // Rename 的旧路径来自 Create 的对象关联，过滤未破坏关联。
+        let rename = rows
+            .iter()
+            .find(|(path, _)| path == r"D:\proj\target\release\new.dll")
+            .expect("rename row");
+        assert_eq!(rename.1.as_deref(), Some(r"D:\proj\target\release\old.dll"));
     }
 
     /// 黑名单动态添加接口：添加后即可命中，且非法输入被拒绝。
@@ -1576,5 +1720,364 @@ mod tests {
         blacklist.add(TEST_MALICIOUS_HASH.to_string());
         blacklist.add("not-a-hash".to_string());
         assert!(!blacklist.contains("not-a-hash"));
+    }
+
+    // ---- R1-1：同一固定输入双跑，量化事件数量与 SQLite 物理字节收益 -------------
+
+    struct CaptureSink {
+        events: Arc<Mutex<Vec<ResolvedFileEvent>>>,
+    }
+
+    #[async_trait]
+    impl ResolvedFileEventSink for CaptureSink {
+        async fn submit(&self, event: ResolvedFileEvent) -> AEGIRNResult<SubmitOutcome> {
+            self.events.lock().unwrap().push(event);
+            Ok(SubmitOutcome::Accepted)
+        }
+
+        async fn submit_alert(&self, _alert: FileAlert) -> AEGIRNResult<SubmitOutcome> {
+            Ok(SubmitOutcome::Accepted)
+        }
+
+        fn name(&self) -> &'static str {
+            "capture-sink"
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct OpenFilterRunReport {
+        submitted_events: usize,
+        persisted_rows: usize,
+        logical_event_bytes: usize,
+        sqlite_bytes: u64,
+        path_filtered: u64,
+    }
+
+    fn fixed_raw_event(
+        kind: FileEventKind,
+        object: u64,
+        path: Option<&str>,
+        old_path: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> RawFileEvent {
+        RawFileEvent {
+            kind,
+            recorded_at: RawFileEvent::truncate_to_micros(at),
+            pid: 4242,
+            tid: Some(4243),
+            file_object: Some(object),
+            file_key: Some(object + 100_000),
+            raw_path: None,
+            raw_old_path: None,
+            path: path.map(str::to_string),
+            old_path: old_path.map(str::to_string),
+            io_size: None,
+            create_attributes: None,
+            provider_event_id: 12,
+            provider_event_version: 1,
+            missing: Vec::new(),
+        }
+    }
+
+    async fn run_open_filter_once(
+        input: &[RawFileEvent],
+        excluded_paths: Vec<String>,
+        persist_open_summary_only: bool,
+        device: DeviceId,
+        process_start: &aegirn_collector_core::RawProcessEvent,
+    ) -> OpenFilterRunReport {
+        use aegirn_collector_core::FileEventNormalizer;
+        use aegirn_storage::{BatchWriter, BatchWriterConfig, Database};
+
+        let tracker = Arc::new(Mutex::new(InstanceTracker::new(device, 128)));
+        tracker.lock().unwrap().on_start(process_start);
+
+        let (bridge, receiver) = channel::<FileSignal>(4096);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(CaptureSink {
+            events: captured.clone(),
+        });
+        let metrics = Arc::new(FileCollectorMetrics::default());
+        let handle = tokio::spawn(dispatch_loop(
+            receiver,
+            Arc::new(Mutex::new(FilePathCache::new(512, 120))),
+            Arc::new(Mutex::new(WriteTracker::new())),
+            Arc::new(HashBlacklist::default()),
+            Some(tracker),
+            sink,
+            metrics.clone(),
+            excluded_paths,
+            persist_open_summary_only,
+        ));
+        for event in input {
+            assert_eq!(
+                bridge.try_offer(FileSignal::Event(event.clone())),
+                aegirn_collector_core::BridgeOffer::Accepted
+            );
+        }
+        drop(bridge);
+        handle.await.unwrap();
+
+        let resolved = captured.lock().unwrap().clone();
+        let submitted_events = resolved.len();
+        let normalizer = FileEventNormalizer::new(device);
+        let unified = resolved
+            .iter()
+            .map(|event| normalizer.build(event).expect("normalize fixed event"))
+            .collect::<Vec<_>>();
+        let logical_event_bytes: usize = unified
+            .iter()
+            .map(|event| serde_json::to_vec(event).expect("serialize event").len())
+            .sum();
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Database::connect_sqlite(&dir.path().join("events.db"), 5_000)
+            .await
+            .expect("isolated db");
+        aegirn_storage::run_migrations(&db).await.expect("migrations");
+        let writer = BatchWriter::new(BatchWriterConfig {
+            batch_size: 10_000,
+            ..Default::default()
+        })
+        .expect("writer");
+        let mut persisted_rows = 0usize;
+        for chunk in unified.chunks(500) {
+            let result = writer.write_batch(&db, chunk).await.expect("write batch");
+            persisted_rows += result.inserted as usize;
+        }
+        db.checkpoint_wal().await.expect("checkpoint");
+        let sqlite_bytes = db.sqlite_file_bytes().expect("sqlite bytes");
+        db.close().await;
+
+        OpenFilterRunReport {
+            submitted_events,
+            persisted_rows,
+            logical_event_bytes,
+            sqlite_bytes,
+            path_filtered: metrics.snapshot(None).path_filtered,
+        }
+    }
+
+    /// R1-1：同一固定输入（Open + Create/Rename/Delete）在隔离临时 SQLite 上双跑：
+    /// 1) 基线：无路径过滤、逐条 Open 落库；
+    /// 2) 仅路径过滤：默认 excluded_paths、逐条 Open 落库；
+    /// 3) 当前默认：默认 excluded_paths + persist_open_summary_only。
+    /// 量化事件数量、逻辑编码字节与 SQLite 物理字节收益。
+    #[tokio::test]
+    async fn open_filter_double_run_quantifies_rows_and_database_byte_savings() {
+        use aegirn_collector_core::{ProcessEventKind, RawProcessEvent};
+
+        let base = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let instance_start = base - chrono::Duration::seconds(10);
+        let tracker_device = DeviceId::new();
+        let process_start = RawProcessEvent {
+            kind: ProcessEventKind::Start,
+            recorded_at: RawProcessEvent::truncate_to_micros(instance_start),
+            pid: 4242,
+            parent_pid: None,
+            image_name: None,
+            image_path: None,
+            command_line: None,
+            user_sid: None,
+            user_name: None,
+            session_id: None,
+            exit_status: None,
+            process_exit_time: None,
+            process_create_time: Some(instance_start),
+            provider_event_id: 1,
+            provider_event_version: 4,
+            missing: Vec::new(),
+        };
+
+        let mut input = Vec::new();
+        let mut tick = 0u64;
+        let mut object = 0x1000u64;
+        // 900 条被排除目录内的 Open（6 类目录 × 150，含正斜杠与 \\?\ 形态）。
+        for i in 0..150 {
+            for template in [
+                format!(r"D:\proj\target\release\bin\tool{i}.exe"),
+                format!(r"C:\Windows\System32\drivers\x{i}.sys"),
+                format!(r"D:\app\node_modules\pkg{i}\index.js"),
+                format!(r"D:\repo\.git\objects\ab\{i}.obj"),
+                format!(r"C:/Users/alice/AppData/Local/Temp/t{i}.tmp"),
+                format!(r"\\?\C:\Windows\System32\x{i}.dll"),
+            ] {
+                let at = base + chrono::Duration::microseconds(tick as i64 * 100);
+                tick += 1;
+                object += 1;
+                input.push(fixed_raw_event(
+                    FileEventKind::Open,
+                    object,
+                    Some(&template),
+                    None,
+                    at,
+                ));
+            }
+        }
+        let excluded_opens = 900usize;
+        // 300 条允许目录内的一次性 Open。
+        for i in 0..300 {
+            let at = base + chrono::Duration::microseconds(tick as i64 * 100);
+            tick += 1;
+            object += 1;
+            input.push(fixed_raw_event(
+                FileEventKind::Open,
+                object,
+                Some(&format!(r"D:\work\docs\report{i}.docx")),
+                None,
+                at,
+            ));
+        }
+        let allowed_single_opens = 300usize;
+        // 20 个路径 × 4 次重复 Open：聚合为 20 条摘要。
+        for repeat in 0..4 {
+            for i in 0..20 {
+                let at = base + chrono::Duration::microseconds(tick as i64 * 100);
+                tick += 1;
+                object += 1;
+                input.push(fixed_raw_event(
+                    FileEventKind::Open,
+                    object,
+                    Some(&format!(r"D:\work\project\src\mod{i}.rs")),
+                    None,
+                    at + chrono::Duration::seconds(repeat),
+                ));
+            }
+        }
+        // 100 条非 Open 事件：其中 60 条位于排除目录（Create/Rename/Delete），
+        // 必须全部保留且不破坏对象→路径关联。
+        for i in 0..40 {
+            let at = base + chrono::Duration::microseconds(tick as i64 * 100);
+            tick += 1;
+            object += 1;
+            input.push(fixed_raw_event(
+                FileEventKind::Create,
+                object,
+                Some(&format!(r"D:\proj\target\release\artifact{i}.dat")),
+                None,
+                at,
+            ));
+        }
+        for i in 0..20 {
+            let at = base + chrono::Duration::microseconds(tick as i64 * 100);
+            tick += 1;
+            object += 1;
+            input.push(fixed_raw_event(
+                FileEventKind::Rename,
+                object,
+                Some(&format!(r"D:\proj\node_modules\pkg\new{i}.js")),
+                Some(&format!(r"D:\proj\node_modules\pkg\old{i}.js")),
+                at,
+            ));
+        }
+        for i in 0..20 {
+            let at = base + chrono::Duration::microseconds(tick as i64 * 100);
+            tick += 1;
+            object += 1;
+            input.push(fixed_raw_event(
+                FileEventKind::Delete,
+                object,
+                Some(&format!(r"D:\proj\target\release\tmp{i}.dat")),
+                None,
+                at,
+            ));
+        }
+        for i in 0..20 {
+            let at = base + chrono::Duration::microseconds(tick as i64 * 100);
+            tick += 1;
+            object += 1;
+            input.push(fixed_raw_event(
+                FileEventKind::Create,
+                object,
+                Some(&format!(r"D:\work\project\out\artifact{i}.dat")),
+                None,
+                at,
+            ));
+        }
+        let non_open_events = 100usize;
+        assert_eq!(input.len(), excluded_opens + allowed_single_opens + 80 + non_open_events);
+
+        let defaults = FileCollectorConfig::default();
+        let baseline = run_open_filter_once(
+            &input,
+            Vec::new(),
+            false,
+            tracker_device,
+            &process_start,
+        )
+        .await;
+        let filtered = run_open_filter_once(
+            &input,
+            defaults.excluded_paths.clone(),
+            false,
+            tracker_device,
+            &process_start,
+        )
+        .await;
+        let default_mode = run_open_filter_once(
+            &input,
+            defaults.excluded_paths.clone(),
+            true,
+            tracker_device,
+            &process_start,
+        )
+        .await;
+
+        let pct = |before: f64, after: f64| -> f64 {
+            if before <= 0.0 { 0.0 } else { (before - after) / before * 100.0 }
+        };
+        println!(
+            "[R1-1] input_raw={} baseline(submitted={}, rows={}, logical_bytes={}, sqlite_bytes={})",
+            input.len(),
+            baseline.submitted_events,
+            baseline.persisted_rows,
+            baseline.logical_event_bytes,
+            baseline.sqlite_bytes
+        );
+        println!(
+            "[R1-1] path_filter_only(filtered_opens={}, submitted={}, rows={}, logical_bytes={}, sqlite_bytes={}) rows_saved={:.2}% logical_saved={:.2}% sqlite_saved={:.2}%",
+            filtered.path_filtered,
+            filtered.submitted_events,
+            filtered.persisted_rows,
+            filtered.logical_event_bytes,
+            filtered.sqlite_bytes,
+            pct(baseline.persisted_rows as f64, filtered.persisted_rows as f64),
+            pct(baseline.logical_event_bytes as f64, filtered.logical_event_bytes as f64),
+            pct(baseline.sqlite_bytes as f64, filtered.sqlite_bytes as f64),
+        );
+        println!(
+            "[R1-1] default(filter+summary submitted={}, rows={}, logical_bytes={}, sqlite_bytes={}) rows_saved={:.2}% logical_saved={:.2}% sqlite_saved={:.2}%",
+            default_mode.submitted_events,
+            default_mode.persisted_rows,
+            default_mode.logical_event_bytes,
+            default_mode.sqlite_bytes,
+            pct(baseline.persisted_rows as f64, default_mode.persisted_rows as f64),
+            pct(baseline.logical_event_bytes as f64, default_mode.logical_event_bytes as f64),
+            pct(baseline.sqlite_bytes as f64, default_mode.sqlite_bytes as f64),
+        );
+
+        // 事件数量闭合：基线 = 900 排除 Open + 300 允许单次 Open + 20 重复聚合 + 100 非 Open。
+        assert_eq!(baseline.submitted_events, excluded_opens + allowed_single_opens + 20 + non_open_events);
+        assert_eq!(baseline.persisted_rows, baseline.submitted_events);
+        assert_eq!(baseline.path_filtered, 0);
+        // 仅路径过滤：恰好剔除 900 条排除目录 Open，非 Open 一条不少。
+        assert_eq!(filtered.path_filtered, excluded_opens as u64);
+        assert_eq!(
+            filtered.submitted_events,
+            baseline.submitted_events - excluded_opens
+        );
+        assert_eq!(filtered.persisted_rows, filtered.submitted_events);
+        assert!(filtered.submitted_events >= non_open_events);
+        // 当前默认：再抑制 300 条一次性 Open，只保留 20 条聚合摘要 + 100 条非 Open。
+        assert_eq!(default_mode.path_filtered, excluded_opens as u64);
+        assert_eq!(default_mode.submitted_events, 20 + non_open_events);
+        assert_eq!(default_mode.persisted_rows, default_mode.submitted_events);
+        // 逻辑编码字节与物理 SQLite 字节都必须真实下降（同一隔离库口径）。
+        assert!(filtered.logical_event_bytes < baseline.logical_event_bytes);
+        assert!(default_mode.logical_event_bytes < filtered.logical_event_bytes);
+        assert!(filtered.sqlite_bytes < baseline.sqlite_bytes);
+        assert!(default_mode.sqlite_bytes < filtered.sqlite_bytes);
     }
 }

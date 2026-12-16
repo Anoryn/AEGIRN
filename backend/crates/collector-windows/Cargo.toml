@@ -19,6 +19,8 @@ tracing.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+aegirn-storage.workspace = true
+tempfile = "3"
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]

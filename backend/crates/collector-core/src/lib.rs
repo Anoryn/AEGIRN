@@ -23,6 +23,7 @@ pub mod dns_metrics;
 pub mod dns_normalize;
 pub mod dns_sink;
 pub mod event;
+pub mod excluded_paths;
 pub mod file_event;
 pub mod file_metrics;
 pub mod file_normalize;
@@ -63,6 +64,7 @@ pub use event::{
     fields, file_name_of, ProcessEventKind, RawProcessEvent, ETW_PROCESS_PROVIDER,
     ETW_PROCESS_SOURCE,
 };
+pub use excluded_paths::{ExcludedPathMatcher, FILE_ATTRIBUTE_REPARSE_POINT};
 pub use file_event::{
     file_fields, hex_id, FileEventKind, FileSignal, RawFileEvent, ETW_FILE_PROVIDER,
     ETW_FILE_SOURCE,

@@ -1,15 +1,19 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tokio::sync::watch;
+use uuid::Uuid;
+use aegirn_app_common::metrics::WindowSummary;
+use aegirn_event_model::{BatchPersistOutcome, EventType, Severity, UnifiedEvent};
 use aegirn_event_pipeline::backpressure::DropTotals;
 use aegirn_event_pipeline::processing::ProcessingMetrics;
 use aegirn_event_pipeline::{IsolationHealth, PipelineHealth, SchedulerMetrics};
-use aegirn_storage::wal::{BatchSinkMetrics, PersistenceMetrics, WalMetrics, WalStatus};
+use aegirn_storage::wal::{BatchSinkMetrics, PersistenceMetrics, WalConfig, WalMetrics, WalSpaceUsage, WalStatus};
 use aegirn_storage::{
-    BatchMetrics, CapacityState, DatabaseMetrics, EvidencePinMetrics,
+    BatchMetrics, CapacityState, DatabaseMetrics, EvidencePinMetrics, StorageMeasurement,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -49,6 +53,354 @@ pub struct PipelineMetrics {
     /// 告警证据固定集合指标（P3）。旧客户端可忽略。
     #[serde(default)]
     pub evidence_pins: Option<EvidencePinMetrics>,
+    /// B4：同一采样时刻对齐的 1s/60s/5min 多窗口速率与字节变化统计。
+    #[serde(default)]
+    pub rate_windows: Option<RateWindowSnapshot>,
+    /// F3：按 非Open / T1 / T2 / 证据固化 / 其他 分支的真实编码字节与提交计数分解。
+    #[serde(default)]
+    pub tier_breakdown: Option<TierBreakdown>,
+    /// B4/R3-15/R2-5：主库、SQLite 侧车、逻辑页、应用 WAL、卷余量的实测快照。
+    #[serde(default)]
+    pub storage: Option<StorageMeasurement>,
+    /// R2-5：实际生效 WAL 配额/段大小/峰值占用/数据库与卷余量的可复算报告。
+    #[serde(default)]
+    pub wal_quota: Option<WalQuotaReport>,
+}
+
+/// B4：同一采样时刻的固定窗口统计快照。
+///
+/// 所有窗口共享同一个 `sampled_at`（`aligned_sample_window=true`），窗口为左开右闭
+/// `(now-window, now]`；空窗口不输出条目，不用 0 填充。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RateWindowSnapshot {
+    pub aligned_sample_window: bool,
+    pub event_received: Vec<WindowSummary>,
+    pub event_persisted: Vec<WindowSummary>,
+    pub wal_bytes: Vec<WindowSummary>,
+    pub sqlite_bytes: Vec<WindowSummary>,
+    pub boundary_note: String,
+}
+
+impl RateWindowSnapshot {
+    pub fn new(
+        event_received: Vec<WindowSummary>,
+        event_persisted: Vec<WindowSummary>,
+        wal_bytes: Vec<WindowSummary>,
+        sqlite_bytes: Vec<WindowSummary>,
+    ) -> Self {
+        Self {
+            aligned_sample_window: true,
+            event_received,
+            event_persisted,
+            wal_bytes,
+            sqlite_bytes,
+            boundary_note: "all windows are 1s/60s/5min left-open right-closed (now-window, now] evaluated at the same sampled_at; rates are per-second deltas from cumulative counters/gauges; empty windows are omitted, never zero-filled".to_string(),
+        }
+    }
+}
+
+/// F3：事件分支（互斥归类，仅用于测量，不执行丢弃）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TierBranch {
+    NonOpen,
+    T1,
+    T2,
+    EvidenceFixed,
+    Other,
+}
+
+impl TierBranch {
+    fn index(self) -> usize {
+        match self {
+            Self::NonOpen => 0,
+            Self::T1 => 1,
+            Self::T2 => 2,
+            Self::EvidenceFixed => 3,
+            Self::Other => 4,
+        }
+    }
+}
+
+pub const TIER_CLASSIFICATION_RULES: &str =
+    "mutually exclusive precedence: alert => evidence_fixed; security/audit or severity high/critical => t1; file operation write/create/delete/rename/move => t2; other file operations except open (read/access/close/modify/attribute_change) => non_open; remaining events (including file open, process/network/dns/system/api, unknown operation) => other";
+
+pub const TIER_BYTE_BASIS: &str =
+    "actual application-WAL record encoded bytes per event (36-byte record header + encoded payload); excludes segment headers and ACK records; not a row-count or JSON-length estimate";
+
+/// 按分支累计的真实字节与计数。`staged_*` 为进入 WAL 暂存路径的事件，
+/// `committed_*` 为成功提交批次携带的事件（提交成功后才累加）。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BranchBytes {
+    pub staged_events: u64,
+    pub staged_bytes: u64,
+    pub committed_events: u64,
+    pub committed_bytes: u64,
+    pub unique_event_ids: u64,
+    pub duplicate_event_ids: u64,
+}
+
+/// F3 输出：同流同窗的互斥分支分解。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TierBreakdown {
+    pub non_open: BranchBytes,
+    pub t1: BranchBytes,
+    pub t2: BranchBytes,
+    pub evidence_fixed: BranchBytes,
+    pub other: BranchBytes,
+    pub staged_total_events: u64,
+    pub staged_total_bytes: u64,
+    pub committed_total_events: u64,
+    pub committed_total_bytes: u64,
+    pub committed_batches: u64,
+    pub persisted_rows: u64,
+    pub duplicate_rows: u64,
+    pub quarantined_rows: u64,
+    pub unique_event_ids: u64,
+    pub duplicate_event_ids: u64,
+    pub id_tracking_truncated: bool,
+    pub byte_basis: String,
+    pub classification_rules: String,
+}
+
+impl TierBreakdown {
+    pub fn branch(&self, branch: TierBranch) -> &BranchBytes {
+        match branch {
+            TierBranch::NonOpen => &self.non_open,
+            TierBranch::T1 => &self.t1,
+            TierBranch::T2 => &self.t2,
+            TierBranch::EvidenceFixed => &self.evidence_fixed,
+            TierBranch::Other => &self.other,
+        }
+    }
+}
+
+/// 判定事件所属的测量分支。规则固定且互斥，不因容量/水位改变。
+pub fn classify_event(event: &UnifiedEvent) -> TierBranch {
+    if event.event_type == EventType::Alert {
+        return TierBranch::EvidenceFixed;
+    }
+    if matches!(event.event_type, EventType::Security | EventType::Audit)
+        || matches!(event.severity, Severity::Critical | Severity::High)
+    {
+        return TierBranch::T1;
+    }
+    if event.event_type == EventType::File {
+        let operation = event
+            .payload
+            .get("operation")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        return match operation {
+            "open" | "" => TierBranch::Other,
+            "write" | "create" | "delete" | "rename" | "move" => TierBranch::T2,
+            _ => TierBranch::NonOpen,
+        };
+    }
+    TierBranch::Other
+}
+
+/// 单条事件在应用 WAL 中的真实编码字节。
+pub fn encoded_event_bytes(event: &UnifiedEvent) -> u64 {
+    aegirn_storage::wal::encoded_event_record_len(event, u32::MAX).unwrap_or(0)
+}
+
+const MAX_TRACKED_EVENT_IDS: usize = 131_072;
+
+#[derive(Default)]
+struct TierState {
+    branches: [BranchBytes; 5],
+    seen_ids: HashSet<Uuid>,
+    staged_total_events: u64,
+    staged_total_bytes: u64,
+    committed_total_events: u64,
+    committed_total_bytes: u64,
+    committed_batches: u64,
+    persisted_rows: u64,
+    duplicate_rows: u64,
+    quarantined_rows: u64,
+    unique_event_ids: u64,
+    duplicate_event_ids: u64,
+    id_tracking_truncated: bool,
+}
+
+/// F3 线程安全计数器：由持久化适配器包装层在 stage/commit 边界喂入真实事件。
+#[derive(Default)]
+pub struct TierByteCounter {
+    state: Mutex<TierState>,
+}
+
+impl TierByteCounter {
+    pub fn record_staged(&self, event: &UnifiedEvent) {
+        let bytes = encoded_event_bytes(event);
+        let branch = classify_event(event).index();
+        if let Ok(mut state) = self.state.lock() {
+            let entry = &mut state.branches[branch];
+            entry.staged_events = entry.staged_events.saturating_add(1);
+            entry.staged_bytes = entry.staged_bytes.saturating_add(bytes);
+            state.staged_total_events = state.staged_total_events.saturating_add(1);
+            state.staged_total_bytes = state.staged_total_bytes.saturating_add(bytes);
+        }
+    }
+
+    pub fn record_commit(&self, events: &[UnifiedEvent], outcome: &BatchPersistOutcome) {
+        if let Ok(mut state) = self.state.lock() {
+            state.committed_batches = state.committed_batches.saturating_add(1);
+            state.persisted_rows = state.persisted_rows.saturating_add(outcome.persisted);
+            state.duplicate_rows = state.duplicate_rows.saturating_add(outcome.duplicates);
+            state.quarantined_rows = state.quarantined_rows.saturating_add(outcome.quarantined);
+            for event in events {
+                let bytes = encoded_event_bytes(event);
+                let branch = classify_event(event).index();
+                enum IdOutcome {
+                    Unique,
+                    Duplicate,
+                    Truncated,
+                }
+                let id_outcome = if state.seen_ids.len() < MAX_TRACKED_EVENT_IDS {
+                    if state.seen_ids.insert(event.event_id) {
+                        IdOutcome::Unique
+                    } else {
+                        IdOutcome::Duplicate
+                    }
+                } else {
+                    state.id_tracking_truncated = true;
+                    IdOutcome::Truncated
+                };
+                state.committed_total_events = state.committed_total_events.saturating_add(1);
+                state.committed_total_bytes = state.committed_total_bytes.saturating_add(bytes);
+                let (entry_branch, unique_inc, duplicate_inc) = match id_outcome {
+                    IdOutcome::Unique => {
+                        state.unique_event_ids = state.unique_event_ids.saturating_add(1);
+                        (branch, 1u64, 0u64)
+                    }
+                    IdOutcome::Duplicate => {
+                        state.duplicate_event_ids = state.duplicate_event_ids.saturating_add(1);
+                        (branch, 0u64, 1u64)
+                    }
+                    IdOutcome::Truncated => (branch, 0u64, 0u64),
+                };
+                let entry = &mut state.branches[entry_branch];
+                entry.committed_events = entry.committed_events.saturating_add(1);
+                entry.committed_bytes = entry.committed_bytes.saturating_add(bytes);
+                entry.unique_event_ids = entry.unique_event_ids.saturating_add(unique_inc);
+                entry.duplicate_event_ids = entry.duplicate_event_ids.saturating_add(duplicate_inc);
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> TierBreakdown {
+        let Ok(state) = self.state.lock() else {
+            return TierBreakdown {
+                byte_basis: TIER_BYTE_BASIS.to_string(),
+                classification_rules: TIER_CLASSIFICATION_RULES.to_string(),
+                ..Default::default()
+            };
+        };
+        TierBreakdown {
+            non_open: state.branches[TierBranch::NonOpen.index()].clone(),
+            t1: state.branches[TierBranch::T1.index()].clone(),
+            t2: state.branches[TierBranch::T2.index()].clone(),
+            evidence_fixed: state.branches[TierBranch::EvidenceFixed.index()].clone(),
+            other: state.branches[TierBranch::Other.index()].clone(),
+            staged_total_events: state.staged_total_events,
+            staged_total_bytes: state.staged_total_bytes,
+            committed_total_events: state.committed_total_events,
+            committed_total_bytes: state.committed_total_bytes,
+            committed_batches: state.committed_batches,
+            persisted_rows: state.persisted_rows,
+            duplicate_rows: state.duplicate_rows,
+            quarantined_rows: state.quarantined_rows,
+            unique_event_ids: state.unique_event_ids,
+            duplicate_event_ids: state.duplicate_event_ids,
+            id_tracking_truncated: state.id_tracking_truncated,
+            byte_basis: TIER_BYTE_BASIS.to_string(),
+            classification_rules: TIER_CLASSIFICATION_RULES.to_string(),
+        }
+    }
+}
+
+/// R2-5：WAL 配额与现场核验报告（只读汇总，不修改配额）。
+#[derive(Clone, Debug, Serialize)]
+pub struct WalQuotaReport {
+    pub max_segment_size_bytes: u64,
+    pub total_quota_bytes: u64,
+    pub space_warning_pct: u8,
+    pub min_free_disk_bytes: u64,
+    pub flush_policy: serde_json::Value,
+    pub quota_basis: String,
+    pub quota_check_boundary: String,
+    pub wal_bytes: Option<u64>,
+    pub peak_wal_bytes: Option<u64>,
+    pub peak_utilization_pct: Option<f64>,
+    /// `total_quota_bytes - peak_wal_bytes`；负值表示实测峰值越过配额（非原子预占的越界）。
+    pub nominal_headroom_bytes: Option<i64>,
+    pub segments: Option<usize>,
+    pub current_segment_bytes: Option<u64>,
+    pub segment_limit_bytes: Option<u64>,
+    pub disk_free_bytes: Option<u64>,
+    pub sqlite_journal_size_limit_bytes: Option<i64>,
+    /// 恒为 false：`journal_size_limit` 不是硬上限，不能用来证明 WAL 被硬限制。
+    pub sqlite_journal_size_limit_is_hard_limit: bool,
+    pub sqlite_journal_size_limit_basis: String,
+    pub sqlite_journal_mode: Option<String>,
+    pub sqlite_synchronous: Option<i64>,
+    pub sqlite_main_bytes: Option<u64>,
+    pub sqlite_wal_bytes: Option<u64>,
+    pub sqlite_shm_bytes: Option<u64>,
+    pub sqlite_logical_total_bytes: Option<u64>,
+    pub sqlite_effective_bytes: Option<u64>,
+    pub sqlite_reusable_bytes: Option<u64>,
+    pub volume_free_bytes: Option<u64>,
+}
+
+impl WalQuotaReport {
+    pub fn from_parts(
+        config: &WalConfig,
+        peak_wal_bytes: Option<u64>,
+        space: Option<&WalSpaceUsage>,
+        storage: Option<&StorageMeasurement>,
+    ) -> Self {
+        let nominal_headroom_bytes = peak_wal_bytes.map(|peak| {
+            (config.total_quota_bytes as i128 - peak as i128)
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        });
+        let peak_utilization_pct = peak_wal_bytes.and_then(|peak| {
+            (config.total_quota_bytes > 0)
+                .then(|| peak as f64 * 100.0 / config.total_quota_bytes as f64)
+        });
+        Self {
+            max_segment_size_bytes: config.max_segment_size,
+            total_quota_bytes: config.total_quota_bytes,
+            space_warning_pct: config.space_warning_pct,
+            min_free_disk_bytes: config.min_free_disk_bytes,
+            flush_policy: serde_json::to_value(&config.flush).unwrap_or(serde_json::Value::Null),
+            quota_basis: "physical bytes of top-level files in app WAL dir (same scan as WalManager::measure_space/wal_dir_size); includes .seg and .wal.lock; subdirectories excluded".to_string(),
+            quota_check_boundary: "check_space() rejects append when measured used >= total_quota_bytes BEFORE writing; not an atomic reservation, so an in-flight append/batch or segment rotation can overshoot by its encoded bytes plus segment header; segments are not pre-allocated".to_string(),
+            wal_bytes: space.map(|usage| usage.wal_bytes),
+            peak_wal_bytes,
+            peak_utilization_pct,
+            nominal_headroom_bytes,
+            segments: space.map(|usage| usage.segments),
+            current_segment_bytes: space.map(|usage| usage.current_segment_bytes),
+            segment_limit_bytes: space.map(|usage| usage.segment_limit_bytes),
+            disk_free_bytes: space.map(|usage| usage.disk_free_bytes),
+            sqlite_journal_size_limit_bytes: storage.map(|value| value.runtime.journal_size_limit_bytes),
+            sqlite_journal_size_limit_is_hard_limit: false,
+            sqlite_journal_size_limit_basis: storage
+                .map(|value| value.runtime.journal_size_limit_basis.clone())
+                .unwrap_or_else(|| aegirn_storage::JOURNAL_SIZE_LIMIT_BASIS.to_string()),
+            sqlite_journal_mode: storage.map(|value| value.runtime.journal_mode.clone()),
+            sqlite_synchronous: storage.map(|value| value.runtime.synchronous),
+            sqlite_main_bytes: storage.map(|value| value.physical.main_bytes),
+            sqlite_wal_bytes: storage.map(|value| value.physical.wal_bytes),
+            sqlite_shm_bytes: storage.map(|value| value.physical.shm_bytes),
+            sqlite_logical_total_bytes: storage.map(|value| value.logical.logical_total_bytes),
+            sqlite_effective_bytes: storage.map(|value| value.logical.effective_bytes),
+            sqlite_reusable_bytes: storage.map(|value| value.logical.reusable_bytes),
+            volume_free_bytes: storage.and_then(|value| value.volume_free_bytes),
+        }
+    }
 }
 
 /// 容量治理快照（P3）。
@@ -433,6 +785,10 @@ mod tests {
             capacity: None,
             evidence_pins: None,
             persistence: None,
+            rate_windows: None,
+            tier_breakdown: None,
+            storage: None,
+            wal_quota: None,
         }
     }
 
@@ -545,6 +901,10 @@ mod tests {
             capacity: None,
             evidence_pins: None,
             persistence: None,
+            rate_windows: None,
+            tier_breakdown: None,
+            storage: None,
+            wal_quota: None,
         };
         let health = PipelineHealthSnapshot::evaluate(&metrics, false, false, false, false);
         assert_eq!(health.status, RuntimeStatus::Degraded);
@@ -555,5 +915,208 @@ mod tests {
         assert_eq!(health.critical_faults, ["wal_open_failed"]);
         let health = PipelineHealthSnapshot::evaluate(&metrics, true, false, true, true);
         assert_eq!(health.status, RuntimeStatus::Stopping);
+    }
+
+    #[test]
+    fn tier_breakdown_classifies_mutually_exclusive_branches_with_real_encoded_bytes() {
+        use chrono::Utc;
+        use aegirn_app_common::DeviceId;
+
+        let file = |operation: &str, severity: Severity| {
+            UnifiedEvent::new(
+                DeviceId::new(),
+                EventType::File,
+                Utc::now(),
+                "file.test",
+                severity,
+                serde_json::json!({"operation": operation, "path": "C:\\tmp\\a.txt"}),
+            )
+        };
+        let alert = UnifiedEvent::alert(
+            DeviceId::new(),
+            Utc::now(),
+            serde_json::json!({"rule_id": "r1"}),
+            Severity::High,
+            None,
+        );
+        let security = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Security,
+            Utc::now(),
+            "security.test",
+            Severity::Low,
+            serde_json::json!({"k": "v"}),
+        );
+        let write = file("write", Severity::Medium);
+        let read = file("read", Severity::Low);
+        let open = file("open", Severity::Low);
+        let network = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Network,
+            Utc::now(),
+            "net.test",
+            Severity::Low,
+            serde_json::json!({"remote_port": 443}),
+        );
+
+        assert_eq!(classify_event(&alert), TierBranch::EvidenceFixed);
+        assert_eq!(classify_event(&security), TierBranch::T1);
+        assert_eq!(classify_event(&write), TierBranch::T2);
+        assert_eq!(classify_event(&read), TierBranch::NonOpen);
+        assert_eq!(classify_event(&open), TierBranch::Other);
+        assert_eq!(classify_event(&network), TierBranch::Other);
+
+        let counter = TierByteCounter::default();
+        let events = vec![
+            alert.clone(),
+            security,
+            write.clone(),
+            read,
+            open,
+            network,
+        ];
+        for event in &events {
+            counter.record_staged(event);
+        }
+        // 成功提交：一条重复事件 ID 也必须被真实识别。
+        let mut duplicate = write.clone();
+        duplicate.event_id = write.event_id;
+        let commit_events = vec![write.clone(), duplicate];
+        let outcome = BatchPersistOutcome {
+            persisted: 1,
+            duplicates: 1,
+            quarantined: 0,
+        };
+        counter.record_commit(&commit_events, &outcome);
+
+        let snapshot = counter.snapshot();
+        assert_eq!(snapshot.staged_total_events, 6);
+        assert_eq!(snapshot.evidence_fixed.staged_events, 1);
+        assert_eq!(snapshot.t1.staged_events, 1);
+        assert_eq!(snapshot.t2.staged_events, 1);
+        assert_eq!(snapshot.non_open.staged_events, 1);
+        assert_eq!(snapshot.other.staged_events, 2);
+        assert_eq!(snapshot.staged_total_bytes, events.iter().map(encoded_event_bytes).sum::<u64>());
+        assert_eq!(snapshot.t2.committed_events, 2);
+        assert_eq!(snapshot.t2.committed_bytes, 2 * encoded_event_bytes(&write));
+        assert_eq!(snapshot.unique_event_ids, 1);
+        assert_eq!(snapshot.duplicate_event_ids, 1);
+        assert_eq!(snapshot.t2.duplicate_event_ids, 1);
+        assert_eq!(snapshot.persisted_rows, 1);
+        assert_eq!(snapshot.duplicate_rows, 1);
+        assert_eq!(snapshot.committed_batches, 1);
+        assert!(snapshot.byte_basis.contains("36-byte record header"));
+        // 分支互斥且无重叠：提交字节总和等于各分支之和。
+        let branch_sum: u64 = [
+            TierBranch::NonOpen,
+            TierBranch::T1,
+            TierBranch::T2,
+            TierBranch::EvidenceFixed,
+            TierBranch::Other,
+        ]
+        .into_iter()
+        .map(|branch| snapshot.branch(branch).committed_bytes)
+        .sum();
+        assert_eq!(branch_sum, snapshot.committed_total_bytes);
+        assert!(encoded_event_bytes(&write) > 36);
+    }
+
+    #[test]
+    fn wal_quota_report_exposes_configured_quota_peak_and_soft_journal_limit() {
+        use aegirn_storage::wal::{FlushPolicy, WalConfig, WalSpaceUsage};
+        use aegirn_storage::{
+            AppWalFootprint, LogicalPageBytes, SqliteFileBytes, SqliteRuntimeConfig,
+            StorageMeasurement,
+        };
+
+        let config = WalConfig {
+            max_segment_size: 16 * 1024 * 1024,
+            total_quota_bytes: 128 * 1024 * 1024,
+            min_free_disk_bytes: 512 * 1024 * 1024,
+            space_warning_pct: 80,
+            flush: FlushPolicy::EveryRecord,
+            ..Default::default()
+        };
+        let space = WalSpaceUsage {
+            wal_bytes: 107_978_879,
+            quota_bytes: 128 * 1024 * 1024,
+            disk_free_bytes: 10_000_000_000,
+            segments: 7,
+            current_segment_bytes: 4_000_000,
+            segment_limit_bytes: 16 * 1024 * 1024,
+            available_quota_bytes: 26_238_849,
+            quota_warning: true,
+            disk_space_low: false,
+        };
+        let storage = StorageMeasurement {
+            measured_at: Utc::now(),
+            sqlite_path: "var/aegirn.db".into(),
+            physical: SqliteFileBytes {
+                main_bytes: 2_000_000_000,
+                wal_bytes: 40_000_000,
+                wal_present: true,
+                shm_bytes: 32_768,
+                shm_present: true,
+                total_bytes: 2_040_032_768,
+            },
+            logical: LogicalPageBytes {
+                page_size: 4096,
+                page_count: 500_000,
+                freelist_pages: 1_000,
+                effective_pages: 499_000,
+                reusable_pages: 1_000,
+                logical_total_bytes: 2_048_000_000,
+                effective_bytes: 2_043_904_000,
+                reusable_bytes: 4_096_000,
+            },
+            runtime: SqliteRuntimeConfig {
+                journal_mode: "wal".into(),
+                synchronous: 1,
+                journal_size_limit_bytes: 64 * 1024 * 1024,
+                journal_size_limit_is_hard_limit: false,
+                journal_size_limit_basis: aegirn_storage::JOURNAL_SIZE_LIMIT_BASIS.into(),
+                auto_vacuum: 2,
+            },
+            app_wal: AppWalFootprint {
+                dir: "var/wal".into(),
+                dir_exists: true,
+                segment_count: 7,
+                segment_bytes: 107_978_879,
+                other_file_bytes: 0,
+                total_bytes: 107_978_879,
+            },
+            volume_free_bytes: Some(50_000_000_000),
+            physical_byte_basis: aegirn_storage::PHYSICAL_BYTE_BASIS.into(),
+            logical_byte_basis: aegirn_storage::LOGICAL_BYTE_BASIS.into(),
+            app_wal_byte_basis: aegirn_storage::APP_WAL_BYTE_BASIS.into(),
+        };
+
+        let report = WalQuotaReport::from_parts(&config, Some(107_978_879), Some(&space), Some(&storage));
+        assert_eq!(report.max_segment_size_bytes, 16 * 1024 * 1024);
+        assert_eq!(report.total_quota_bytes, 128 * 1024 * 1024);
+        assert_eq!(report.peak_wal_bytes, Some(107_978_879));
+        assert_eq!(report.nominal_headroom_bytes, Some(26_238_849));
+        assert!((report.peak_utilization_pct.unwrap() - 80.4505).abs() < 0.01);
+        assert_eq!(report.segments, Some(7));
+        assert_eq!(report.segment_limit_bytes, Some(16 * 1024 * 1024));
+        assert_eq!(report.sqlite_journal_size_limit_bytes, Some(64 * 1024 * 1024));
+        assert!(!report.sqlite_journal_size_limit_is_hard_limit);
+        assert!(report.sqlite_journal_size_limit_basis.contains("not a hard quota"));
+        assert_eq!(report.sqlite_wal_bytes, Some(40_000_000));
+        assert_eq!(report.sqlite_reusable_bytes, Some(4_096_000));
+        assert_eq!(report.volume_free_bytes, Some(50_000_000_000));
+        assert!(report.quota_check_boundary.contains("not an atomic reservation"));
+
+        // 峰值越过配额时余量为负，不能把它报告成 0 或正数。
+        let over = WalQuotaReport::from_parts(
+            &config,
+            Some(128 * 1024 * 1024 + 100),
+            Some(&space),
+            None,
+        );
+        assert_eq!(over.nominal_headroom_bytes, Some(-100));
+        assert!(over.peak_utilization_pct.unwrap() > 100.0);
+        assert!(!over.sqlite_journal_size_limit_is_hard_limit);
+        assert!(over.sqlite_journal_size_limit_basis.contains("soft truncation"));
     }
 }

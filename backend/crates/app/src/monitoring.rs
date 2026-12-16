@@ -7,9 +7,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use aegirn_app_api::monitoring::{
     CapacityMetrics, MetricHistoryPoint, MonitoringReceiver, MonitoringSnapshot,
-    PipelineHealthSnapshot, PipelineMetrics,
+    PipelineHealthSnapshot, PipelineMetrics, RateWindowSnapshot, TierByteCounter, WalQuotaReport,
 };
-use aegirn_app_common::metrics::SampleWindow;
+use aegirn_app_common::metrics::{MultiWindowStats, SampleWindow};
 use aegirn_app_common::AEGIRNResult;
 use aegirn_config::{model::MetricsConfig, AppConfig, MaintenanceConfig, ResolvedPaths};
 use aegirn_event_pipeline::processing::ProcessingSink;
@@ -65,15 +65,70 @@ impl BatchSinkHandle {
     }
 }
 
+/// 批量持久化适配器的测量包装：只在 stage/commit 边界喂入真实事件，
+/// 不改变持久化语义，也不丢弃/改写任何事件（F3 字节分解）。
+struct TierObservingSink {
+    inner: Arc<dyn BatchEventSink>,
+    counter: Arc<TierByteCounter>,
+}
+
+impl TierObservingSink {
+    fn new(inner: Arc<dyn BatchEventSink>, counter: Arc<TierByteCounter>) -> Self {
+        Self { inner, counter }
+    }
+}
+
+#[async_trait::async_trait]
+impl BatchEventSink for TierObservingSink {
+    async fn stage(
+        &self,
+        events: &[aegirn_event_model::UnifiedEvent],
+    ) -> AEGIRNResult<aegirn_event_pipeline::StagedBatch> {
+        for event in events {
+            self.counter.record_staged(event);
+        }
+        self.inner.stage(events).await
+    }
+
+    async fn commit(
+        &self,
+        staged: &aegirn_event_pipeline::StagedBatch,
+        events: &[aegirn_event_model::UnifiedEvent],
+    ) -> AEGIRNResult<aegirn_event_pipeline::BatchPersistOutcome> {
+        let outcome = self.inner.commit(staged, events).await?;
+        self.counter.record_commit(events, &outcome);
+        Ok(outcome)
+    }
+
+    async fn record_drop(
+        &self,
+        source: &str,
+        reason: &str,
+        count: u64,
+        detail: &str,
+    ) -> AEGIRNResult<()> {
+        self.inner.record_drop(source, reason, count, detail).await
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+}
+
 struct Sources {
     /// 无锁采样视图：四条 lane 的深度/丢弃/水位 + 调度器计数器。
     intake: Option<PipelineView>,
     batch_sink: Option<BatchSinkHandle>,
     stages: Option<Arc<ProcessingSink>>,
     wal: Option<Arc<WalManager>>,
+    /// 实际生效的 WAL 配置（用于 R2-5 可复算报告；不修改配额）。
+    wal_config: Option<WalConfig>,
+    wal_dir: std::path::PathBuf,
     database: Option<Arc<Database>>,
     writer: Option<Arc<BatchWriter>>,
     batch: Option<Arc<BatchSink>>,
+    /// F3：按分支的真实编码字节与提交计数。
+    tier: Arc<TierByteCounter>,
     /// 容量写入保护状态（四态 + 丢弃计数），用于可观测性。
     capacity: Arc<CapacityGuard>,
     /// 告警证据固定集合指标。
@@ -112,6 +167,7 @@ impl RuntimeMonitor {
             flush: FlushPolicy::EveryRecord,
             ..WalConfig::default()
         };
+        let wal_config_for_report = wal_config.clone();
         let mut replay_report = None;
         let wal = match tokio::task::spawn_blocking(move || WalManager::open(wal_config)).await {
             Ok(Ok((wal, report))) => {
@@ -134,6 +190,9 @@ impl RuntimeMonitor {
         let mut stages = None;
         let mut writer = None;
         let mut batch = None;
+        let tier = Arc::new(TierByteCounter::default());
+        let wal_dir = paths.wal_dir.clone();
+        let effective_wal_config = wal.as_ref().map(|_| wal_config_for_report);
         // 容量写入保护：Protect 态下批量写入只保留重要安全数据行与告警证据。
         let capacity_guard = Arc::new(CapacityGuard::new(
             config.maintenance.db_capacity_bytes,
@@ -202,6 +261,10 @@ impl RuntimeMonitor {
                     (wal_only.clone(), BatchSinkHandle::WalOnly(wal_only))
                 }
             };
+            let sink: Arc<dyn BatchEventSink> = Arc::new(TierObservingSink::new(
+                sink,
+                tier.clone(),
+            ));
             let processing = Arc::new(ProcessingSink::staged(
                 Default::default(),
                 Default::default(),
@@ -239,9 +302,12 @@ impl RuntimeMonitor {
             batch_sink: batch_sink_handle,
             stages,
             wal,
+            wal_config: effective_wal_config,
+            wal_dir,
             database,
             writer,
             batch,
+            tier,
             capacity: capacity_guard.clone(),
             evidence_pins: evidence_pins.clone(),
             recovering: AtomicBool::new(recovering),
@@ -705,6 +771,11 @@ async fn sample(
     let mut timer = tokio::time::interval(period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut window = SampleWindow::<MetricHistoryPoint>::new(config.history_samples);
+    // B4：同一采样时刻对齐的 1s/60s/5min 窗口统计（事件速率与字节变化）。
+    let mut received_windows = MultiWindowStats::new();
+    let mut persisted_windows = MultiWindowStats::new();
+    let mut wal_windows = MultiWindowStats::new();
+    let mut sqlite_windows = MultiWindowStats::new();
     let mut wal_task: Option<JoinHandle<Option<WalMetrics>>> = None;
     loop {
         timer.tick().await;
@@ -726,30 +797,77 @@ async fn sample(
             wal_task.take();
             result.ok().flatten()
         };
-        let (database, wal) = tokio::join!(pool_probe, wal_probe);
+        let storage_probe = async {
+            let database = sources.database.as_ref()?;
+            aegirn_storage::measure_database(database, &sources.wal_dir)
+                .await
+                .ok()
+        };
+        let (database, wal, storage) = tokio::join!(pool_probe, wal_probe, storage_probe);
         let now = Instant::now();
         // 隔离快照：四条 lane 的深度/丢弃/水位 + 调度器与批量落盘计数。
         let isolation = sources.intake.as_ref().map(PipelineView::health);
         let scheduler = sources.intake.as_ref().and_then(PipelineView::metrics);
         // `queue` 保持旧字段语义：四条 lane 的聚合，仅供总览。
         let queue = isolation.as_ref().map(|health| health.aggregate());
+        let batch_sink_metrics = sources.batch_sink.as_ref().map(BatchSinkHandle::metrics);
+        let processing_metrics = sources.stages.as_ref().map(|stages| stages.metrics());
+        let batch_writer_metrics = sources.writer.as_ref().map(|writer| writer.metrics());
+        let persistence_metrics = sources.batch.as_ref().map(|batch| batch.metrics());
+        let event_received_per_second =
+            queue.as_ref().and_then(|queue| window.rate(now, queue.received));
+
+        // B4：在同一个 `now` 上推进全部窗口，空窗口不产生摘要。
+        if let Some(queue) = queue.as_ref() {
+            received_windows.observe_counter(now, queue.received);
+        }
+        if let Some(batch_writer) = batch_writer_metrics.as_ref() {
+            persisted_windows.observe_counter(now, batch_writer.event_persisted);
+        }
+        if let Some(wal_bytes) = wal
+            .as_ref()
+            .and_then(|metrics| metrics.space.as_ref())
+            .map(|space| space.wal_bytes)
+        {
+            wal_windows.observe_gauge(now, wal_bytes as f64);
+        }
+        if let Some(storage) = storage.as_ref() {
+            sqlite_windows.observe_gauge(now, storage.physical.total_bytes as f64);
+        }
+        let rate_windows = Some(RateWindowSnapshot::new(
+            received_windows.summaries_at(now),
+            persisted_windows.summaries_at(now),
+            wal_windows.summaries_at(now),
+            sqlite_windows.summaries_at(now),
+        ));
+        let tier_breakdown = Some(sources.tier.snapshot());
+        let wal_quota = sources.wal_config.as_ref().map(|config| {
+            WalQuotaReport::from_parts(
+                config,
+                wal.as_ref().map(|metrics| metrics.peak_wal_bytes),
+                wal.as_ref().and_then(|metrics| metrics.space.as_ref()),
+                storage.as_ref(),
+            )
+        });
         let metrics = PipelineMetrics {
             sampled_at: Utc::now(),
             isolation,
             scheduler,
-            batch: sources.batch_sink.as_ref().map(BatchSinkHandle::metrics),
-            event_received_per_second: queue
-                .as_ref()
-                .and_then(|queue| window.rate(now, queue.received)),
+            batch: batch_sink_metrics,
+            event_received_per_second,
             queue,
             drops: sources.intake.as_ref().and_then(PipelineView::drop_totals),
-            processing: sources.stages.as_ref().map(|stages| stages.metrics()),
+            processing: processing_metrics,
             wal,
             database,
-            batch_writer: sources.writer.as_ref().map(|writer| writer.metrics()),
-            persistence: sources.batch.as_ref().map(|batch| batch.metrics()),
+            batch_writer: batch_writer_metrics,
+            persistence: persistence_metrics,
             capacity: Some(capacity_metrics(&sources.capacity)),
             evidence_pins: Some(sources.evidence_pins.metrics()),
+            rate_windows,
+            tier_breakdown,
+            storage,
+            wal_quota,
         };
         let mut health = PipelineHealthSnapshot::evaluate(
             &metrics,

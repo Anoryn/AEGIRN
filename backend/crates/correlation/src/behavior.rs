@@ -24,6 +24,19 @@ use uuid::Uuid;
 /// 行为关联算法语义版本。规则窗口/匹配条件变化时必须递增。
 pub const BEHAVIOR_ALGORITHM_VERSION: &str = "p2.1";
 
+/// 单条观测可持久化到有界状态中的字段上限（按字节截断，UTF-8 安全）。
+/// 规则只依赖非空与地址等值，截断不改变判定语义，但封死了超长路径/应答列表
+/// 在 `max_subjects * max_observations_per_subject` 放大后的全局内存上界。
+const MAX_STORED_PATH_BYTES: usize = 260;
+const MAX_STORED_ADDR_BYTES: usize = 64;
+const MAX_STORED_QUERY_BYTES: usize = 255;
+const MAX_STORED_ANSWER_IPS: usize = 16;
+const MAX_STORED_ANSWER_IP_BYTES: usize = 64;
+
+/// 配置硬上限：去重集合本身也不能由非法配置放大为无界内存。
+const HARD_MAX_SUBJECTS: usize = 1_000_000;
+const HARD_MAX_DEDUP_ENTRIES: usize = 1_000_000;
+
 /// 观测维度。与事件类型一一对应，但语义更窄（只有可参与行为链的处置才建观测）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -208,7 +221,7 @@ impl BehaviorConfig {
     /// 配置自检：任何一项越界都视为装配错误，而不是在运行时静默降级。
     pub fn validate(&self) -> bool {
         self.max_subjects > 0
-            && self.max_subjects <= 1_000_000
+            && self.max_subjects <= HARD_MAX_SUBJECTS
             && self.max_observations_per_subject >= 4
             && self.max_observations_per_subject <= 4_096
             && self.max_window_secs > 0
@@ -224,8 +237,28 @@ impl BehaviorConfig {
             && self.burst_secs > 0
             && self.burst_secs <= self.max_window_secs
             && self.max_dedup_entries >= 64
+            && self.max_dedup_entries <= HARD_MAX_DEDUP_ENTRIES
             && self.max_scan_per_observation >= 4
             && self.max_scan_per_observation <= self.max_observations_per_subject
+    }
+
+    /// 归一化到硬上限：即使调用方未先 `validate()`，运行时状态也始终有界。
+    pub fn sanitized(mut self) -> Self {
+        self.max_subjects = self.max_subjects.clamp(1, HARD_MAX_SUBJECTS);
+        self.max_observations_per_subject = self.max_observations_per_subject.clamp(4, 4_096);
+        self.max_window_secs = self.max_window_secs.clamp(1, 86_400);
+        self.late_tolerance_secs = self
+            .late_tolerance_secs
+            .clamp(0, self.max_window_secs.saturating_sub(1));
+        self.file_to_network_secs = self.file_to_network_secs.clamp(1, self.max_window_secs);
+        self.dns_to_network_secs = self.dns_to_network_secs.clamp(1, self.max_window_secs);
+        self.exec_chain_secs = self.exec_chain_secs.clamp(1, self.max_window_secs);
+        self.burst_secs = self.burst_secs.clamp(1, self.max_window_secs);
+        self.max_dedup_entries = self.max_dedup_entries.clamp(64, HARD_MAX_DEDUP_ENTRIES);
+        self.max_scan_per_observation = self
+            .max_scan_per_observation
+            .clamp(4, self.max_observations_per_subject);
+        self
     }
 }
 
@@ -259,7 +292,7 @@ pub struct BehaviorCorrelator {
 impl BehaviorCorrelator {
     pub fn new(config: BehaviorConfig) -> Self {
         Self {
-            config,
+            config: config.sanitized(),
             subjects: HashMap::new(),
             seen: HashSet::new(),
             seen_order: VecDeque::new(),
@@ -278,13 +311,43 @@ impl BehaviorCorrelator {
         }
     }
 
+    /// 估算当前保留状态占用的结构体 + 堆缓冲字节数，覆盖全部主体观测、
+    /// 去重集合与顺序环（用于全局内存上限测试，而非单个容器有界）。
+    pub fn retained_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        bytes += self.subjects.capacity()
+            * (std::mem::size_of::<Uuid>() + std::mem::size_of::<SubjectState>() + 1);
+        for state in self.subjects.values() {
+            bytes += state.observations.capacity() * std::mem::size_of::<Observation>();
+            for observation in &state.observations {
+                bytes += observation.file_path.as_ref().map_or(0, |s| s.capacity());
+                bytes += observation.remote_addr.as_ref().map_or(0, |s| s.capacity());
+                bytes += observation.query_name.as_ref().map_or(0, |s| s.capacity());
+                bytes += observation.answer_ips.capacity() * std::mem::size_of::<String>();
+                for ip in &observation.answer_ips {
+                    bytes += ip.capacity();
+                }
+            }
+        }
+        bytes += self.seen.capacity() * std::mem::size_of::<String>();
+        for key in &self.seen {
+            bytes += key.capacity();
+        }
+        bytes += self.seen_order.capacity() * std::mem::size_of::<String>();
+        for key in &self.seen_order {
+            bytes += key.capacity();
+        }
+        bytes
+    }
+
     /// 观测一条事件，返回本次新建立的行为链。
     ///
     /// 语义要点：
     /// - 当前观测**先入库再评估**，但评估只看 `at <= 当前` 的历史观测，故不会自我匹配；
     /// - 迟到观测（`at` 早于该主体已见最大时间超过容忍窗）只入库、不评估；
     /// - 同一 `(规则, 主体, 证据集)` 只返回一次（进程内去重，库层另有 `INSERT IGNORE`）。
-    pub fn observe(&mut self, observation: Observation) -> Vec<BehaviorHit> {
+    pub fn observe(&mut self, mut observation: Observation) -> Vec<BehaviorHit> {
+        sanitize_observation(&mut observation);
         self.stats.observations += 1;
         let subject = observation.subject;
         let at = observation.at;
@@ -675,6 +738,43 @@ impl BehaviorCorrelator {
     }
 }
 
+/// 按字节上限裁剪字符串；若长度或已分配容量超限则重建小容量 String，
+/// 避免上游超大缓冲借容量残留继续占用内存。
+fn clip_text_to_bytes(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes && text.capacity() <= max_bytes {
+        return text;
+    }
+    let mut end = text.len().min(max_bytes);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// 入库前对观测中的可变长字段做字节/条数硬裁剪（幂等）。
+fn sanitize_observation(observation: &mut Observation) {
+    observation.file_path = observation
+        .file_path
+        .take()
+        .map(|text| clip_text_to_bytes(text, MAX_STORED_PATH_BYTES));
+    observation.remote_addr = observation
+        .remote_addr
+        .take()
+        .map(|text| clip_text_to_bytes(text, MAX_STORED_ADDR_BYTES));
+    observation.query_name = observation
+        .query_name
+        .take()
+        .map(|text| clip_text_to_bytes(text, MAX_STORED_QUERY_BYTES));
+    if !observation.answer_ips.is_empty() {
+        let answers = std::mem::take(&mut observation.answer_ips);
+        let mut bounded = Vec::with_capacity(answers.len().min(MAX_STORED_ANSWER_IPS));
+        for ip in answers.into_iter().take(MAX_STORED_ANSWER_IPS) {
+            bounded.push(clip_text_to_bytes(ip, MAX_STORED_ANSWER_IP_BYTES));
+        }
+        observation.answer_ips = bounded;
+    }
+}
+
 /// 本机/私网地址判定：这类"外联"不构成安全行为证据。
 ///
 /// 只依据采集到的地址字面值判断，不做 DNS 反查或路由推断。
@@ -985,5 +1085,161 @@ mod tests {
         let mut config = BehaviorConfig::default();
         config.max_scan_per_observation = 1;
         assert!(!config.validate());
+        let mut config = BehaviorConfig::default();
+        config.max_dedup_entries = HARD_MAX_DEDUP_ENTRIES + 1;
+        assert!(!config.validate(), "去重集合也必须受硬上限约束");
+    }
+
+    /// F5：超大字段（路径/域名/应答列表）入库前被按字节裁剪，
+    /// 全部主体、观测与去重集合合计的 retained_bytes 始终受全局硬上界约束。
+    #[test]
+    fn f5_oversized_observation_is_clipped_and_global_state_bounded() {
+        let mut config = BehaviorConfig::default();
+        config.max_subjects = 4;
+        config.max_observations_per_subject = 4;
+        config.max_scan_per_observation = 4;
+        config.max_dedup_entries = 64;
+        let mut engine = BehaviorCorrelator::new(config);
+
+        let long_path = "路".repeat(4_096); // 12288 字节
+        let long_remote = format!("{}203.0.113.7", "远".repeat(2_000));
+        let long_answers: Vec<String> = (0..128)
+            .map(|index| format!("{}-{index}", "9".repeat(120)))
+            .collect();
+
+        for subject_index in 0..64usize {
+            let subject = Uuid::new_v4();
+            for step in 0..8i64 {
+                let at = t(step);
+                if step % 2 == 0 {
+                    let mut dns = dns_at(subject, at, "placeholder", &[]);
+                    dns.query_name = Some(format!("{long_path}-{subject_index}-{step}"));
+                    dns.answer_ips = long_answers.clone();
+                    engine.observe(dns);
+                } else {
+                    let mut file = file_at(subject, at, "placeholder");
+                    file.file_path = Some(format!("{long_path}-{subject_index}-{step}"));
+                    engine.observe(file);
+                }
+                engine.observe(connect_at(subject, t(step), &long_remote));
+            }
+        }
+
+        let stats = engine.stats();
+        assert!(stats.subjects <= 4);
+        assert!(stats.subjects_evicted >= 60, "old subjects must be evicted");
+        for state in engine.subjects.values() {
+            assert!(state.observations.len() <= 4);
+            for observation in &state.observations {
+                if let Some(path) = &observation.file_path {
+                    assert!(path.len() <= MAX_STORED_PATH_BYTES);
+                    assert!(path.capacity() <= MAX_STORED_PATH_BYTES);
+                }
+                if let Some(addr) = &observation.remote_addr {
+                    assert!(addr.len() <= MAX_STORED_ADDR_BYTES);
+                    assert!(addr.capacity() <= MAX_STORED_ADDR_BYTES);
+                }
+                if let Some(query) = &observation.query_name {
+                    assert!(query.len() <= MAX_STORED_QUERY_BYTES);
+                    assert!(query.capacity() <= MAX_STORED_QUERY_BYTES);
+                }
+                assert!(observation.answer_ips.len() <= MAX_STORED_ANSWER_IPS);
+                assert!(observation.answer_ips.capacity() <= MAX_STORED_ANSWER_IPS);
+                for ip in &observation.answer_ips {
+                    assert!(ip.len() <= MAX_STORED_ANSWER_IP_BYTES);
+                    assert!(ip.capacity() <= MAX_STORED_ANSWER_IP_BYTES);
+                }
+            }
+        }
+        assert!(engine.seen.len() <= 64);
+        assert_eq!(engine.seen.len(), engine.seen_order.len());
+
+        let per_observation_bound = std::mem::size_of::<Observation>()
+            + MAX_STORED_PATH_BYTES
+            + MAX_STORED_ADDR_BYTES
+            + MAX_STORED_QUERY_BYTES
+            + MAX_STORED_ANSWER_IPS
+                * (std::mem::size_of::<String>() + MAX_STORED_ANSWER_IP_BYTES);
+        let global_bound = 4 * 4 * per_observation_bound + 64 * 2 * 512 + 16 * 1024;
+        let first = engine.retained_bytes();
+        assert!(
+            first <= global_bound,
+            "global retained bytes {first} exceeds hard bound {global_bound}"
+        );
+
+        // 固定规模继续施加淘汰压力：全局占用不得线性增长。
+        for _ in 0..32usize {
+            let subject = Uuid::new_v4();
+            for step in 0..8i64 {
+                let at = t(step);
+                let mut file = file_at(subject, at, "placeholder");
+                file.file_path = Some(format!("{long_path}-again"));
+                engine.observe(file);
+                engine.observe(connect_at(subject, t(step), &long_remote));
+            }
+        }
+        assert!(engine.stats().subjects <= 4);
+        let after = engine.retained_bytes();
+        assert!(
+            after <= global_bound,
+            "global retained bytes {after} exceeds hard bound {global_bound} after eviction"
+        );
+        assert!(
+            after <= first + 16 * 1024,
+            "state grew unbounded after steady-state: {first} -> {after}"
+        );
+    }
+
+    /// F5：被淘汰主体的旧观测不得再与新事件成链（避免 PID/身份复用串扰）。
+    #[test]
+    fn f5_evicted_subject_state_cannot_chain_later() {
+        let mut config = BehaviorConfig::default();
+        config.max_subjects = 2;
+        let mut engine = BehaviorCorrelator::new(config);
+        let victim = Uuid::new_v4();
+        engine.observe(file_at(victim, t(0), "C:\\victim.exe"));
+        assert!(engine
+            .observe(connect_at(victim, t(1), "203.0.113.7"))
+            .len()
+            >= 1);
+        // 再次写入后，用两个新主体把 victim 挤出主体表。
+        let mut config = BehaviorConfig::default();
+        config.max_subjects = 2;
+        let mut engine = BehaviorCorrelator::new(config);
+        engine.observe(file_at(victim, t(10), "C:\\victim.exe"));
+        engine.observe(file_at(Uuid::new_v4(), t(11), "C:\\other1.exe"));
+        engine.observe(file_at(Uuid::new_v4(), t(12), "C:\\other2.exe"));
+        assert!(engine.observe(connect_at(victim, t(13), "203.0.113.7")).is_empty());
+        assert!(engine.stats().subjects_evicted >= 1);
+    }
+
+    /// F5：非法/无界配置在构造时被钳制到硬上限，运行时状态不可能被配置放大。
+    #[test]
+    fn f5_invalid_config_is_sanitized_to_hard_bounds() {
+        let huge = BehaviorConfig {
+            max_subjects: usize::MAX,
+            max_observations_per_subject: usize::MAX,
+            max_dedup_entries: usize::MAX,
+            max_scan_per_observation: usize::MAX,
+            ..BehaviorConfig::default()
+        };
+        assert!(!huge.validate());
+        let engine = BehaviorCorrelator::new(huge);
+        assert_eq!(engine.config().max_subjects, HARD_MAX_SUBJECTS);
+        assert_eq!(engine.config().max_observations_per_subject, 4_096);
+        assert_eq!(engine.config().max_dedup_entries, HARD_MAX_DEDUP_ENTRIES);
+        assert!(engine.config().validate());
+
+        let zero = BehaviorConfig {
+            max_subjects: 0,
+            max_observations_per_subject: 0,
+            max_dedup_entries: 0,
+            max_scan_per_observation: 0,
+            ..BehaviorConfig::default()
+        };
+        assert!(!zero.validate());
+        let engine = BehaviorCorrelator::new(zero);
+        assert_eq!(engine.config().max_subjects, 1);
+        assert!(engine.config().validate());
     }
 }

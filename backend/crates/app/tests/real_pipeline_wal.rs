@@ -200,3 +200,142 @@ async fn publishes_real_wal_only_pipeline_and_stops() {
     let snapshot = snapshots.borrow().clone().unwrap();
     assert_eq!(snapshot.health.status, RuntimeStatus::Stopping);
 }
+
+#[tokio::test]
+async fn monitoring_exposes_tier_breakdown_multi_window_and_wal_quota_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = AppConfig::default();
+    config.collection.wal_dir = temp.path().join("wal").to_string_lossy().into_owned();
+    config.metrics = MetricsConfig {
+        sample_interval_ms: 250,
+        history_samples: 4,
+        probe_timeout_ms: 200,
+    };
+    let db = Database::connect_sqlite(&temp.path().join("events.db"), 5_000)
+        .await
+        .unwrap();
+    aegirn_storage::run_migrations(&db).await.unwrap();
+    let paths = config.resolve_storage_paths(false).unwrap();
+    let (monitor, mut snapshots) = RuntimeMonitor::start(&config, &paths, Some(db.clone()))
+        .await
+        .unwrap();
+    let producer = monitor
+        .intake(CollectorLane::File)
+        .expect("file lane intake");
+
+    let file_event = |operation: &str, severity: Severity| {
+        UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::File,
+            Utc::now(),
+            "file-test",
+            severity,
+            serde_json::json!({"operation": operation, "path": "C:\\tmp\\monitor.txt"}),
+        )
+    };
+    let alert = UnifiedEvent::alert(
+        DeviceId::new(),
+        Utc::now(),
+        serde_json::json!({"rule_id": "test-rule"}),
+        Severity::High,
+        None,
+    );
+    let network = UnifiedEvent::new(
+        DeviceId::new(),
+        EventType::Network,
+        Utc::now(),
+        "net-test",
+        Severity::Low,
+        serde_json::json!({"remote_port": 443}),
+    );
+    for event in [
+        alert,
+        file_event("write", Severity::Medium),
+        file_event("read", Severity::Low),
+        network,
+    ] {
+        assert!(producer.send(event).await.is_accepted());
+    }
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            snapshots.changed().await.unwrap();
+            let snapshot = snapshots.borrow_and_update().clone().unwrap();
+            let ready = snapshot
+                .metrics
+                .tier_breakdown
+                .as_ref()
+                .is_some_and(|tier| tier.committed_total_events >= 4)
+                && snapshot
+                    .metrics
+                    .rate_windows
+                    .as_ref()
+                    .is_some_and(|windows| !windows.event_received.is_empty())
+                && snapshot.metrics.storage.is_some()
+                && snapshot.metrics.wal_quota.is_some();
+            if ready {
+                break snapshot;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // F3：按互斥分支的真实编码字节/提交计数分解，且唯一事件 ID 可核对。
+    let tier = snapshot.metrics.tier_breakdown.as_ref().unwrap();
+    assert!(tier.evidence_fixed.committed_events >= 1);
+    assert!(tier.t2.committed_events >= 1);
+    assert!(tier.non_open.committed_events >= 1);
+    assert!(tier.other.committed_events >= 1);
+    assert_eq!(
+        tier.committed_total_events,
+        tier.evidence_fixed.committed_events
+            + tier.t1.committed_events
+            + tier.t2.committed_events
+            + tier.non_open.committed_events
+            + tier.other.committed_events
+    );
+    assert!(tier.committed_total_bytes > 0);
+    assert!(tier.unique_event_ids >= 4);
+    assert!(tier.byte_basis.contains("36-byte record header"));
+
+    // B4：同一采样时刻的 1s/60s/5min 窗口，空窗口不补 0。
+    let windows = snapshot.metrics.rate_windows.as_ref().unwrap();
+    assert!(windows.aligned_sample_window);
+    assert!(windows
+        .event_received
+        .iter()
+        .any(|summary| summary.label == "1s"));
+    assert!(windows
+        .event_received
+        .iter()
+        .all(|summary| summary.sample_count > 0));
+
+    // R3-15/B4：物理文件字节与逻辑页字节同时暴露。
+    let storage = snapshot.metrics.storage.as_ref().unwrap();
+    assert!(storage.physical.main_bytes > 0);
+    assert!(storage.logical.page_count >= 1);
+    assert_eq!(storage.runtime.journal_mode.to_ascii_lowercase(), "wal");
+    assert_eq!(
+        storage.runtime.journal_size_limit_bytes,
+        aegirn_storage::database::DEFAULT_SQLITE_WAL_SIZE_LIMIT_BYTES
+    );
+    assert!(!storage.runtime.journal_size_limit_is_hard_limit);
+    assert!(storage.app_wal.dir_exists);
+
+    // R2-5：实际生效配置为 16 MiB 段 / 128 MiB 配额；峰值与余量可复算，未擅自提额。
+    let quota = snapshot.metrics.wal_quota.as_ref().unwrap();
+    assert_eq!(quota.max_segment_size_bytes, 16 * 1024 * 1024);
+    assert_eq!(quota.total_quota_bytes, 128 * 1024 * 1024);
+    assert_eq!(quota.segment_limit_bytes, Some(16 * 1024 * 1024));
+    assert!(quota.peak_wal_bytes.unwrap() > 0);
+    assert_eq!(
+        quota.nominal_headroom_bytes,
+        Some(128 * 1024 * 1024 - quota.peak_wal_bytes.unwrap() as i64)
+    );
+    assert!(!quota.sqlite_journal_size_limit_is_hard_limit);
+    assert!(quota.sqlite_journal_size_limit_basis.contains("not a hard quota"));
+
+    monitor.shutdown().await;
+    db.close().await;
+}

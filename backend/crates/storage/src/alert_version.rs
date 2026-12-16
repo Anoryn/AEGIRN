@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, Transaction};
@@ -180,7 +181,7 @@ pub(crate) async fn screen_alert_versions(
             continue;
         }
 
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT INTO alert_version_state \
              (alert_id, accepted_version, content_hash, tombstone, updated_at) \
              VALUES (?, ?, ?, 0, ?) \
@@ -197,6 +198,12 @@ pub(crate) async fn screen_alert_versions(
         .execute(&mut **tx)
         .await
         .map_err(|e| AEGIRNError::Database(format!("alert version state write failed: {e}")))?;
+        if result.rows_affected() != 1 {
+            return Err(AEGIRNError::Database(format!(
+                "alert version state write affected {} rows, expected 1",
+                result.rows_affected()
+            )));
+        }
 
         screen.events.push(event.clone());
         if let Some(batch) = ref_by_alert.get(alert_id.as_str()) {
@@ -215,7 +222,7 @@ async fn record_conflict(
     accepted_hash: &str,
     now: &str,
 ) -> AEGIRNResult<()> {
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO alert_version_conflict \
          (alert_id, incoming_version, accepted_version, incoming_hash, accepted_hash, detected_at) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -228,8 +235,14 @@ async fn record_conflict(
     .bind(now)
     .execute(&mut **tx)
     .await
-    .map(|_| ())
-    .map_err(|e| AEGIRNError::Database(format!("alert version conflict record failed: {e}")))
+    .map_err(|e| AEGIRNError::Database(format!("alert version conflict record failed: {e}")))?;
+    if result.rows_affected() != 1 {
+        return Err(AEGIRNError::Database(format!(
+            "alert version conflict record affected {} rows, expected 1",
+            result.rows_affected()
+        )));
+    }
+    Ok(())
 }
 
 /// 告警被删除时写入墓碑（同事务调用）。重放旧版本不会复活该告警。
@@ -240,7 +253,7 @@ pub(crate) async fn tombstone_alert_tx(
 ) -> AEGIRNResult<()> {
     let derived = derive_version(payload);
     let now = now_text();
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO alert_version_state \
          (alert_id, accepted_version, content_hash, tombstone, updated_at) \
          VALUES (?, ?, '', 1, ?) \
@@ -254,8 +267,88 @@ pub(crate) async fn tombstone_alert_tx(
     .bind(&now)
     .execute(&mut **tx)
     .await
-    .map(|_| ())
-    .map_err(|e| AEGIRNError::Database(format!("alert tombstone write failed: {e}")))
+    .map_err(|e| AEGIRNError::Database(format!("alert tombstone write failed: {e}")))?;
+    if result.rows_affected() != 1 {
+        return Err(AEGIRNError::Database(format!(
+            "alert tombstone write affected {} rows, expected 1",
+            result.rows_affected()
+        )));
+    }
+    Ok(())
+}
+
+/// 手动删除告警的结果（幂等语义：重复删除返回 deleted=false/already_deleted=true）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AlertDeleteOutcome {
+    pub alert_id: String,
+    pub deleted: bool,
+    pub already_deleted: bool,
+    pub evidence_refs_removed: u64,
+}
+
+/// 单事务手动删除告警：写入墓碑、删除告警事件（级联清理引用束/反向索引）、
+/// 重算受影响证据的引用计数与零引用安全窗。重复删除幂等且不覆盖墓碑。
+pub async fn delete_alert(
+    db: &crate::Database,
+    alert_id: &str,
+) -> AEGIRNResult<AlertDeleteOutcome> {
+    db.sqlite_pool()
+        .ok_or_else(|| AEGIRNError::Database("SQLite store unavailable".to_string()))?;
+    let mut tx = db.begin_immediate_sqlite().await?;
+    let rows: Vec<(Value,)> = sqlx::query_as(
+        "SELECT payload FROM security_event WHERE event_id = ? AND event_type = 'alert' ORDER BY event_time DESC",
+    )
+    .bind(alert_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| AEGIRNError::Database(format!("alert payload lookup failed: {e}")))?;
+    if rows.is_empty() {
+        tx.commit()
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("alert delete commit failed: {e}")))?;
+        return Ok(AlertDeleteOutcome {
+            alert_id: alert_id.to_string(),
+            deleted: false,
+            already_deleted: true,
+            evidence_refs_removed: 0,
+        });
+    }
+    let payload = rows.first().map(|(value,)| value.clone()).unwrap_or(Value::Null);
+    let refs_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM alert_evidence_index WHERE alert_id = ?",
+    )
+    .bind(alert_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| AEGIRNError::Database(format!("alert evidence ref count failed: {e}")))?;
+
+    tombstone_alert_tx(&mut tx, alert_id, &payload).await?;
+    let result = sqlx::query(
+        "DELETE FROM security_event WHERE event_id = ? AND event_type = 'alert'",
+    )
+    .bind(alert_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AEGIRNError::Database(format!("alert delete failed: {e}")))?;
+    if result.rows_affected() as usize != rows.len() {
+        return Err(AEGIRNError::Database(format!(
+            "alert delete affected {} rows, expected {}",
+            result.rows_affected(),
+            rows.len()
+        )));
+    }
+    crate::alert_evidence_store::reconcile_pin_states_tx(&mut tx)
+        .await
+        .map_err(|e| AEGIRNError::Database(format!("alert delete pin reconcile failed: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| AEGIRNError::Database(format!("alert delete commit failed: {e}")))?;
+    Ok(AlertDeleteOutcome {
+        alert_id: alert_id.to_string(),
+        deleted: true,
+        already_deleted: false,
+        evidence_refs_removed: refs_before.max(0) as u64,
+    })
 }
 
 /// 对已持久化告警写入墓碑（供删除流程/测试使用）。

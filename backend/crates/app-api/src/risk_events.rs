@@ -12,7 +12,7 @@
 
 use axum::extract::{
     rejection::{PathRejection, QueryRejection},
-    Path, Query, State,
+    Extension, Path, Query, State,
 };
 use axum::Json;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
@@ -23,6 +23,7 @@ use aegirn_storage::repositories::{EventOrder, RiskEventFilter, RiskEventReposit
 use aegirn_storage::EventRepository;
 use uuid::Uuid;
 
+use crate::audit::{begin, finish, finish_failure, RequestId};
 use crate::error::{ApiFailure, ErrorCode};
 use crate::events::{event_query, valid_time};
 use crate::state::AppState;
@@ -509,6 +510,53 @@ pub(crate) async fn evidence(
         rule_id: payload.rule_id,
         evidence: payload.evidence,
     }))
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DeleteAlertResponse {
+    alert_id: String,
+    deleted: bool,
+    already_deleted: bool,
+    evidence_refs_removed: u64,
+}
+
+/// DELETE /api/v1/risk-events/{event_id}
+///
+/// 手动删除一条告警：单事务写墓碑、清理调用方/证据引用并重算引用计数；
+/// 重复删除幂等返回 `deleted=false, already_deleted=true`；删除后重放被墓碑拒绝。
+pub(crate) async fn delete_alert(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    Path(event_id): Path<String>,
+) -> Result<Json<DeleteAlertResponse>, ApiFailure> {
+    let alert_id = Uuid::parse_str(event_id.trim())
+        .map_err(|_| ApiFailure::invalid("event_id must be a UUID"))?
+        .to_string();
+    let db = state
+        .database
+        .as_ref()
+        .ok_or_else(|| ApiFailure::new(ErrorCode::Database, "database unavailable"))?;
+    begin(&state, &request_id.0, "alert.delete", &alert_id).await?;
+    match aegirn_storage::delete_alert(db, &alert_id).await {
+        Ok(outcome) => {
+            let result = if outcome.deleted { "deleted" } else { "already_deleted" };
+            if let Err(error) = finish(&state, &request_id.0, "alert.delete", &alert_id, result).await {
+                finish_failure(&state, &request_id.0, "alert.delete", &alert_id, "audit_failed").await;
+                return Err(error);
+            }
+            Ok(Json(DeleteAlertResponse {
+                alert_id: outcome.alert_id,
+                deleted: outcome.deleted,
+                already_deleted: outcome.already_deleted,
+                evidence_refs_removed: outcome.evidence_refs_removed,
+            }))
+        }
+        Err(error) => {
+            finish_failure(&state, &request_id.0, "alert.delete", &alert_id, "failed").await;
+            tracing::error!(code = error.code(), alert_id = %alert_id, "manual alert delete failed");
+            Err(ApiFailure::new(ErrorCode::Database, "alert delete failed"))
+        }
+    }
 }
 
 pub(crate) async fn rules() -> Json<RulesResponse> {

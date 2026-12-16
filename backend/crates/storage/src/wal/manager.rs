@@ -37,6 +37,8 @@ pub struct WalSpaceUsage {
     /// Segment 数量。
     pub segments: usize,
     pub current_segment_bytes: u64,
+    /// 配置的单段上限（字节）。用于复算配额与轮转余量。
+    pub segment_limit_bytes: u64,
     pub available_quota_bytes: u64,
     pub quota_warning: bool,
     pub disk_space_low: bool,
@@ -50,6 +52,8 @@ struct WalOperations {
     sync_failures: AtomicU64,
     appended_events: AtomicU64,
     synced_on_append_events: AtomicU64,
+    /// 实测 WAL 目录文件字节的峰值（每次空间状态更新时以真实目录扫描值更新）。
+    peak_wal_bytes: AtomicU64,
     last_error_ms: AtomicI64,
     append_latency: LatencyHistogram,
     sync_latency: LatencyHistogram,
@@ -72,6 +76,8 @@ pub struct WalMetrics {
     pub sync_failures: u64,
     pub appended_events: u64,
     pub synced_on_append_events: u64,
+    /// 实测 WAL 目录物理文件字节峰值（不含子目录；与 `space.wal_bytes` 同口径）。
+    pub peak_wal_bytes: u64,
     pub last_error_at: Option<DateTime<Utc>>,
     pub append_latency: Option<LatencySnapshot>,
     pub sync_latency: Option<LatencySnapshot>,
@@ -161,6 +167,9 @@ impl WalInner {
             return Ok(());
         }
         let usage = self.dir_size();
+        self.operations
+            .peak_wal_bytes
+            .fetch_max(usage, Ordering::Relaxed);
         let warning_bytes =
             self.config.total_quota_bytes * self.config.space_warning_pct as u64 / 100;
         if usage >= warning_bytes {
@@ -562,6 +571,7 @@ impl WalManager {
                 .operations
                 .synced_on_append_events
                 .load(Ordering::Relaxed),
+            peak_wal_bytes: self.operations.peak_wal_bytes.load(Ordering::Relaxed),
             last_error_at: match self.operations.last_error_ms.load(Ordering::Relaxed) {
                 0 => None,
                 millis => DateTime::from_timestamp_millis(millis),
@@ -572,6 +582,13 @@ impl WalManager {
         };
         drop(inner);
         metrics.space = measure_space(&config, current_path.as_deref()).ok();
+        if let Some(space) = metrics.space.as_ref() {
+            // 采样本身也是真实目录扫描，可补齐峰值（例如重启后峰值从 0 开始）。
+            self.operations
+                .peak_wal_bytes
+                .fetch_max(space.wal_bytes, Ordering::Relaxed);
+            metrics.peak_wal_bytes = self.operations.peak_wal_bytes.load(Ordering::Relaxed);
+        }
         if matches!(metrics.status, WalStatus::Healthy)
             && metrics
                 .space
@@ -702,6 +719,7 @@ fn measure_space(
         disk_free_bytes: disk_free,
         segments,
         current_segment_bytes,
+        segment_limit_bytes: config.max_segment_size,
         available_quota_bytes: config.total_quota_bytes.saturating_sub(wal_bytes),
         quota_warning: warning,
         disk_space_low: disk_free < config.min_free_disk_bytes,
@@ -1042,6 +1060,43 @@ mod tests {
         let (_, report) = WalManager::open(cfg).unwrap();
         assert!(report.corruptions.is_empty());
         assert!(report.replay_events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn peak_wal_bytes_is_measured_from_directory_scans_and_reports_segment_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WalConfig {
+            dir: dir.path().to_path_buf(),
+            max_segment_size: 1024,
+            total_quota_bytes: 4096,
+            min_free_disk_bytes: 0,
+            flush: FlushPolicy::EveryRecord,
+            ..Default::default()
+        };
+        let (wal, _) = WalManager::open(cfg.clone()).unwrap();
+        for _ in 0..8 {
+            let _ = wal.append(&sample_event()).await.unwrap();
+        }
+        let metrics = wal.metrics().unwrap();
+        let space = metrics.space.as_ref().unwrap();
+        assert_eq!(space.quota_bytes, cfg.total_quota_bytes);
+        assert_eq!(space.segment_limit_bytes, cfg.max_segment_size);
+        assert!(space.segments >= 1);
+        assert!(
+            metrics.peak_wal_bytes >= space.wal_bytes,
+            "peak must cover the latest measured directory size"
+        );
+        // 独立复算目录物理字节（只计顶层文件，与 measure_space 同口径）。
+        let actual: u64 = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .sum();
+        assert_eq!(space.wal_bytes, actual);
+        assert!(metrics.peak_wal_bytes >= actual);
+        wal.shutdown().await.unwrap();
     }
 
     #[tokio::test]

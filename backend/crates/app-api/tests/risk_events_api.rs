@@ -162,3 +162,91 @@ async fn valid_list_without_database_fails_closed_and_rules_are_readable() {
         ));
     }
 }
+
+
+async fn delete(router: &axum::Router, path: &str, authorized: bool) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(Method::DELETE).uri(path);
+    if authorized {
+        builder = builder.header("authorization", format!("Bearer {TOKEN}"));
+    }
+    let response = router
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// DELETE /api/v1/risk-events/{event_id}：手动删除告警 API 回归（幂等/墓碑/证据引用/重放）。
+#[tokio::test]
+async fn delete_alert_api_is_idempotent_tombstoned_and_replay_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::connect_sqlite(&dir.path().join("delete-alert.db"), 5_000)
+        .await
+        .unwrap();
+    aegirn_storage::run_migrations(&db).await.unwrap();
+    let source = aegirn_event_model::UnifiedEvent::new(
+        aegirn_app_common::DeviceId::new(),
+        aegirn_event_model::EventType::File,
+        Utc::now(),
+        "alert-delete-test",
+        aegirn_event_model::Severity::Low,
+        serde_json::json!({}),
+    );
+    let evidence = source.event_id.to_string();
+    let alert = aegirn_event_model::UnifiedEvent::new(
+        aegirn_app_common::DeviceId::new(),
+        aegirn_event_model::EventType::Alert,
+        Utc::now(),
+        "alert-delete-test",
+        aegirn_event_model::Severity::High,
+        serde_json::json!({
+            "rule_id": "delete.api.test",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence]
+        }),
+    );
+    let alert_id = alert.event_id.to_string();
+    aegirn_storage::BatchWriter::new(Default::default())
+        .unwrap()
+        .write_batch(&db, &[source, alert.clone()])
+        .await
+        .unwrap();
+    let router = build_router(state(Some(db.clone())));
+
+    let (status, body) = delete(&router, &format!("/api/v1/risk-events/{alert_id}"), true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], true);
+    assert_eq!(body["already_deleted"], false);
+    assert_eq!(body["evidence_refs_removed"], 1);
+
+    let (status, body) = delete(&router, &format!("/api/v1/risk-events/{alert_id}"), true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], false);
+    assert_eq!(body["already_deleted"], true);
+    assert_eq!(body["evidence_refs_removed"], 0);
+
+    let replay = aegirn_storage::BatchWriter::new(Default::default())
+        .unwrap()
+        .write_batch(&db, &[alert])
+        .await
+        .unwrap();
+    assert_eq!(replay.inserted, 0);
+    assert!(replay.suppressed_stale >= 1);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+        .bind(&alert_id)
+        .fetch_one(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    let tombstone: i64 =
+        sqlx::query_scalar("SELECT tombstone FROM alert_version_state WHERE alert_id = ?")
+            .bind(&alert_id)
+            .fetch_one(db.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(tombstone, 1);
+    db.close().await;
+}

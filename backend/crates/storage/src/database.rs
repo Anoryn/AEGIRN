@@ -183,6 +183,11 @@ impl Database {
         Some(&self.pool)
     }
 
+    /// SQLite 主库文件路径（容量/迁移阶段测量使用，只读访问）。
+    pub fn sqlite_path(&self) -> &Path {
+        &self.sqlite_path
+    }
+
     /// 开启 SQLite 事务（测试/只读场景使用）。
     #[allow(dead_code)]
     pub(crate) async fn begin_sqlite(&self) -> AEGIRNResult<sqlx::Transaction<'_, sqlx::Sqlite>> {
