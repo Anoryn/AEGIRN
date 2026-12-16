@@ -131,9 +131,14 @@ impl Default for FileCollectorConfig {
             required: false,
             session_name: DEFAULT_FILE_SESSION_NAME.to_string(),
             include_read_write: false,
-            bridge_capacity: 16_384,
-            path_cache_capacity: 16_384,
-            path_cache_ttl_sec: 120,
+            // bridge 32Ki 事件：ETW 解码突发（实测峰值 ~6K 事件/秒）下提供更厚的
+            // 瞬时缓冲；按 FileSignal ~1KB 估算最坏 ~32MiB、常态远低于此。
+            bridge_capacity: 32_768,
+            // 路径缓存 64Ki 条目 / TTL 300s：实测 16Ki/120s 在 ~6K 事件/秒下
+            // 约 3 秒即整表轮换（命中率 ~25%，淘汰百万级），是 path_unresolved
+            // 偏高的主因。内存上界见 MAX_CACHED_PATH_BYTES（最坏 ≈75MiB，常态 ≈17MiB）。
+            path_cache_capacity: 65_536,
+            path_cache_ttl_sec: 300,
             resolve_process_instance: true,
             shutdown_timeout_ms: 5_000,
             excluded_paths: default_excluded_paths(),

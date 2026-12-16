@@ -59,7 +59,19 @@ pub struct PathCacheStats {
     pub releases: u64,
     pub objects: u64,
     pub keys: u64,
+    /// 当前缓存条目占用的路径字节量（实测，不含 Rust 结构开销）。
+    pub cached_path_bytes: u64,
+    /// 内存上界（字节）：`capacity × MAX_CACHED_PATH_BYTES`。实测值超过该值
+    /// 即为实现错误；真实占用 ≈ 实测字节 + 每条目约 120B 结构开销。
+    pub memory_bound_bytes: u64,
 }
+
+/// 单条缓存路径的最大字节数（UTF-8）。超过该长度的路径不缓存（解析仍按 miss 处理）。
+///
+/// 内存上界推算：`capacity × 1024B + capacity × ~120B 结构开销`。
+/// 默认容量 65,536 时最坏 ≈ 75MiB、常态（路径 ~150B）≈ 17MiB；
+/// 容量与 TTL 均可配置，绝对上界恒成立。
+pub const MAX_CACHED_PATH_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
@@ -94,6 +106,8 @@ pub struct FilePathCache {
     evictions: u64,
     expired: u64,
     releases: u64,
+    /// 当前所有条目的路径字节总量（实测内存占用口径）。
+    path_bytes: u64,
 }
 
 impl FilePathCache {
@@ -110,6 +124,7 @@ impl FilePathCache {
             evictions: 0,
             expired: 0,
             releases: 0,
+            path_bytes: 0,
         }
     }
 
@@ -118,6 +133,7 @@ impl FilePathCache {
     }
 
     pub fn stats(&self) -> PathCacheStats {
+        let memory_bound = self.capacity as u64 * MAX_CACHED_PATH_BYTES as u64;
         PathCacheStats {
             insertions: self.insertions,
             hits: self.hits,
@@ -127,10 +143,13 @@ impl FilePathCache {
             releases: self.releases,
             objects: self.objects.len() as u64,
             keys: self.keys.len() as u64,
+            cached_path_bytes: self.path_bytes,
+            memory_bound_bytes: memory_bound,
         }
     }
 
-    /// 记录一次已观测的关联。路径为空或标识缺失时不做任何事（不写入空路径）。
+    /// 记录一次已观测的关联。路径为空、超长（> MAX_CACHED_PATH_BYTES）或标识缺失时
+    /// 不做任何事（不写入空路径；超长路径只参与本次事件、不进入缓存，解析按 miss 处理）。
     pub fn observe(
         &mut self,
         file_object: Option<u64>,
@@ -142,14 +161,23 @@ impl FilePathCache {
         if path.is_empty() {
             return;
         }
+        // 内存硬上界的一部分：超长路径不缓存。绝大多数真实路径 < 260 字符（MAX_PATH），
+        // 超过 1024 字节的路径极少且缓存收益为负。
+        if path.len() > MAX_CACHED_PATH_BYTES {
+            return;
+        }
         if let Some(object) = file_object {
-            self.objects.insert(
+            if let Some(old) = self.objects.insert(
                 object,
                 Entry {
                     path: path.to_string(),
                     observed_at: at,
                 },
-            );
+            ) {
+                // 覆盖旧条目：先扣减旧路径字节，避免重复计数。
+                self.path_bytes = self.path_bytes.saturating_sub(old.path.len() as u64);
+            }
+            self.path_bytes = self.path_bytes.saturating_add(path.len() as u64);
             self.order.push_back(Queued {
                 id: object,
                 slot: Slot::Object,
@@ -157,13 +185,16 @@ impl FilePathCache {
             });
         }
         if let Some(key) = file_key {
-            self.keys.insert(
+            if let Some(old) = self.keys.insert(
                 key,
                 Entry {
                     path: path.to_string(),
                     observed_at: at,
                 },
-            );
+            ) {
+                self.path_bytes = self.path_bytes.saturating_sub(old.path.len() as u64);
+            }
+            self.path_bytes = self.path_bytes.saturating_add(path.len() as u64);
             self.order.push_back(Queued {
                 id: key,
                 slot: Slot::Key,
@@ -210,10 +241,16 @@ impl FilePathCache {
     pub fn release(&mut self, file_object: Option<u64>, file_key: Option<u64>) {
         let mut removed = false;
         if let Some(object) = file_object {
-            removed |= self.objects.remove(&object).is_some();
+            if let Some(entry) = self.objects.remove(&object) {
+                self.path_bytes = self.path_bytes.saturating_sub(entry.path.len() as u64);
+                removed = true;
+            }
         }
         if let Some(key) = file_key {
-            removed |= self.keys.remove(&key).is_some();
+            if let Some(entry) = self.keys.remove(&key) {
+                self.path_bytes = self.path_bytes.saturating_sub(entry.path.len() as u64);
+                removed = true;
+            }
         }
         if removed {
             self.releases += 1;
@@ -228,7 +265,10 @@ impl FilePathCache {
         let entry = map.get(&id)?;
         if (at - entry.observed_at).num_seconds() > self.ttl_sec {
             self.expired += 1;
-            map.remove(&id);
+            let entry = map.remove(&id);
+            if let Some(entry) = entry {
+                self.path_bytes = self.path_bytes.saturating_sub(entry.path.len() as u64);
+            }
             return None;
         }
         Some(entry.path.clone())
@@ -248,7 +288,9 @@ impl FilePathCache {
                 .get(&queued.id)
                 .is_some_and(|entry| entry.observed_at == queued.observed_at);
             if removable {
-                map.remove(&queued.id);
+                if let Some(entry) = map.remove(&queued.id) {
+                    self.path_bytes = self.path_bytes.saturating_sub(entry.path.len() as u64);
+                }
                 self.evictions += 1;
             }
         }
@@ -361,5 +403,46 @@ mod tests {
         cache.observe(Some(1), Some(2), "   ", at(0));
         assert_eq!(cache.stats().insertions, 0);
         assert!(cache.resolve(Some(1), Some(2), at(1)).is_none());
+    }
+
+    #[test]
+    fn oversized_paths_are_not_cached_memory_bound_holds() {
+        let mut cache = FilePathCache::new(4, 600);
+        let long = "C:\\".to_string() + &"a".repeat(MAX_CACHED_PATH_BYTES + 1);
+        cache.observe(Some(1), None, &long, at(0));
+        // 超长路径不进入缓存（内存上界的一部分），解析按 miss 处理。
+        assert!(cache.resolve(Some(1), None, at(1)).is_none());
+        assert_eq!(cache.stats().cached_path_bytes, 0);
+
+        // 正常路径计入实测字节，且不超过 capacity × MAX_CACHED_PATH_BYTES。
+        let mut expected_bytes = 0u64;
+        for i in 0..4u64 {
+            let path = format!(r"C:\Temp\file{i}.txt");
+            expected_bytes += path.len() as u64;
+            cache.observe(Some(i + 10), None, &path, at(0));
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.cached_path_bytes, expected_bytes);
+        assert!(stats.cached_path_bytes <= stats.memory_bound_bytes);
+        assert_eq!(
+            stats.memory_bound_bytes,
+            (4 * MAX_CACHED_PATH_BYTES) as u64
+        );
+    }
+
+    #[test]
+    fn eviction_and_expiry_reclaim_path_bytes() {
+        let mut cache = FilePathCache::new(2, 60);
+        cache.observe(Some(1), None, r"C:\Temp\a.txt", at(0));
+        cache.observe(Some(2), None, r"C:\Temp\b.txt", at(1));
+        cache.observe(Some(3), None, r"C:\Temp\ccc.txt", at(2)); // 触发淘汰
+        let stats = cache.stats();
+        assert_eq!(stats.evictions, 1);
+        assert!(stats.cached_path_bytes <= stats.memory_bound_bytes);
+        // TTL 过期同样回收字节。
+        cache.observe(Some(9), None, r"C:\Temp\d.txt", at(10));
+        assert!(cache.resolve(Some(9), None, at(200)).is_none(), "TTL 过期");
+        let after = cache.stats();
+        assert!(after.cached_path_bytes < stats.cached_path_bytes + 9);
     }
 }
