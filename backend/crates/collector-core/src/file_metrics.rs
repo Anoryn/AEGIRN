@@ -149,6 +149,11 @@ impl FileMetricsSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_resolver::FilePathCache;
+
+    fn at(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+    }
 
     #[test]
     fn snapshot_reflects_counters_and_loss() {
@@ -187,5 +192,34 @@ mod tests {
         assert_eq!(snapshot.opens_suppressed, 1);
         assert!(!snapshot.has_loss(), "有意抑制不计为丢失");
         assert!(snapshot.summary().contains("opens_suppressed=1"));
+    }
+
+    /// 生产指标链路：`snapshot(Some(cache.stats()))` 必须透传真实缓存快照
+    /// （file_collector.rs `cache_snapshot()` → 本方法 → `FileMetricsSnapshot.path_cache`），
+    /// 不得出现默认值/占位值；`None` 时字段省略序列化。
+    #[test]
+    fn snapshot_passes_through_live_cache_stats_not_defaults() {
+        let mut cache = FilePathCache::new(4, 600);
+        cache.observe(Some(1), Some(2), r"C:\Temp\a.txt", at(0));
+        let _ = cache.resolve(Some(1), Some(2), at(1));
+        let _ = cache.resolve(Some(9), None, at(1));
+        let live = cache.stats();
+
+        let metrics = FileCollectorMetrics::default();
+        let snapshot = metrics.snapshot(Some(live));
+        let reported = snapshot.path_cache.expect("真实快照必须存在");
+        assert_eq!(reported, live);
+        assert_eq!(reported.insertions, 1);
+        assert_eq!(reported.hits, 1);
+        assert_eq!(reported.misses, 1);
+        assert_eq!(reported.hit_rate(), Some(0.5));
+        assert_ne!(
+            reported,
+            PathCacheStats::default(),
+            "不得用默认/测试值冒充生产快照"
+        );
+        // 无缓存时（如 try_lock 失败）省略字段，不伪造零值快照。
+        let without = metrics.snapshot(None);
+        assert!(without.path_cache.is_none());
     }
 }

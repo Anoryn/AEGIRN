@@ -73,7 +73,9 @@ impl PathCacheStats {
         (total > 0).then(|| self.hits as f64 / total as f64)
     }
 
-    /// 淘汰占实际插入的比例；insertions=0 时返回 None。
+    /// 淘汰占实际插入（观测次数）的比例；insertions=0 时返回 None，不伪造 0。
+    /// 口径说明：一次观测最多写入 object+key 两个槽位，故分母是"观测次数"而非
+    /// "条目数"，该比率可能大于 1（两个槽位均被淘汰时最多趋近 2）。
     pub fn eviction_rate(&self) -> Option<f64> {
         (self.insertions > 0).then(|| self.evictions as f64 / self.insertions as f64)
     }
@@ -86,6 +88,12 @@ impl PathCacheStats {
 /// 容量与 TTL 均可配置，绝对上界恒成立。
 pub const MAX_CACHED_PATH_BYTES: usize = 1024;
 
+/// 缓存键构成（记录）：内核文件对象指针（每句柄唯一）+ 文件键（FCB，跨句柄）。
+/// **不含 PID**——对象指针/FCB 由内核分配、跨进程空间不冲突，进程无关；
+/// PID 复用只影响进程实例追踪（`InstanceTracker`，见 `process_unmatched`），
+/// 不影响本缓存。指针复用风险由 `release`（Close 释放）+ 重新 `Create` 覆盖 + TTL
+/// 三重机制收敛，见模块级"已知限制"。
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Object,
@@ -96,6 +104,9 @@ enum Slot {
 struct Entry {
     path: String,
     observed_at: DateTime<Utc>,
+    /// 单调递增的插入序号：同一时间戳的覆盖也产生新序号，
+    /// 使淘汰队列能区分"旧观测的残留队列项"与"当前条目"。
+    serial: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +114,7 @@ struct Queued {
     id: u64,
     slot: Slot,
     observed_at: DateTime<Utc>,
+    serial: u64,
 }
 
 /// 有界的文件对象/文件键 → 路径关联缓存。
@@ -121,6 +133,8 @@ pub struct FilePathCache {
     releases: u64,
     /// 当前所有条目的路径字节总量（实测内存占用口径）。
     path_bytes: u64,
+    /// 下一次插入使用的单调序号（Entry.serial / Queued.serial 的来源）。
+    next_serial: u64,
 }
 
 impl FilePathCache {
@@ -138,6 +152,7 @@ impl FilePathCache {
             expired: 0,
             releases: 0,
             path_bytes: 0,
+            next_serial: 0,
         }
     }
 
@@ -179,12 +194,20 @@ impl FilePathCache {
         if path.len() > MAX_CACHED_PATH_BYTES {
             return;
         }
+        // 标识缺失：与文档语义一致，不计数、不写队列（否则 insertion 与
+        // eviction_rate 分母会被虚增）。
+        if file_object.is_none() && file_key.is_none() {
+            return;
+        }
+        self.next_serial += 1;
+        let serial = self.next_serial;
         if let Some(object) = file_object {
             if let Some(old) = self.objects.insert(
                 object,
                 Entry {
                     path: path.to_string(),
                     observed_at: at,
+                    serial,
                 },
             ) {
                 // 覆盖旧条目：先扣减旧路径字节，避免重复计数。
@@ -195,6 +218,7 @@ impl FilePathCache {
                 id: object,
                 slot: Slot::Object,
                 observed_at: at,
+                serial,
             });
         }
         if let Some(key) = file_key {
@@ -203,6 +227,7 @@ impl FilePathCache {
                 Entry {
                     path: path.to_string(),
                     observed_at: at,
+                    serial,
                 },
             ) {
                 self.path_bytes = self.path_bytes.saturating_sub(old.path.len() as u64);
@@ -212,6 +237,7 @@ impl FilePathCache {
                 id: key,
                 slot: Slot::Key,
                 observed_at: at,
+                serial,
             });
         }
         self.insertions += 1;
@@ -287,7 +313,9 @@ impl FilePathCache {
         Some(entry.path.clone())
     }
 
-    /// 容量控制：按观测顺序淘汰最旧条目。队列条目过期（对应条目已被覆盖或释放）时直接跳过。
+    /// 容量控制：按观测顺序淘汰最旧条目。队列条目过期（对应条目已被覆盖或释放）
+    /// 时直接跳过；匹配以单调 `serial` 判定——即使覆盖发生在同一时间戳，
+    /// 残留的旧队列项也不会误淘汰当前新条目。
     fn enforce_capacity(&mut self) {
         while self.objects.len() + self.keys.len() > self.capacity {
             let Some(queued) = self.order.pop_front() else {
@@ -299,7 +327,7 @@ impl FilePathCache {
             };
             let removable = map
                 .get(&queued.id)
-                .is_some_and(|entry| entry.observed_at == queued.observed_at);
+                .is_some_and(|entry| entry.serial == queued.serial);
             if removable {
                 if let Some(entry) = map.remove(&queued.id) {
                     self.path_bytes = self.path_bytes.saturating_sub(entry.path.len() as u64);
@@ -321,11 +349,13 @@ impl FilePathCache {
                 id: *id,
                 slot: Slot::Object,
                 observed_at: entry.observed_at,
+                serial: entry.serial,
             })
             .chain(self.keys.iter().map(|(id, entry)| Queued {
                 id: *id,
                 slot: Slot::Key,
                 observed_at: entry.observed_at,
+                serial: entry.serial,
             }))
             .collect();
         queued.sort_by_key(|item| item.observed_at);
@@ -534,5 +564,139 @@ mod tests {
         let resolved = cache.resolve(Some(7), Some(9), at(4)).unwrap();
         assert_eq!(resolved.path, r"C:\Temp\new.txt");
         assert_ne!(resolved.path, r"C:\Temp\old.txt");
+    }
+
+    /// 除零冷启动：0 请求时 hit_rate/eviction_rate 必须为 None（不伪造 0 或 NaN）。
+    #[test]
+    fn cold_start_rates_are_none_not_zero() {
+        let cache = FilePathCache::new(8, 600);
+        let stats = cache.stats();
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 0);
+        assert_eq!(stats.insertions, 0);
+        assert_eq!(stats.hit_rate(), None, "0 请求不得伪造命中率");
+        assert_eq!(stats.eviction_rate(), None, "0 插入不得伪造淘汰率");
+        assert_eq!(stats.cached_path_bytes, 0);
+        assert_eq!(stats.memory_bound_bytes, 8 * MAX_CACHED_PATH_BYTES as u64);
+    }
+
+    /// 并发计数原子性（生产同款 Arc<Mutex<>> 包装）：4 线程各 observe/resolve 500 次，
+    /// 计数必须与操作总数严格一致，不丢不重。
+    #[test]
+    fn concurrent_counters_match_exact_operation_totals() {
+        use std::sync::{Arc, Mutex};
+        let cache = Arc::new(Mutex::new(FilePathCache::new(16, 600)));
+        const THREADS: u64 = 4;
+        const ITERS: u64 = 500;
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let cache = cache.clone();
+                scope.spawn(move || {
+                    for index in 0..ITERS {
+                        let id = (thread * 100 + index % 24) as u64;
+                        let path = format!(r"C:\Temp\t{thread}\f{}.txt", index % 24);
+                        let mut guard = cache.lock().unwrap();
+                        guard.observe(Some(id), Some(id + 500), &path, at((index % 100) as i64));
+                        let _ = guard.resolve(Some(id), Some(id + 500), at((index % 100) as i64));
+                        if index % 7 == 0 {
+                            guard.release(Some(id), Some(id + 500));
+                        }
+                    }
+                });
+            }
+        });
+        let stats = cache.lock().unwrap().stats();
+        // 每线程恰好 500 次 observe（object+key 双槽计入一次 insertion）与 500 次 resolve。
+        assert_eq!(stats.insertions, THREADS * ITERS, "insertions 不丢不重");
+        assert_eq!(
+            stats.hits + stats.misses,
+            THREADS * ITERS,
+            "resolve 计数必须闭合（每次恰记一次 hit 或 miss）"
+        );
+        assert!(stats.hit_rate().is_some());
+        assert!(stats.eviction_rate().is_some());
+        assert!(stats.objects + stats.keys <= 16);
+        assert!(stats.cached_path_bytes <= stats.memory_bound_bytes);
+    }
+
+    /// 缺陷回归：同时间戳覆盖后，残留的旧队列项不得把"刚覆盖的新条目"当旧条目
+    /// 淘汰——应淘汰真正的最旧条目（obj2）。
+    #[test]
+    fn identical_timestamp_overwrite_keeps_fresh_entry_in_eviction_order() {
+        let mut cache = FilePathCache::new(2, 600);
+        cache.observe(Some(1), None, r"C:\Temp\A.txt", at(0));
+        cache.observe(Some(2), None, r"C:\Temp\B.txt", at(0));
+        // 同时间戳覆盖 obj1：新条目与旧队列项 observed_at 相同，只有 serial 能区分。
+        cache.observe(Some(1), None, r"C:\Temp\C.txt", at(0));
+        cache.observe(Some(3), None, r"C:\Temp\D.txt", at(1)); // 触发一次淘汰
+        // 正确行为：淘汰最旧的 obj2；obj1 保留最新路径 C.txt。
+        assert_eq!(cache.stats().evictions, 1);
+        assert_eq!(
+            cache.resolve(Some(1), None, at(1)).map(|r| r.path),
+            Some(r"C:\Temp\C.txt".to_string()),
+            "同时间戳覆盖的新条目不得被残留队列项误淘汰"
+        );
+        assert!(cache.resolve(Some(2), None, at(1)).is_none(), "应淘汰最旧的 obj2");
+    }
+
+    /// 标识缺失（object 与 key 均为 None）不计数、不写字节，与文档语义一致。
+    #[test]
+    fn observe_without_identifiers_is_not_counted() {
+        let mut cache = FilePathCache::new(8, 600);
+        cache.observe(None, None, r"C:\Temp\a.txt", at(0));
+        let stats = cache.stats();
+        assert_eq!(stats.insertions, 0);
+        assert_eq!(stats.cached_path_bytes, 0);
+        assert_eq!(stats.objects + stats.keys, 0);
+    }
+
+    /// 字节记账全路径闭环：插入（双槽）→ 覆盖 → 释放 → 过期，每一步精确对账。
+    #[test]
+    fn byte_accounting_closes_loop_across_insert_overwrite_release_and_expiry() {
+        let mut cache = FilePathCache::new(8, 60);
+        let p1 = r"C:\Temp\x"; // 10 字节
+        cache.observe(Some(1), Some(9), p1, at(0));
+        assert_eq!(cache.stats().cached_path_bytes, (p1.len() * 2) as u64, "object+key 双槽各计一次");
+
+        // 覆盖 object 槽：扣旧（10）加新（12），key 槽不变。
+        let p2 = r"C:\Temp\xyz"; // 12 字节
+        cache.observe(Some(1), None, p2, at(1));
+        assert_eq!(cache.stats().cached_path_bytes, (p1.len() + p2.len()) as u64);
+
+        // Close 释放双槽：全部回收。
+        cache.release(Some(1), Some(9));
+        assert_eq!(cache.stats().cached_path_bytes, 0);
+        assert_eq!(cache.stats().releases, 1);
+
+        // TTL 过期回收：不漏计。
+        cache.observe(Some(5), None, p1, at(10));
+        assert_eq!(cache.stats().cached_path_bytes, p1.len() as u64);
+        assert!(cache.resolve(Some(5), None, at(71)).is_none(), "TTL 过期");
+        assert_eq!(cache.stats().cached_path_bytes, 0, "过期后字节必须归零");
+        assert_eq!(cache.stats().expired, 1);
+    }
+
+    /// 缓存键 = 内核文件对象指针 + 文件键（FCB），不含 PID：不同"进程"（此处以
+    /// 独立 object/key 标识模拟）互不串号；同一标识被复用时按"最后观测获胜"。
+    #[test]
+    fn cache_keys_are_pid_independent_last_observation_wins() {
+        let mut cache = FilePathCache::new(8, 600);
+        // 进程 A（对象 100/键 200）与进程 B（对象 300/键 400）天然隔离。
+        cache.observe(Some(100), Some(200), r"C:\ProcA\a.txt", at(0));
+        cache.observe(Some(300), Some(400), r"C:\ProcB\b.txt", at(0));
+        assert_eq!(
+            cache.resolve(Some(100), Some(200), at(1)).map(|r| r.path),
+            Some(r"C:\ProcA\a.txt".to_string())
+        );
+        assert_eq!(
+            cache.resolve(Some(300), Some(400), at(1)).map(|r| r.path),
+            Some(r"C:\ProcB\b.txt".to_string())
+        );
+        // 内核复用同一对象指针/文件键（新进程 Create）：必须取新路径，不留旧进程路径。
+        cache.release(Some(100), Some(200));
+        cache.observe(Some(100), Some(200), r"C:\ProcC\c.txt", at(2));
+        let resolved = cache.resolve(Some(100), Some(200), at(3)).unwrap();
+        assert_eq!(resolved.path, r"C:\ProcC\c.txt");
+        assert_ne!(resolved.path, r"C:\ProcA\a.txt");
     }
 }
