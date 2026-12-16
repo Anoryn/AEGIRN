@@ -160,6 +160,26 @@ impl Database {
         .map_err(|e| {
             AEGIRNError::Database(format!("cannot initialize evidence pin allocator: {}", sanitize_db_error(&e)))
         })?;
+        // 防御性推进（与迁移 0009 的防御 UPDATE 同语义）：分配器行存在但落后于
+        // 字典已用 pin_id 时（例如回退到旧代码写入后再升级、手工恢复字典），
+        // 把高水位推进到已用最大值之后，避免后续分配撞主键。该修复不依赖迁移
+        // 重跑（sqlx 不会重复执行已应用的迁移），在每次建库连接时幂等生效。
+        sqlx::query(
+            "UPDATE evidence_pin_allocator \
+             SET high_water_pin_id = COALESCE((SELECT MAX(pin_id) FROM evidence_id_map), 0), \
+                 next_pin_id = COALESCE((SELECT MAX(pin_id) FROM evidence_id_map), 0) + 1, \
+                 exhausted = 0 \
+             WHERE singleton = 1 \
+               AND next_pin_id <= COALESCE((SELECT MAX(pin_id) FROM evidence_id_map), 0)",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|e| {
+            AEGIRNError::Database(format!(
+                "cannot advance evidence pin allocator high water: {}",
+                sanitize_db_error(&e)
+            ))
+        })?;
         info!(path = %path.display(), "sqlite database connection pool established");
         Ok(Self {
             pool,
