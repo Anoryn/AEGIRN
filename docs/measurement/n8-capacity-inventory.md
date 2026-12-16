@@ -29,7 +29,7 @@
 | 限制名称 | 代码默认值 | 实际生效值 | 单位 | 统计范围 | 类型 | 执行位置 | 触发行为 | 关联限制 |
 |---|---|---|---|---|---|---|---|---|
 | `db_capacity_bytes` | 2 GiB（`model.rs:152`） | **1,610,612,736**（config.json） | 字节 | 主库+`-wal`+`-shm` 三件套 + WAL 段目录 + 日志目录 + 隔离区（递归，去重去侧车） | 软阈值（应用层准入保护，无文件系统硬配额） | `aegirn_config/src/model.rs:106`（定义）；`aegirn_app/src/monitoring.rs:258`（构造 guard）；`aegirn_storage/src/retention.rs:94`（`evaluate_capacity`）、:112（`next_capacity_state`） | `used >= capacity` → Protect：普通事件写入被丢弃 | 关联 2.3 观测间隔、2.4 磁盘线 |
-| `db_warning_pct` | 80 | 80 | % | 同上 | 软阈值 | `model.rs:108`；`retention.rs:101` | `used >= 80%*预算`（=1,288,490,188 B）→ Warning，仅告警不限写 | — |
+| `db_warning_pct` | 70（代码默认，见 `c29495a`） | 80（生产 config 显式覆盖） | % | 同上 | 软阈值 | `model.rs:184`；`retention.rs:123` | `used >= warning_pct*预算`；按生产 80% 为 1,288,490,188 B → Warning，仅告警不限写 | — |
 | recovery_pct（滞回线） | `DEFAULT_RECOVERY_PCT=90`（`retention.rs:66`） | 90（**不可配置**，代码常量） | % | 同上 | 软阈值 | `retention.rs:126`、:128-141 | Protect 退出需 `used < 90%*预算`（=1,449,551,462 B）→ Recovery；`< 80%` 才回 Normal | 与 warning_pct 取 max 防抖（`retention.rs:195`） |
 | `capacity_interval_sec` | 30 | 30（clamp 5..=3600） | 秒 | 独立容量观测任务采样间隔 | 观测节奏 | `model.rs:131,167`；`monitoring.rs:697`（clamp） | 每 30s 刷新一次 `used_bytes`/状态；两次采样间写入不设闸 | 关联 §4 激活时序 |
 | 容量观测失败处理 | — | 保留旧值+标记 stale | — | `observe_failed()` | 观测语义 | `retention.rs:316`；`monitoring.rs:723-744` | 观测失败不清零 `used_bytes`、不伪报 Normal，health 端暴露 `observation_stale` | — |

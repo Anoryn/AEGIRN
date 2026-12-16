@@ -4,7 +4,7 @@
 
 | 模块 | Commit | 内容 |
 |---|---|---|
-| 治理核心 | `d414d64` | 四级水位状态机 Normal→Warning(80%)→Pressure(85%)→Strict(95%)→Protect(100%)+Recovery 滞回 90%；高危预留 `db_critical_reserve_pct=5`（普通硬限=`capacity*(1-reserve)`，`dropped_reserve⊆dropped_ordinary`）；加压边沿有界清理 `observe_capacity_and_respond`（开关 `auto_cleanup_on_pressure`，默认 false）；低价值摘要抑制（`suppress_low_value_on_pressure`，triggers≤1 或 digest_seq≥1，检测侧不受影响）；清理顺序 统计→过期普通→重要→进程→证据 GC；保护表清单（identity_user/device_registry/audit_log/system_setting/trust_list/quarantine_record/_sqlx_migrations）不变。文件：`config/src/model.rs`（+5 字段，只增）、`storage/src/{retention.rs,lib.rs,batch_writer.rs}` |
+| 治理核心 | `d414d64` | 四级水位状态机 Normal→Warning(70% 代码默认，生产 config 显式 80%)→Pressure(85%)→Strict(95%)→Protect(100%)+Recovery 滞回 90%；高危预留 `db_critical_reserve_pct=5`（普通硬限=`capacity*(1-reserve)`，`dropped_reserve⊆dropped_ordinary`）；加压边沿有界清理 `observe_capacity_and_respond`（开关 `auto_cleanup_on_pressure`，默认 false）；低价值摘要抑制（`suppress_low_value_on_pressure`，triggers≤1 或 digest_seq≥1，检测侧不受影响）；清理顺序 统计→过期普通→重要→进程→证据 GC；保护表清单（identity_user/device_registry/audit_log/system_setting/trust_list/quarantine_record/_sqlx_migrations）不变。文件：`config/src/model.rs`（+5 字段，只增）、`storage/src/{retention.rs,lib.rs,batch_writer.rs}` |
 | 生产库占比分析 | `f58978f` | `docs/measurement/storage-composition-20261216.md`：只读副本实测（见 §3） |
 | 可观测性 | `c4ac379` | CapacityMetrics 新字段（四级水位/预留/普通硬限/`protect_no_auto_recovery`/`auto_cleanup_enabled`，全部真实快照）；`auto_cleanup_on_pressure` 接线；RunLedger 新增 `CapacityGuardDroppedReserve`（子集口径）；服务模式日志按 `log_retention_days`（默认 7）有界清理 |
 
