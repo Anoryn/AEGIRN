@@ -1,7 +1,7 @@
 # AEGIRN 整改状态追踪（依据《AEGIRN_实施前最终技术复核》）
 
 - 代码基线：`9446d59`（前序基线 `ef19d58`，新增 `4865ad0`/`70d83e0`/`9446d59`；2026-12-16 第二轮修复及后续收尾项已完成并清理，见顶部清理记录）。
-- 已完成清理（原编号）：B3、B4、R1-1、R1-2、R3-2、R3-3、R3-4、R3-5、R3-6、R3-8、R3-9、R3-10、R3-13、R3-15、R4-3、R4-6、R5-2、R5-5、F3、F5、F6、G1、N1、N2、N3、N4、N9、N10、N11、N12。这些条目已彻底完成并通过测试/验收，按要求从本追踪文档移除；原有未完成、部分修复、待现场验证与不适用条目保留。
+- 已完成清理（原编号）：B3、B4、R1-1、R1-2、R3-2、R3-3、R3-4、R3-5、R3-6、R3-8、R3-9、R3-10、R3-13、R3-15、R4-3、R4-6、R5-2、R5-5、F3、F5、F6、G1、N1、N2、N3、N4、N9、N10、N11、N12、F7、G5、N5、R3-7、R3-12。这些条目已彻底完成并通过测试/验收，按要求从本追踪文档移除；原有未完成、部分修复、待现场验证与不适用条目保留。
 - 工作区备注：`backend/config.json` 当前有未提交修改（`maintenance.enabled=false` 停止自动 Retention；新增 `capacity_interval_sec=30` 独立容量观测间隔；file_collector `bridge_capacity=32768`、`path_cache_capacity=65536`、`path_cache_ttl_sec=300`），需下次服务启动生效。
 - 状态取值限定：**部分修复** / **不适用-拟议设计** / **待现场验证** / **未处理**（彻底完成的「已修复/已完成」条目已从本文档清理）。
 - 验收基准更新（2026-12-16 15:0x）：服务 RUNNING（PID 21544），运行二进制 SHA256 `71E9BF9E…2A0090`，迁移 1–8，capacity-monitor 观测正常运行（maintenance.enabled=false 下 used_bytes 持续刷新）。
@@ -34,9 +34,7 @@
 | 复核条目 | 当前状态 | 对应 commit/文件/测试证据 |
 |---|---|---|
 | R3-1 单写者、字典化存储、差量维护与 0009 延后 | 部分修复 | `0bf4b48`；`migrations-sqlite/0007_alert_evidence_store.sql`、`0008_evidence_lifecycle_audit_drop.sql`；`alert_evidence_store.rs::persist_alert_references/refresh_pin_states`。测试：`dictionary_store_keeps_both_directions_and_cascade`、`gc_does_not_delete_pin_that_gained_new_reference`。未新增 0009，旧版本晚到由版本门部分覆盖。 |
-| R3-7 保护截止取全部存续引用所需最大值 | 部分修复 | `alert_evidence_store.rs`（`zero_since` + 24h `EVIDENCE_PIN_SAFETY_WINDOW_SECS`）、`retention.rs`（证据豁免与安全窗）；测试：`evidence_is_protected_while_alert_exists_then_reclaimed_after_safety_window`。采用安全窗保守延期，未实现逐源最大保护截止重算。 |
 | R3-11 0008 历史回填计数/期限/缺失清单与恢复次序 | 部分修复 | `0bf4b48`、`8b785b5`、`c000698`；`0008` 迁移初始化 `evidence_pin_state`/`alert_version_state`/`alert_evidence_backfill_state`；`storage/src/alert_evidence.rs` 分批回填、断点续跑、对账；测试：`backfill_resumes_from_cursor_and_is_idempotent`。历史缺失 7,457 条已记入 `alert_evidence_missing`（未修改/不恢复，沿用既有登记）。 |
-| R3-12 DROP 旧表/旧读者兼容/0009 独立审批 | 部分修复 | `0007` 迁移已 `DROP TABLE alert_evidence_ref/alert_evidence_backfill` 并重建新表；`0008` 保留字典与反向索引；迁移在 `storage` 集成测试中跑通（`tests/sqlite_backend.rs` 等）。无旧读者兼容期、reverse rebuild 与 0009 审批/演练记录。 |
 | R3-14 恢复演练、一致边界增量重放与旧快照覆盖 | 未处理 | 仓库无面向 §6 的隔离恢复/增量重放/游标匹配验证脚本或测试；现网仅有备份文件（`aegirn.db.pre-vacuum-20261216`）与 `scripts/isolated-instance.ps1` 隔离启动能力，未接入恢复对账流程。 |
 
 ## 五、R4 身份、授权与审计（R4-1–R4-6）
@@ -65,16 +63,14 @@
 | F1 四条 R6 文件行为规则及输入契约 | 未处理 | `detection/src/rules.rs::default_rules` 仅含 `HighConnRate/ManyUniqueIps/ManyUniqueDomains/HighFailureRatio/HighQueryRate/QueryThenConnect/SuspiciousCombo/ProcParentChild/ProcBurst/ProcAbnormalExitCluster`；未实现 `file.mass_open.v1`、`file.encrypt_sequence.v1`、`file.sensitive_access.v1`、`file.usb_mass_copy.v1`。 |
 | F2 Open 事件消费者、摘要可回放性与取证声明 | 部分修复 | `0bf4b48`；`collector-core`/`file_collector.rs` 的 `open_summary`/`persist_open_summary_only`、`app/tests/real_file_events.rs`、`real_file_paths.rs`、`storage/src/evidence_integrity.rs`。无 provider 字段清单、消费者清单、采样计划与摘要回放等价验证。 |
 | F4 T1/T2/T4 分层顺序、检测状态优先于淘汰 | 部分修复 | `storage/src/retention.rs::CapacityGuard::admit` 仅丢弃普通事件并保留 pinned 证据（测试 `guard_drops_only_ordinary_when_protecting`、`protect_keeps_pinned_evidence`）；`file_collector` 有 `OpenTracker` 与 `WriteTracker` 界限。未实现完整 T1 优先级与跨阈值 T2 补齐契约。 |
-| F7 快照冻结、幂等边界与证据/告警事务联动 | 部分修复 | `alert_evidence_store.rs` 与 `alert_version.rs` 在同一批事务中持久化引用/版本/墓碑；`batch_writer.rs` 测试覆盖批次/丢弃回滚。未有 `(alert_id,version,快照边界)` 冻结、异步落库前清空/重试恢复的专项测试。 |
 
 ## 八、全局门禁与验收（G1–G7）
 
 | 复核条目 | 当前状态 | 对应 commit/文件/测试证据 |
 |---|---|---|
-| G2 固定负载长稳、混合与预置年龄分布验收 | 部分修复 | `event-pipeline/examples/m4h_soak_probe.rs`、`m4_isolation_probe.rs`、`m4_shared_queue_probe.rs` 与 `storage/tests/*` 存在；无 4h/72h/7–10 天同负载稳态与增长斜率验收记录。 |
+| G2 固定负载长稳、混合与预置年龄分布验收 | 待现场验证 | 探针与崩溃恢复测试能力矩阵、已有证据清单及现场验收缺口已整理至 `docs/measurement/g2-longrun-stability.md`（commit `df9c2f9`）：`m4h_soak_probe.rs` 等支持参数化浸泡，`m4_batch_crash_recovery.rs` 覆盖 WAL 崩溃恢复子集；仓库内无 4h/72h/7–10 天长稳记录、增长斜率与资源曲线，需部署机现场按文档 §5–§6 执行验收。 |
 | G3 `D ≥ 1.2×A_peak` 净排空能力验收 | 待现场验证 | `retention.rs` 支持每轮分批删除与 `reclaimed_bytes`；本会话观察到 7 轮实际删除（100000/100000/100000/34898/961/5831/52337，耗时见运行日志），但仓库/现场尚无同窗 A_peak 与 D 的 1.2× 对比验收。 |
 | G4 故障注入（Windows 强杀/掉电/满盘/损坏）验收 | 部分修复 | `storage/tests/m4_batch_crash_recovery.rs`、`storage/src/wal/wal_sink.rs`（部分写入/损坏隔离/重放）、`app/tests/real_pipeline_wal.rs`、`storage/tests/sqlite_backend.rs`；无 Windows 强杀+系统掉电矩阵、32 MiB 正常负载 1h 连续运行记录。 |
-| G5 单 run_id 可复算指标与独立核对口径 | 部分修复 | `app-api/src/monitoring.rs`（队列/批处理/容量/丢指标）、`event-pipeline/src/persistence.rs`、`storage/src/evidence_integrity.rs`；测试：`monitoring`/`monitoring_queries` 单测。未见 `run_id` 期初期末唯一 ID 恒等式、ETW EventsLost 与 `drop_record` 失败/GC 暂停的统一指标。 |
 | G6 50 例/72h/7 天/10 天独立验证集与标注 | 待现场验证 | 仅有 `detection/src/rules.rs` 与 `correlation` 单测（65 项）、ETW 真机用例（`real_dns_events` 通过；2026-12-16 复测 `real_file_events`/`real_file_paths`/`real_network_events` 在当前用户会话下 `decoded=0` 失败，独立探针 `etw_file_probe` 直证 Kernel-File ETW 会话零事件，判定为环境问题待复验，见九-N6）；无独立验证集、逐规则阳性/阴性数、误报率与 7–10 天长稳记录。 |
 | G7 R1/R7/R6 联合发布、依赖顺序与回滚不变量 | 未处理 | 当前仅有 `config.json`/配置模型中的采集器/维护开关，未见 R1/R7/R6 联动放量、先撤 R1/R7 依赖、未发送状态保留与恢复点核对的门禁实现或测试。 |
 
@@ -84,7 +80,6 @@
 
 | 新增条目 | 当前状态 | 对应 commit/文件/测试/现场证据 |
 |---|---|---|
-| N5 文件事件 bridge 缓冲与 path_cache 有界优化 | 部分修复 | `9446d59`；`collector-core/src/file_resolver.rs`：`MAX_CACHED_PATH_BYTES=1024`（超长路径不入缓存）、`cached_path_bytes`/`memory_bound_bytes` 实测指标（插入/覆盖/淘汰/过期/释放全路径字节记账），最坏 ≈75MiB、常态 ≈17MiB；`config.rs` 默认 file bridge 16384→32768、path cache 16384/120s→65536/300s（旧配置在 ~6K 事件/秒下约 3 秒整表轮换、命中率 ~25%，是 `path_unresolved` 偏高主因）。测试：`oversized_paths_are_not_cached_memory_bound_holds`、`eviction_and_expiry_reclaim_path_bytes`（collector-core 10 项全通过）。**剩余工作**：命中率/淘汰率改善需新默认运行一段时间后用真实数据复核（当前窗口 bridge_dropped=0、path_cache 新参数已生效）；bridge 突发丢弃的可观测性已有计数，无分通道速率指标。 |
 | N6 【新发现问题】真机 ETW 文件/网络捕获测试在当前用户会话下不可用 | 待现场验证 | 现象：`real_file_events`/`real_file_paths`/`real_network_events` 失败（`decoded=0`）；独立探针 `etw_file_probe` 直证 Kernel-File ETW 会话零事件（keywords=0x1fb0，事件直方图为空），而 `real_dns_events` 通过、服务进程（SYSTEM）此前文件采集正常（decoded 1800 万+/51min）——判定为用户会话/环境级问题，与代码无关（本轮修改不触及 ETW 会话/解码路径）。待办：在 SYSTEM/服务上下文或具备内核 ETW 权限的环境复验三个测试；已如实改写 G6 的过时证据。 |
 | N7 【新发现问题】服务异常终止时泄漏 ETW 实时会话 | 部分修复 | 2026-12-16 14:34 服务被外部终止后，`AEGIRN-ProcessCollector` 实时会话残留（`logman query -ets` 证实），会导致下次服务启动时同名会话冲突；本会话已 `logman stop "AEGIRN-ProcessCollector" -ets` 清理并确认恢复。**剩余工作**：代码层启动前检测/复用同名残留会话（或停止时保证 `StopTrace`）尚未实现，建议在 `collector-windows` 启动路径增加残留会话处理。 |
 | N8 【运行风险提示】无自动 Retention 期间容量逼近预警线 | 待现场验证 | 2026-12-16 15:10 实测 `used_bytes=1,278,337,639`（79.37%），接近 `db_warning_pct=80`；`maintenance.enabled=false` 期间无自动清理，只有 N1 的观测与 Protect 准入（Protect 触发后仅保护性丢弃普通事件、不回收空间）。建议：尽快人工触发 `POST /api/v1/maintenance/retention/run`（3 轮上限内）或修正保留期参数（当前 `event_retention_hours=1` 过激）后恢复自动调度。 |
