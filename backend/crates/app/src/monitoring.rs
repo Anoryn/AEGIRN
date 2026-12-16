@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -11,6 +11,9 @@ use aegirn_app_api::monitoring::{
 };
 use aegirn_app_common::metrics::{MultiWindowStats, RunLedger, RunStatKind, SampleWindow};
 use aegirn_app_common::AEGIRNResult;
+use aegirn_collector_core::{
+    CollectorMetrics, DnsCollectorMetrics, FileCollectorMetrics, NetworkCollectorMetrics,
+};
 use aegirn_config::{model::MetricsConfig, AppConfig, MaintenanceConfig, ResolvedPaths};
 use aegirn_event_pipeline::processing::ProcessingSink;
 use aegirn_event_pipeline::{
@@ -115,6 +118,58 @@ impl BatchEventSink for TierObservingSink {
     }
 }
 
+/// G5：四条采集 lane（process/file/network/dns）的 ETW EventsLost 累计计数句柄。
+///
+/// - 数据来源是各采集器持有的真实 `*CollectorMetrics`（collector-windows 在
+///   `on_events_lost` 回调中喂入，`fetch_max` 语义，单调不减）；registry lane
+///   的 ETW 会话没有丢事件上报（`registry_decode.rs` 为空实现），不参与合计。
+/// - 句柄是 collector 内部同一份原子计数器的 `Arc` 克隆：采样无需拿采集器锁，
+///   计数器随采集器存活，重启进程即清零（与 run 账本的重启边界一致）。
+/// - 口径：EventsLost 是"损耗事件计数"，**不属于** `closing = opening + added -
+///   deleted` 的资产平衡式；`observe_total` 只累计两次采样之间的真实增量，
+///   不会因采样周期重复累加。
+#[derive(Clone, Default)]
+pub(crate) struct CollectorEtwTotals {
+    pub process: Option<Arc<CollectorMetrics>>,
+    pub file: Option<Arc<FileCollectorMetrics>>,
+    pub network: Option<Arc<NetworkCollectorMetrics>>,
+    pub dns: Option<Arc<DnsCollectorMetrics>>,
+}
+
+impl CollectorEtwTotals {
+    /// 四条 lane 当前 EventsLost 累计总数（未启用的 lane 计 0）。
+    ///
+    /// 每条 lane 的计数器都是单调不减的（`fetch_max` 上报），在 lane 句柄集合
+    /// 固定的前提下合计值也单调不减；合计值偶发回退（如未来采集器重建）时，
+    /// `RunLedger::observe_total` 会把它按重启边界处理，不产生虚假增量。
+    fn etw_events_lost_total(&self) -> u64 {
+        self.process.as_ref().map(|m| m.etw_events_lost.load(Relaxed)).unwrap_or(0)
+            + self.file.as_ref().map(|m| m.etw_events_lost.load(Relaxed)).unwrap_or(0)
+            + self.network.as_ref().map(|m| m.events_lost.load(Relaxed)).unwrap_or(0)
+            + self.dns.as_ref().map(|m| m.events_lost.load(Relaxed)).unwrap_or(0)
+    }
+}
+
+/// G5：把四条 lane 的 ETW EventsLost 累计总数喂入 run 账本（区间增量语义）。
+fn observe_etw_events_lost(ledger: &RunLedger, totals: &CollectorEtwTotals) -> u64 {
+    let total = totals.etw_events_lost_total();
+    ledger.observe_total(RunStatKind::EtwEventsLost, total);
+    total
+}
+
+/// G5：把 CapacityGuard 保护丢弃的普通事件累计总数喂入 run 账本。
+///
+/// 口径：来源是批量写入器实际使用的同一 `CapacityGuard` 实例
+/// （`admit()` 在 Protect 态下逐事件递增 `dropped_ordinary`，进程内单调累计），
+/// 不是 retention `CycleReport`（guard 丢弃发生在写入路径，与清理周期无关）；
+/// 独立 `RunStatKind::CapacityGuardDropped`，不与队列/调度侧 `Dropped` 混口径；
+/// 属保护事件计数，不属于资产平衡式。
+fn observe_capacity_guard_drops(ledger: &RunLedger, guard: &CapacityGuard) -> u64 {
+    let total = guard.dropped_ordinary();
+    ledger.observe_total(RunStatKind::CapacityGuardDropped, total);
+    total
+}
+
 struct Sources {
     /// 无锁采样视图：四条 lane 的深度/丢弃/水位 + 调度器计数器。
     intake: Option<PipelineView>,
@@ -133,6 +188,10 @@ struct Sources {
     tier: Arc<TierByteCounter>,
     /// 容量写入保护状态（四态 + 丢弃计数），用于可观测性。
     capacity: Arc<CapacityGuard>,
+    /// G5：四条采集 lane 的 ETW EventsLost 句柄；采集器在 bootstrap 启动后
+    /// 通过 `register_collector_metrics` 一次性登记（RwLock 只在登记与读取
+    /// 快照的瞬时持锁，绝不跨 await）。
+    etw_totals: RwLock<CollectorEtwTotals>,
     /// 告警证据固定集合指标。
     evidence_pins: Arc<aegirn_storage::EvidencePinSet>,
     recovering: AtomicBool,
@@ -321,6 +380,7 @@ impl RuntimeMonitor {
             batch,
             tier,
             capacity: capacity_guard.clone(),
+            etw_totals: RwLock::new(CollectorEtwTotals::default()),
             evidence_pins: evidence_pins.clone(),
             recovering: AtomicBool::new(recovering),
             stopping: AtomicBool::new(false),
@@ -402,6 +462,19 @@ impl RuntimeMonitor {
     /// 容量写入保护守卫（手动 Retention 触发入口需要同一实例）。
     pub fn capacity_guard(&self) -> Arc<CapacityGuard> {
         self.sources.capacity.clone()
+    }
+
+    /// G5：登记四条采集 lane 的 ETW EventsLost 句柄。
+    ///
+    /// bootstrap 在各采集器 `start_with_device` 成功后调用一次（启动顺序：
+    /// RuntimeMonitor::start → 采集器启动 → 本登记 → API 服务）。登记前的采样
+    /// 只观察到合计 0 的基线；登记后计数器增量按区间如实进入账本。
+    pub(crate) fn register_collector_metrics(&self, totals: CollectorEtwTotals) {
+        *self
+            .sources
+            .etw_totals
+            .write()
+            .expect("collector etw totals lock") = totals;
     }
 
     /// 告警证据固定集合（手动 Retention 触发入口需要同一实例）。
@@ -883,6 +956,16 @@ async fn sample(
             let dropped: u64 = drops.by_reason.values().sum();
             sources.run_ledger.observe_total(RunStatKind::Dropped, dropped);
         }
+        // G5：损耗/保护事件计数——ETW EventsLost（四条 lane 合计）与 CapacityGuard
+        // 保护丢弃。两者是外部累计计数器的区间增量（observe_total 防重复计数、
+        // 回退按重启边界处理），不属于 `closing=opening+added-deleted` 资产平衡式。
+        let etw_totals = sources
+            .etw_totals
+            .read()
+            .expect("collector etw totals lock")
+            .clone();
+        observe_etw_events_lost(&sources.run_ledger, &etw_totals);
+        observe_capacity_guard_drops(&sources.run_ledger, &sources.capacity);
         let run_ledger = Some(sources.run_ledger.snapshot());
         let tier_breakdown = Some(sources.tier.snapshot());
         let wal_quota = sources.wal_config.as_ref().map(|config| {
@@ -942,6 +1025,94 @@ async fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aegirn_app_common::metrics::RunCounters;
+
+    /// G5 接线真实链路：真实采集器指标结构（`*CollectorMetrics`，经
+    /// `observe_events_lost` fetch_max 入口喂入）与真实 CapacityGuard（Protect 态
+    /// `admit()` 丢弃普通事件）喂入 run 账本，验证：
+    /// 首次采样只建基线、增量如实累计、重复采样不重复计数、重启清零、恒等式闭合。
+    /// 口径：EtwEventsLost / CapacityGuardDropped 是损耗/保护事件计数，deleted 恒为 0，
+    /// 不属于资产增删平衡式（closing = opening + added 仍然机械闭合）。
+    #[test]
+    fn etw_loss_and_capacity_guard_drops_feed_run_ledger_without_double_counting() {
+        use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+
+        let process = Arc::new(CollectorMetrics::default());
+        let file = Arc::new(FileCollectorMetrics::default());
+        let network = Arc::new(NetworkCollectorMetrics::default());
+        let dns = Arc::new(DnsCollectorMetrics::default());
+        let totals = CollectorEtwTotals {
+            process: Some(process.clone()),
+            file: Some(file.clone()),
+            network: Some(network.clone()),
+            dns: Some(dns.clone()),
+        };
+        // 真实 CapacityGuard：预算 1000 字节，占用达到预算即进入 Protect。
+        let guard = CapacityGuard::new(1_000, 50);
+        let ledger = RunLedger::new("wiring-test");
+
+        // 首次采样：只建立基线，不产生虚假增量。
+        observe_etw_events_lost(&ledger, &totals);
+        observe_capacity_guard_drops(&ledger, &guard);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.added.etw_events_lost, 0, "first sample is baseline only");
+        assert_eq!(snapshot.added.capacity_guard_dropped, 0);
+
+        // 真实采集器指标链路：ETW on_events_lost 回调入口（fetch_max 语义，单调不减）。
+        process.observe_events_lost(4);
+        process.observe_events_lost(2);
+        assert_eq!(process.etw_events_lost.load(std::sync::atomic::Ordering::Relaxed), 4);
+        dns.observe_events_lost(3);
+        // 真实保护丢弃链路：Protect 态下 admit() 丢弃普通事件（Info 级 file 事件）。
+        guard.observe(1_000);
+        assert_eq!(guard.state(), retention::CapacityState::Protect);
+        let events: Vec<UnifiedEvent> = (0..3)
+            .map(|_| {
+                UnifiedEvent::new(
+                    aegirn_app_common::DeviceId::new(),
+                    EventType::File,
+                    chrono::Utc::now(),
+                    "wiring-test-source",
+                    Severity::Info,
+                    serde_json::json!({ "path": "C:\\tmp\\a.txt" }),
+                )
+            })
+            .collect();
+        let (kept, dropped) = guard.admit(events, None);
+        assert_eq!((kept.len(), dropped), (0, 3), "ordinary events must be dropped while protecting");
+
+        // 第二次采样：区间增量如实入账（ETW 合计 4+3=7；guard 丢弃 3）。
+        observe_etw_events_lost(&ledger, &totals);
+        observe_capacity_guard_drops(&ledger, &guard);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.added.etw_events_lost, 7);
+        assert_eq!(snapshot.added.capacity_guard_dropped, 3);
+
+        // 计数器未变化时重复采样：不重复计数。
+        observe_etw_events_lost(&ledger, &totals);
+        observe_capacity_guard_drops(&ledger, &guard);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.added.etw_events_lost, 7, "same total must not add again");
+        assert_eq!(snapshot.added.capacity_guard_dropped, 3, "same total must not add again");
+
+        // 损耗/保护计数口径：deleted 恒为 0，恒等式退化为 closing = opening + added。
+        assert_eq!(snapshot.deleted.etw_events_lost, 0);
+        assert_eq!(snapshot.deleted.capacity_guard_dropped, 0);
+        assert_eq!(snapshot.closing.etw_events_lost, 7);
+        assert_eq!(snapshot.closing.capacity_guard_dropped, 3);
+        assert!(snapshot.identity_ok);
+        assert!(!snapshot.overflow_or_underflow);
+
+        // 重启边界：新 run_id 的账本清零（生产上每次进程重启都新建 RunLedger）。
+        let mut ledger = ledger;
+        ledger.restart("wiring-test-2", RunCounters::default());
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.run_id, "wiring-test-2");
+        assert_eq!(snapshot.added.etw_events_lost, 0);
+        assert_eq!(snapshot.added.capacity_guard_dropped, 0);
+        assert_eq!(snapshot.closing.etw_events_lost, 0);
+        assert!(snapshot.identity_ok);
+    }
 
     #[test]
     fn other_storage_bytes_excludes_sqlite_and_deduplicates_overlapping_roots() {

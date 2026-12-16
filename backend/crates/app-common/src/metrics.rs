@@ -342,9 +342,16 @@ impl MultiWindowStats {
 /// 所有计数都是真实累计计数器的区间增量；不使用估算值，也不把不同口径相加。
 /// `closing = opening + added - deleted` 由 `snapshot()` 强制闭合；饱和/下溢时
 /// `identity_ok=false`，绝不伪装恒等式成立。
+///
+/// 恒等式口径说明：`EtwEventsLost` 与 `CapacityGuardDropped` 是**损耗/保护事件计数**
+/// 而非资产量——它们没有"删除"语义（`deleted` 恒为 0），`opening` 在单进程 run 内
+/// 通常为 0（采集器与 CapacityGuard 随进程创建，重启即清零）。因此对这两类计数，
+/// 恒等式退化为 `closing = added`，机械上依然闭合；它们不参与资产类
+/// （Received/Persisted 等）的增删平衡语义，也不与 `Dropped`（队列/调度丢弃）混口径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatKind {
+    /// ETW 提供程序报告的丢缓冲事件总数（四条采集 lane 的累计之和）。
     EtwEventsLost,
     Received,
     Persisted,
@@ -355,6 +362,9 @@ pub enum RunStatKind {
     GcDeleted,
     GcPausedCycles,
     GcFailures,
+    /// CapacityGuard Protect 态下批量写入准入丢弃的普通事件总数
+    /// （`CapacityGuard::dropped_ordinary`，独立于队列/调度侧的 `Dropped`）。
+    CapacityGuardDropped,
 }
 
 impl RunStatKind {
@@ -370,9 +380,12 @@ impl RunStatKind {
             Self::GcDeleted => 7,
             Self::GcPausedCycles => 8,
             Self::GcFailures => 9,
+            Self::CapacityGuardDropped => 10,
         }
     }
 }
+
+const RUN_STAT_KIND_COUNT: usize = 11;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct RunCounters {
@@ -386,6 +399,7 @@ pub struct RunCounters {
     pub gc_deleted: u64,
     pub gc_paused_cycles: u64,
     pub gc_failures: u64,
+    pub capacity_guard_dropped: u64,
 }
 
 impl RunCounters {
@@ -401,6 +415,7 @@ impl RunCounters {
             RunStatKind::GcDeleted => self.gc_deleted,
             RunStatKind::GcPausedCycles => self.gc_paused_cycles,
             RunStatKind::GcFailures => self.gc_failures,
+            RunStatKind::CapacityGuardDropped => self.capacity_guard_dropped,
         }
     }
 
@@ -416,6 +431,7 @@ impl RunCounters {
             RunStatKind::GcDeleted => self.gc_deleted = value,
             RunStatKind::GcPausedCycles => self.gc_paused_cycles = value,
             RunStatKind::GcFailures => self.gc_failures = value,
+            RunStatKind::CapacityGuardDropped => self.capacity_guard_dropped = value,
         }
     }
 
@@ -433,6 +449,7 @@ impl RunCounters {
             RunStatKind::GcDeleted,
             RunStatKind::GcPausedCycles,
             RunStatKind::GcFailures,
+            RunStatKind::CapacityGuardDropped,
         ] {
             let open = opening.get(kind);
             let add = added.get(kind);
@@ -469,10 +486,10 @@ pub struct RunLedgerSnapshot {
 pub struct RunLedger {
     run_id: String,
     opening: RunCounters,
-    added: [std::sync::atomic::AtomicU64; 10],
-    deleted: [std::sync::atomic::AtomicU64; 10],
-    previous_totals: std::sync::Mutex<[u64; 10]>,
-    previous_seen: std::sync::Mutex<[bool; 10]>,
+    added: [std::sync::atomic::AtomicU64; RUN_STAT_KIND_COUNT],
+    deleted: [std::sync::atomic::AtomicU64; RUN_STAT_KIND_COUNT],
+    previous_totals: std::sync::Mutex<[u64; RUN_STAT_KIND_COUNT]>,
+    previous_seen: std::sync::Mutex<[bool; RUN_STAT_KIND_COUNT]>,
 }
 
 impl RunLedger {
@@ -482,8 +499,8 @@ impl RunLedger {
             opening: RunCounters::default(),
             added: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
             deleted: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
-            previous_totals: std::sync::Mutex::new([0; 10]),
-            previous_seen: std::sync::Mutex::new([false; 10]),
+            previous_totals: std::sync::Mutex::new([0; RUN_STAT_KIND_COUNT]),
+            previous_seen: std::sync::Mutex::new([false; RUN_STAT_KIND_COUNT]),
         }
     }
 
@@ -524,7 +541,7 @@ impl RunLedger {
     }
 
     pub fn snapshot(&self) -> RunLedgerSnapshot {
-        let load = |values: &[std::sync::atomic::AtomicU64; 10]| RunCounters {
+        let load = |values: &[std::sync::atomic::AtomicU64; RUN_STAT_KIND_COUNT]| RunCounters {
             etw_events_lost: values[0].load(std::sync::atomic::Ordering::Relaxed),
             received: values[1].load(std::sync::atomic::Ordering::Relaxed),
             persisted: values[2].load(std::sync::atomic::Ordering::Relaxed),
@@ -535,6 +552,7 @@ impl RunLedger {
             gc_deleted: values[7].load(std::sync::atomic::Ordering::Relaxed),
             gc_paused_cycles: values[8].load(std::sync::atomic::Ordering::Relaxed),
             gc_failures: values[9].load(std::sync::atomic::Ordering::Relaxed),
+            capacity_guard_dropped: values[10].load(std::sync::atomic::Ordering::Relaxed),
         };
         let added = load(&self.added);
         let deleted = load(&self.deleted);
@@ -822,6 +840,7 @@ mod tests {
             RunStatKind::GcDeleted,
             RunStatKind::GcPausedCycles,
             RunStatKind::GcFailures,
+            RunStatKind::CapacityGuardDropped,
         ];
         let ledger = RunLedger::new("all-kinds");
         for (index, kind) in kinds.iter().enumerate() {
@@ -846,5 +865,41 @@ mod tests {
         }
         assert!(snapshot.identity_ok);
         assert!(!snapshot.overflow_or_underflow);
+    }
+
+    /// G5 接线口径：损耗/保护事件计数（EtwEventsLost / CapacityGuardDropped）是
+    /// 外部累计计数器的区间增量，不属于资产增删平衡式（deleted 恒为 0，
+    /// 对这两类恒等式退化为 closing = added 且机械闭合）。
+    #[test]
+    fn run_ledger_loss_counters_record_deltas_only_and_close_identity() {
+        let mut ledger = RunLedger::new("loss-kinds");
+        // 首次采样只建基线，不产生虚假增量。
+        ledger.observe_total(RunStatKind::EtwEventsLost, 0);
+        ledger.observe_total(RunStatKind::CapacityGuardDropped, 0);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.added.etw_events_lost, 0);
+        assert_eq!(snapshot.added.capacity_guard_dropped, 0);
+        // 累计计数器增长后：只累计真实区间增量。
+        ledger.observe_total(RunStatKind::EtwEventsLost, 6);
+        ledger.observe_total(RunStatKind::CapacityGuardDropped, 3);
+        // 同一累计值重复采样：不重复计数。
+        ledger.observe_total(RunStatKind::EtwEventsLost, 6);
+        ledger.observe_total(RunStatKind::CapacityGuardDropped, 3);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.added.etw_events_lost, 6);
+        assert_eq!(snapshot.added.capacity_guard_dropped, 3);
+        assert_eq!(snapshot.deleted.etw_events_lost, 0);
+        assert_eq!(snapshot.deleted.capacity_guard_dropped, 0);
+        assert_eq!(snapshot.closing.etw_events_lost, 6);
+        assert_eq!(snapshot.closing.capacity_guard_dropped, 3);
+        assert!(snapshot.identity_ok);
+        // 重启边界：账本清零，新 run 从新基线开始。
+        ledger.restart("loss-kinds-2", RunCounters::default());
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.run_id, "loss-kinds-2");
+        assert_eq!(snapshot.added.etw_events_lost, 0);
+        assert_eq!(snapshot.added.capacity_guard_dropped, 0);
+        assert_eq!(snapshot.closing.etw_events_lost, 0);
+        assert!(snapshot.identity_ok);
     }
 }

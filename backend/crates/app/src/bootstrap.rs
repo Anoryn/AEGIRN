@@ -245,6 +245,9 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
 
     // 进程采集器：只经既有流水线投递。启动失败默认降级（required=false），
     // 不影响 API、WAL 与持久化；required=true 时由运维显式要求强失败。
+    // G5：四条 lane 的 ETW EventsLost 句柄在此登记；各采集器启动成功后
+    // 记下其内部计数器的 Arc（采样侧无需再拿采集器锁）。
+    let mut etw_totals = crate::monitoring::CollectorEtwTotals::default();
     let mut collector: Option<Arc<Mutex<WindowsProcessCollector>>> = None;
     let mut collector_health: Option<JoinHandle<()>> = None;
     if config.collector.enabled {
@@ -259,6 +262,7 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                 match instance.start_with_device(device_id).await {
                     Ok(()) => {
                         health.update(instance.health().await)?;
+                        etw_totals.process = Some(instance.metrics());
                         let shared = Arc::new(Mutex::new(instance));
                         collector_health = Some(spawn_collector_health(
                             shared.clone(),
@@ -341,6 +345,7 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                 match instance.start_with_device(device_id).await {
                     Ok(()) => {
                         health.update(instance.health().await)?;
+                        etw_totals.file = Some(instance.metrics());
                         let shared = Arc::new(Mutex::new(instance));
                         file_collector_health = Some(spawn_file_collector_health(
                             shared.clone(),
@@ -407,6 +412,7 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                 match instance.start_with_device(device_id).await {
                     Ok(()) => {
                         health.update(instance.health().await)?;
+                        etw_totals.network = Some(instance.metrics());
                         let shared = Arc::new(Mutex::new(instance));
                         network_collector_health = Some(spawn_network_collector_health(
                             shared.clone(),
@@ -500,6 +506,7 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                 match instance.start_with_device(device_id).await {
                     Ok(()) => {
                         health.update(instance.health().await)?;
+                        etw_totals.dns = Some(instance.metrics());
                         let shared = Arc::new(Mutex::new(instance));
                         dns_collector_health = Some(spawn_dns_collector_health(
                             shared.clone(),
@@ -611,6 +618,10 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                 .with_message("persistence collector disabled by configuration"),
         )?;
     }
+
+    // G5：采集器启动完毕，把四条 lane 的 ETW EventsLost 句柄交给监控采样任务。
+    // 未启用/启动失败的 lane 保持 None（合计按 0 处理），不影响其余 lane。
+    monitor.register_collector_metrics(etw_totals);
 
     let server = match serve(config.server.clone(), state).await {
         Ok(server) => server,
