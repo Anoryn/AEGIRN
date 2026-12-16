@@ -61,3 +61,10 @@
   3. 回退预案：若需回退到旧版本代码，确认旧代码版本 ≤0008 的行为（第 4 节结论）；再次升级由连接期防御推进自动修复高水位。
   4. 迁移后需现场运行证据完整性对账（`reconcile_evidence_integrity`），确认 `allocator_missing=0`、`allocator_below_used=0`。
   5. 本文档即审批材料之一；正式审批签字/流程记录由现场运维补齐。
+
+## 8. 现场只读核对附录（2026-12-16 20:25，主代理执行）
+
+- 方法：将生产库三件套（`D:\AEGIRN-data\runtime\var\aegirn.db`/`-wal`/`-shm`，服务已于 15:59 停止）**复制到系统临时目录**后以 `sqlite3 mode=ro` 只读查询副本，原库零写入；副本核对后已删除。
+- 结果：`_sqlx_migrations` 版本 1–9 **全部 success=1**（0009 已在此前服务运行期间随新二进制自动应用，本记录第 5 行"未执行生产迁移"的表述自此已被事实超越）；`evidence_pin_allocator` 存在，行值 `(next_pin_id=73784, high_water_pin_id=73783, exhausted=0)`，与 `MAX(evidence_id_map.pin_id)=73783` **严格一致**，高水位无落后，防御 UPDATE 未触发亦无需触发。
+- `reconcile_evidence_integrity` 完整验收需运行实例执行（服务停止+注册二进制已被清理，本轮未执行）；下位替代核对（allocator vs 字典高水位）已通过。
+- GATE-11/12（迁移编号 1..9 严格递增、证据迁移只增）同日经 release-gate DryRun 在真实仓库 PASS。
