@@ -814,7 +814,10 @@ async fn delete_one_batch(
         filters.push_str(&format!(" AND event_id NOT IN ({placeholders})"));
     }
 
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| e.to_string())?;
     let mut deleted_alerts = false;
     if table == "security_event" {
         // 先在同一事务内取出将被删除的告警行，写删除墓碑（旧版本重放不得复活）。

@@ -272,7 +272,7 @@ pub async fn tombstone_alert(db: &crate::Database, alert_id: &str) -> AEGIRNResu
     .await
     .map_err(|e| AEGIRNError::Database(format!("alert payload lookup failed: {e}")))?;
     let payload = payload.map(|(value,)| value).unwrap_or(Value::Null);
-    let mut tx = db.begin_sqlite().await?;
+    let mut tx = db.begin_immediate_sqlite().await?;
     tombstone_alert_tx(&mut tx, alert_id, &payload).await?;
     tx.commit()
         .await

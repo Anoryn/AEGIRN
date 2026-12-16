@@ -42,6 +42,11 @@ fn decode_pin_blob(blob: &[u8]) -> AEGIRNResult<Vec<u32>> {
     Ok(out)
 }
 
+/// 解码引用 blob 为 pin_id 列表（供回填核对复用）。
+pub(crate) fn decode_pin_ids(blob: &[u8]) -> AEGIRNResult<Vec<u32>> {
+    decode_pin_blob(blob)
+}
+
 fn encode_pin_blob(pin_ids: &[u32]) -> Vec<u8> {
     pin_ids
         .iter()
@@ -193,42 +198,6 @@ pub(crate) async fn persist_alert_references(
     Ok(())
 }
 
-/// 事务内按告警 ID 读取完整证据 ID 列表。
-pub(crate) async fn alert_evidence_ids_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    alert_id: &str,
-) -> AEGIRNResult<Vec<String>> {
-    let blob: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT evidence_ids FROM alert_evidence_ref_v2 WHERE alert_id = ?",
-    )
-    .bind(alert_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| AEGIRNError::Database(format!("alert evidence bundle read failed: {e}")))?;
-    let Some(blob) = blob else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    for pin_id in decode_pin_blob(&blob)? {
-        let evidence_id: Option<String> = sqlx::query_scalar(
-            "SELECT evidence_id FROM evidence_id_map WHERE pin_id = ?",
-        )
-        .bind(i64::from(pin_id))
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|e| AEGIRNError::Database(format!("evidence dictionary read failed: {e}")))?;
-        match evidence_id {
-            Some(id) => out.push(id),
-            None => {
-                return Err(AEGIRNError::Database(format!(
-                    "evidence dictionary missing pin_id {pin_id}"
-                )))
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// 按告警 ID 读取完整证据 ID 列表（与写入顺序一致）。
 pub async fn alert_evidence_ids(db: &Database, alert_id: &str) -> AEGIRNResult<Vec<String>> {
     let pool = db.sqlite_pool().expect("SQLite database");
@@ -289,7 +258,7 @@ pub async fn evidence_is_referenced(db: &Database, evidence_id: &str) -> AEGIRNR
 
 /// 重算全部字典条目的引用计数与零引用起点；零引用条目在安全窗开始计时。
 pub async fn reconcile_pin_states(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     reconcile_pin_states_tx(&mut tx).await?;
     tx.commit().await?;
     Ok(())
@@ -329,7 +298,7 @@ pub async fn gc_unreferenced_pins(
     let cutoff = safety_cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     // 单写事务内完成“条件判定 + 删除”：删除谓词再次校验反向索引无引用，
     // 与写入方新增引用/刷新引用计数的事务在 SQLite 写锁上串行化，避免误删新引用。
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let result = sqlx::query(
         "DELETE FROM evidence_id_map WHERE pin_id IN ( \
            SELECT s.pin_id FROM evidence_pin_state s \

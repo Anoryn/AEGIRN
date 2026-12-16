@@ -641,7 +641,7 @@ impl BatchWriter {
     ) -> AEGIRNResult<(u64, u64, u64, u64)>
     
     {
-        let mut tx: Transaction<'_, Sqlite> = db.begin_sqlite().await?;
+        let mut tx: Transaction<'_, Sqlite> = db.begin_immediate_sqlite().await?;
 
         // 告警业务版本门：旧版本、删除墓碑与同版本异内容不得覆盖当前状态。
         let screen = crate::alert_version::screen_alert_versions(&mut tx, events, alert_refs).await?;
@@ -755,7 +755,7 @@ async fn record_drop_durable(
     count: u64,
     detail: &str,
 ) -> AEGIRNResult<()> {
-    let mut tx = db.begin_sqlite().await?;
+    let mut tx = db.begin_immediate_sqlite().await?;
     record_drop_tx(&mut tx, source, reason, count, detail).await?;
     tx.commit()
         .await

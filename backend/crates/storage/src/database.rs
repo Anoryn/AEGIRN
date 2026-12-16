@@ -173,12 +173,26 @@ impl Database {
         Some(&self.pool)
     }
 
-    /// 开启 SQLite 事务（BatchWriter 使用）。
+    /// 开启 SQLite 事务（测试/只读场景使用）。
+    #[allow(dead_code)]
     pub(crate) async fn begin_sqlite(&self) -> AEGIRNResult<sqlx::Transaction<'_, sqlx::Sqlite>> {
         self.pool
             .begin()
             .await
             .map_err(|e| AEGIRNError::Database(format!("begin sqlite transaction failed: {}", e)))
+    }
+
+    /// 读后写事务：立即获取 SQLite 写锁（BEGIN IMMEDIATE），避免延迟事务在
+    /// 读快照升级写锁时遇到 SQLITE_BUSY_SNAPSHOT(517)。
+    pub(crate) async fn begin_immediate_sqlite(
+        &self,
+    ) -> AEGIRNResult<sqlx::Transaction<'_, sqlx::Sqlite>> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| {
+                AEGIRNError::Database(format!("begin immediate sqlite transaction failed: {}", e))
+            })
     }
 
     /// 健康检查。失败时返回错误，由 diagnostics 聚合为 Unhealthy。

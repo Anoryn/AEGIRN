@@ -15,7 +15,7 @@ use tracing::info;
 use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 
 use crate::alert_evidence_store::{
-    alert_evidence_ids_tx, persist_alert_references, AlertReferenceBatch,
+    persist_alert_references, AlertReferenceBatch,
 };
 use crate::alert_version::{content_hash_parts, derive_version, now_text};
 use crate::Database;
@@ -92,7 +92,7 @@ async fn backfill_one_batch(
     db: &Database,
     cursor: Option<(DateTime<Utc>, String)>,
 ) -> AEGIRNResult<(usize, BackfillReport, Option<(DateTime<Utc>, String)>)> {
-    let mut tx = db.begin_sqlite().await?;
+    let mut tx = db.begin_immediate_sqlite().await?;
     let rows: Vec<(String, DateTime<Utc>, Value)> = match &cursor {
         Some((time, id)) => sqlx::query_as(
             "SELECT event_id, event_time, payload FROM security_event \
@@ -123,6 +123,16 @@ async fn backfill_one_batch(
     batch.alerts_scanned = rows.len() as i64;
     let mut last_cursor = cursor;
 
+    struct Prepared {
+        alert_id: String,
+        alert_time: DateTime<Utc>,
+        payload: Value,
+        evidence_ids: Vec<String>,
+        declared: usize,
+        truncated: bool,
+        invalid_refs: bool,
+    }
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(rows.len());
     for (alert_id, alert_time, payload) in &rows {
         last_cursor = Some((*alert_time, alert_id.clone()));
         let evidence_ids = normalize_refs(payload);
@@ -136,26 +146,123 @@ async fn backfill_one_batch(
             .and_then(Value::as_bool)
             .unwrap_or(false)
             || declared > evidence_ids.len();
-        if truncated {
+        let invalid_refs = payload.get("source_event_ids").is_some()
+            && !payload.get("source_event_ids").is_some_and(Value::is_array);
+        prepared.push(Prepared {
+            alert_id: alert_id.clone(),
+            alert_time: *alert_time,
+            payload: payload.clone(),
+            evidence_ids,
+            declared,
+            truncated,
+            invalid_refs,
+        });
+    }
+
+    let alert_ids: Vec<String> = prepared.iter().map(|p| p.alert_id.clone()).collect();
+    // 批量读取既有引用 blob。
+    let mut existing_blobs: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    for chunk in alert_ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT alert_id, evidence_ids FROM alert_evidence_ref_v2 WHERE alert_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (String, Vec<u8>)>(&sql);
+        for id in chunk {
+            query = query.bind(id.as_str());
+        }
+        for (id, blob) in query
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("backfill bundle read failed: {e}")))?
+        {
+            existing_blobs.insert(id, blob);
+        }
+    }
+
+    let mut all_ids: HashSet<String> = HashSet::new();
+    for item in &prepared {
+        for id in &item.evidence_ids {
+            all_ids.insert(id.clone());
+        }
+    }
+    let all_ids: Vec<String> = all_ids.into_iter().collect();
+
+    // 批量加载字典映射与源事件存在性（分块 IN，避免逐 ID 查询）。
+    let mut id_to_pin: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for chunk in all_ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT evidence_id, pin_id FROM evidence_id_map WHERE evidence_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
+        for id in chunk {
+            query = query.bind(id.as_str());
+        }
+        for (evidence_id, pin_id) in query
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("backfill dictionary read failed: {e}")))?
+        {
+            let pin = u32::try_from(pin_id).map_err(|_| {
+                AEGIRNError::Database("evidence dictionary id exceeds u32".to_string())
+            })?;
+            id_to_pin.insert(evidence_id, pin);
+        }
+    }
+
+    let mut existing_sources: HashSet<String> = HashSet::new();
+    for chunk in all_ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT event_id FROM security_event WHERE event_id IN ({placeholders})");
+        let mut query = sqlx::query_as::<_, (String,)>(&sql);
+        for id in chunk {
+            query = query.bind(id.as_str());
+        }
+        for (event_id,) in query
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("backfill source probe failed: {e}")))?
+        {
+            existing_sources.insert(event_id);
+        }
+    }
+
+    // 先为每条告警计算旧/新集合，并记录缺失原因。
+    struct Plan {
+        alert_id: String,
+        alert_time: DateTime<Utc>,
+        evidence_ids: Vec<String>,
+        payload: Value,
+        old_list: Vec<u32>,
+        expected_count: usize,
+        needs_persist: bool,
+    }
+    let mut plans: Vec<Plan> = Vec::with_capacity(prepared.len());
+    for item in prepared {
+        if item.truncated {
             batch.missing_count += 1;
             insert_missing(
                 &mut tx,
-                alert_id,
-                *alert_time,
+                &item.alert_id,
+                item.alert_time,
                 None,
                 "payload_truncated",
-                &format!("declared={declared}, retained={}", evidence_ids.len()),
+                &format!(
+                    "declared={}, retained={}",
+                    item.declared,
+                    item.evidence_ids.len()
+                ),
                 &now,
             )
             .await?;
-        } else if payload.get("source_event_ids").is_some()
-            && !payload.get("source_event_ids").is_some_and(Value::is_array)
-        {
+        } else if item.invalid_refs {
             batch.missing_count += 1;
             insert_missing(
                 &mut tx,
-                alert_id,
-                *alert_time,
+                &item.alert_id,
+                item.alert_time,
                 None,
                 "payload_invalid_refs",
                 "source_event_ids is not an array",
@@ -163,78 +270,138 @@ async fn backfill_one_batch(
             )
             .await?;
         }
+        for evidence_id in &item.evidence_ids {
+            if !existing_sources.contains(evidence_id) {
+                batch.missing_count += 1;
+                insert_missing(
+                    &mut tx,
+                    &item.alert_id,
+                    item.alert_time,
+                    Some(evidence_id),
+                    "source_event_missing",
+                    "referenced source event not found",
+                    &now,
+                )
+                .await?;
+            }
+        }
 
-        let mut missing_refs = Vec::new();
-        for evidence_id in &evidence_ids {
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM security_event WHERE event_id = ?)",
-            )
-            .bind(evidence_id)
-            .fetch_one(&mut *tx)
+        let old_list: Vec<u32> = match existing_blobs.get(&item.alert_id) {
+            Some(blob) => crate::alert_evidence_store::decode_pin_ids(blob)?,
+            None => Vec::new(),
+        };
+        let old_set: std::collections::BTreeSet<u32> = old_list.iter().copied().collect();
+        batch.references_existing += old_list.len() as i64;
+
+        let all_mapped = item
+            .evidence_ids
+            .iter()
+            .all(|id| id_to_pin.contains_key(id));
+        let new_set: std::collections::BTreeSet<u32> = item
+            .evidence_ids
+            .iter()
+            .filter_map(|id| id_to_pin.get(id).copied())
+            .collect();
+        // 载荷引用已被既有完整引用覆盖（截断载荷是旧引用的子集）时无需重写。
+        let needs_persist = !(all_mapped && new_set.is_subset(&old_set));
+        let expected_count = if needs_persist {
+            0 // 持久化后再计算
+        } else {
+            old_set.len()
+        };
+        plans.push(Plan {
+            alert_id: item.alert_id,
+            alert_time: item.alert_time,
+            evidence_ids: item.evidence_ids,
+            payload: item.payload,
+            old_list,
+            expected_count,
+            needs_persist,
+        });
+    }
+
+    // 仅为需要补建引用的告警加载旧 pin 对应证据 ID，并执行合并写入。
+    let mut needed_pins: HashSet<u32> = HashSet::new();
+    for plan in &plans {
+        if plan.needs_persist {
+            needed_pins.extend(plan.old_list.iter().copied());
+        }
+    }
+    let needed_pins: Vec<u32> = needed_pins.into_iter().collect();
+    let mut pin_to_evidence: std::collections::HashMap<u32, String> =
+        std::collections::HashMap::new();
+    for chunk in needed_pins.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT pin_id, evidence_id FROM evidence_id_map WHERE pin_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query_as::<_, (i64, String)>(&sql);
+        for pin in chunk {
+            query = query.bind(i64::from(*pin));
+        }
+        for (pin_id, evidence_id) in query
+            .fetch_all(&mut *tx)
             .await
-            .map_err(|e| AEGIRNError::Database(format!("backfill source probe failed: {e}")))?;
-            if !exists {
-                missing_refs.push(evidence_id.clone());
+            .map_err(|e| AEGIRNError::Database(format!("backfill pin map read failed: {e}")))?
+        {
+            let pin = u32::try_from(pin_id).map_err(|_| {
+                AEGIRNError::Database("evidence dictionary id exceeds u32".to_string())
+            })?;
+            pin_to_evidence.insert(pin, evidence_id);
+        }
+    }
+
+    let mut expected_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for plan in plans {
+        let mut expected = plan.expected_count;
+        if plan.needs_persist {
+            let mut merged: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for pin in &plan.old_list {
+                let Some(evidence_id) = pin_to_evidence.get(pin) else {
+                    return Err(AEGIRNError::Database(format!(
+                        "backfill dictionary missing pin_id {pin}"
+                    )));
+                };
+                if seen.insert(evidence_id.clone()) {
+                    merged.push(evidence_id.clone());
+                }
+            }
+            let existing_len = merged.len();
+            for evidence_id in &plan.evidence_ids {
+                if seen.insert(evidence_id.clone()) {
+                    merged.push(evidence_id.clone());
+                }
+            }
+            if !merged.is_empty() {
+                let reference = AlertReferenceBatch {
+                    alert_id: plan.alert_id.clone(),
+                    alert_time: plan.alert_time,
+                    evidence_ids: merged,
+                };
+                persist_alert_references(&mut tx, &[reference]).await?;
+                let indexed: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM alert_evidence_index WHERE alert_id = ?",
+                )
+                .bind(&plan.alert_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| AEGIRNError::Database(format!("backfill reconcile failed: {e}")))?;
+                expected = indexed as usize;
+                batch.references_inserted += indexed as i64 - existing_len as i64;
             }
         }
-        for evidence_id in &missing_refs {
-            batch.missing_count += 1;
-            insert_missing(
-                &mut tx,
-                alert_id,
-                *alert_time,
-                Some(evidence_id),
-                "source_event_missing",
-                "referenced source event not found",
-                &now,
-            )
-            .await?;
-        }
+        expected_counts.insert(plan.alert_id.clone(), expected);
 
-        let existing = alert_evidence_ids_tx(&mut tx, alert_id).await?;
-        batch.references_existing += existing.len() as i64;
-        let existing_len = existing.len();
-        let mut merged = existing.clone();
-        let mut seen: HashSet<String> = existing.into_iter().collect();
-        for evidence_id in &evidence_ids {
-            if seen.insert(evidence_id.clone()) {
-                merged.push(evidence_id.clone());
-            }
-        }
-        let insertion_target = merged.len();
-
-        if !merged.is_empty() {
-            let reference = AlertReferenceBatch {
-                alert_id: alert_id.clone(),
-                alert_time: *alert_time,
-                evidence_ids: merged,
-            };
-            persist_alert_references(&mut tx, &[reference]).await?;
-            // 同事务对账：写入后的反向索引条目数必须等于合并后的引用数。
-            let indexed: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM alert_evidence_index WHERE alert_id = ?",
-            )
-            .bind(alert_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| AEGIRNError::Database(format!("backfill reconcile failed: {e}")))?;
-            if indexed as usize != insertion_target {
-                return Err(AEGIRNError::Database(format!(
-                    "backfill reconcile mismatch for alert {alert_id}: indexed={indexed}, expected={insertion_target}"
-                )));
-            }
-            batch.references_inserted += (insertion_target - existing_len) as i64;
-        }
-
-        // 为历史告警建立版本基线（幂等，不改变已存在状态）。
-        let version = derive_version(payload);
-        let hash = content_hash_parts(*alert_time, 0, payload);
+        let version = derive_version(&plan.payload);
+        let hash = content_hash_parts(plan.alert_time, 0, &plan.payload);
         sqlx::query(
             "INSERT OR IGNORE INTO alert_version_state \
              (alert_id, accepted_version, content_hash, tombstone, updated_at) \
              VALUES (?, ?, ?, 0, ?)",
         )
-        .bind(alert_id)
+        .bind(&plan.alert_id)
         .bind(version)
         .bind(&hash)
         .bind(&now)
@@ -243,8 +410,36 @@ async fn backfill_one_batch(
         .map_err(|e| AEGIRNError::Database(format!("backfill version state failed: {e}")))?;
     }
 
-    // 本批新增引用数：合并后数量减去既有去重引用数。
-    // 重新计算一次以避免借用/计数歧义（下一轮读持久化结果即可）。
+    // 批次级同事务对账：每条告警反向索引条目数必须等于预期引用数。
+    for chunk in alert_ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT alert_id, COUNT(*) FROM alert_evidence_index \
+             WHERE alert_id IN ({placeholders}) GROUP BY alert_id"
+        );
+        let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
+        for id in chunk {
+            query = query.bind(id.as_str());
+        }
+        let mut actual = std::collections::HashMap::new();
+        for (alert_id, count) in query
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| AEGIRNError::Database(format!("backfill index verify failed: {e}")))?
+        {
+            actual.insert(alert_id, count as usize);
+        }
+        for id in chunk {
+            let expected = expected_counts.get(id).copied().unwrap_or(0);
+            let got = actual.get(id).copied().unwrap_or(0);
+            if got != expected {
+                return Err(AEGIRNError::Database(format!(
+                    "backfill reconcile mismatch for alert {id}: indexed={got}, expected={expected}"
+                )));
+            }
+        }
+    }
+
     let complete = rows.len() < BACKFILL_BATCH_SIZE as usize;
     let updated = sqlx::query(
         "UPDATE alert_evidence_backfill_state SET \
