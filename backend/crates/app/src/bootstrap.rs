@@ -98,6 +98,32 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
             config.logging.json_format,
         )?
     };
+    // 服务模式日志保留缺口修复：`init_service_tracing` 使用固定文件名（不做按日
+    // 滚动），内部不会执行过期日志清理；周期清理又只在 `maintenance.enabled=true`
+    // 的 Retention 任务里发生。若运维关闭 maintenance，历史按日日志将无限累积。
+    // 因此服务模式在启动时也按生效配置执行一次有界保留清理（默认 7 天 / 200 MiB，
+    // 可配置），只删超期的 `aegirn-service.log.YYYY-MM-DD` 文件，绝不触碰当前
+    // 正在写入的文件与无法解析日期的文件。清理失败只告警，不阻断启动。
+    if !console_mode {
+        let cleanup = aegirn_diagnostics::cleanup_logs(
+            &paths.log_dir,
+            config.maintenance.log_retention_days,
+            config.maintenance.log_max_total_bytes,
+        );
+        if !cleanup.errors.is_empty() {
+            warn!(
+                errors = ?cleanup.errors,
+                "startup log cleanup encountered errors (startup continues)"
+            );
+        }
+        if cleanup.deleted_files > 0 {
+            info!(
+                deleted = cleanup.deleted_files,
+                freed_bytes = cleanup.freed_bytes,
+                "expired service-mode logs cleaned at startup"
+            );
+        }
+    }
 
     info!("AEGIRN core service bootstrap started");
     // 绝对路径仅 debug 级记录：普通控制台用户不需要刷这些路径，排查时调低级别即可。

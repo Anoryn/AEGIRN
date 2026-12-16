@@ -412,7 +412,8 @@ impl WalQuotaReport {
 /// 用于区分「容量保护生效」与「采集链路故障」。
 #[derive(Clone, Debug, Serialize)]
 pub struct CapacityMetrics {
-    /// `normal` / `warning` / `protect` / `recovery`
+    /// 四级水位 + 滞回过渡（`normal` / `warning` / `pressure` / `strict` /
+    /// `protect` / `recovery`，snake_case 序列化）。
     pub state: CapacityState,
     /// 应用层预算（0 = 未启用上限）。
     pub capacity_bytes: u64,
@@ -421,6 +422,10 @@ pub struct CapacityMetrics {
     /// 占用百分比（预算未启用时为空）。
     pub percent_used: Option<f64>,
     pub dropped_ordinary: u64,
+    /// 严格级/预留线口径的丢弃子集（`CapacityGuard::dropped_reserve`）。
+    /// **它是 `dropped_ordinary` 的子集**，只用于区分 Strict 级准入丢弃与
+    /// Protect 硬限丢弃，不得与 `dropped_ordinary` 或其他 `dropped_*` 相加。
+    pub dropped_reserve: u64,
     pub dropped_process: u64,
     pub dropped_file: u64,
     pub dropped_network: u64,
@@ -449,6 +454,29 @@ pub struct CapacityMetrics {
     pub observation_failures: u64,
     /// 容量观测是否失联：true 时 used_bytes/state 是旧数据，health 应降级呈现。
     pub observation_stale: bool,
+    /// 加压级阈值（`db_pressure_pct`；0 表示未启用该级）。来源：`CapacityGuard::pressure_pct()`。
+    pub pressure_pct: u8,
+    /// 严格级阈值（`db_strict_pct`；0 表示未启用该级）。来源：`CapacityGuard::strict_pct()`。
+    ///
+    /// 语义收紧提示：Strict 态（默认 95%）只接受核心安全事件，普通事件被准入丢弃；
+    /// 该级**默认启用**，运维通过 `state == strict` 与 `dropped_reserve` 观察其生效。
+    pub strict_pct: u8,
+    /// 高危事件预留百分比（`db_critical_reserve_pct`）。来源：`CapacityGuard::critical_reserve_pct()`。
+    pub critical_reserve_pct: u8,
+    /// 普通事件硬限触发点 `capacity * (1 - reserve/100)`（预算未启用或预留为 0 时为空）。
+    /// 来源：`CapacityGuard::ordinary_hard_limit_bytes()`，非估算值。
+    pub ordinary_hard_limit_bytes: Option<u64>,
+    /// 当前四级水位状态的字符串形式
+    /// （`normal` / `warning` / `pressure` / `strict` / `protect` / `recovery`）。
+    /// 与 `state`（枚举序列化）同源：`CapacityGuard::state()`，只为便于文本告警规则匹配。
+    pub capacity_state: String,
+    /// **无自动回落路径**：`maintenance.enabled == false` 且当前处于 Strict/Protect 时
+    /// 为 true —— 此时容量观测任务只测量不清理，退出该级只能靠人工清理/重启。
+    /// 这是部署事实的如实呈现，不是故障标志。
+    pub protect_no_auto_recovery: bool,
+    /// 加压级自动清理开关（`maintenance.auto_cleanup_on_pressure`，默认 false）。
+    /// true 时容量观测任务在进入加压区的边沿执行一次有界保留清理轮。
+    pub auto_cleanup_enabled: bool,
 }
 
 /// 单个采集器的健康状态：与持久化健康分开呈现，避免"总队列正常"掩盖单点问题。
@@ -1154,5 +1182,50 @@ mod tests {
         assert_eq!(published["closing"]["persisted"], 20);
         assert_eq!(published["closing"]["filtered"], 2);
         assert_eq!(published["added"]["dropped"], 3);
+        assert_eq!(published["closing"]["capacity_guard_dropped_reserve"], 0);
+    }
+
+    /// 存储治理可观测性：`CapacityMetrics` 的新增水位/预留/回落路径字段必须出现在
+    /// API 序列化载荷中，命名与既有 snake_case 风格一致。
+    #[test]
+    fn capacity_metrics_exposes_watermark_levels_and_no_auto_recovery_field() {
+        let metrics = CapacityMetrics {
+            state: CapacityState::Strict,
+            capacity_bytes: 1_500_000_000,
+            used_bytes: 1_430_000_000,
+            percent_used: Some(95.3),
+            dropped_ordinary: 12,
+            dropped_reserve: 12,
+            dropped_process: 0,
+            dropped_file: 12,
+            dropped_network: 0,
+            dropped_dns: 0,
+            transitions: 3,
+            protect_entries: 1,
+            last_change_at: None,
+            disk_pressure: false,
+            binlog_pressure: false,
+            protecting: false,
+            binlog_bytes: None,
+            last_observed_at: None,
+            observation_failures: 0,
+            observation_stale: false,
+            pressure_pct: 85,
+            strict_pct: 95,
+            critical_reserve_pct: 5,
+            ordinary_hard_limit_bytes: Some(1_425_000_000),
+            capacity_state: "strict".to_string(),
+            protect_no_auto_recovery: true,
+            auto_cleanup_enabled: false,
+        };
+        let json = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(json["dropped_reserve"], 12);
+        assert_eq!(json["pressure_pct"], 85);
+        assert_eq!(json["strict_pct"], 95);
+        assert_eq!(json["critical_reserve_pct"], 5);
+        assert_eq!(json["ordinary_hard_limit_bytes"], 1_425_000_000u64);
+        assert_eq!(json["capacity_state"], "strict");
+        assert_eq!(json["protect_no_auto_recovery"], true);
+        assert_eq!(json["auto_cleanup_enabled"], false);
     }
 }

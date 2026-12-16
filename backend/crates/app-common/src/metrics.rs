@@ -365,6 +365,12 @@ pub enum RunStatKind {
     /// CapacityGuard Protect 态下批量写入准入丢弃的普通事件总数
     /// （`CapacityGuard::dropped_ordinary`，独立于队列/调度侧的 `Dropped`）。
     CapacityGuardDropped,
+    /// CapacityGuard 在 Strict 级/预留线口径下丢弃的普通事件总数
+    /// （`CapacityGuard::dropped_reserve`）。**口径说明：它是
+    /// `CapacityGuardDropped` 的子集**（同一批丢弃按是否硬保护归属），只用于
+    /// 区分「严格级准入收紧」与「Protect 硬限」，绝不与 `CapacityGuardDropped`
+    /// 或 `Dropped` 相加；同为保护事件计数，deleted 恒为 0。
+    CapacityGuardDroppedReserve,
 }
 
 impl RunStatKind {
@@ -381,11 +387,12 @@ impl RunStatKind {
             Self::GcPausedCycles => 8,
             Self::GcFailures => 9,
             Self::CapacityGuardDropped => 10,
+            Self::CapacityGuardDroppedReserve => 11,
         }
     }
 }
 
-const RUN_STAT_KIND_COUNT: usize = 11;
+const RUN_STAT_KIND_COUNT: usize = 12;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct RunCounters {
@@ -400,6 +407,7 @@ pub struct RunCounters {
     pub gc_paused_cycles: u64,
     pub gc_failures: u64,
     pub capacity_guard_dropped: u64,
+    pub capacity_guard_dropped_reserve: u64,
 }
 
 impl RunCounters {
@@ -416,6 +424,7 @@ impl RunCounters {
             RunStatKind::GcPausedCycles => self.gc_paused_cycles,
             RunStatKind::GcFailures => self.gc_failures,
             RunStatKind::CapacityGuardDropped => self.capacity_guard_dropped,
+            RunStatKind::CapacityGuardDroppedReserve => self.capacity_guard_dropped_reserve,
         }
     }
 
@@ -432,6 +441,7 @@ impl RunCounters {
             RunStatKind::GcPausedCycles => self.gc_paused_cycles = value,
             RunStatKind::GcFailures => self.gc_failures = value,
             RunStatKind::CapacityGuardDropped => self.capacity_guard_dropped = value,
+            RunStatKind::CapacityGuardDroppedReserve => self.capacity_guard_dropped_reserve = value,
         }
     }
 
@@ -450,6 +460,7 @@ impl RunCounters {
             RunStatKind::GcPausedCycles,
             RunStatKind::GcFailures,
             RunStatKind::CapacityGuardDropped,
+            RunStatKind::CapacityGuardDroppedReserve,
         ] {
             let open = opening.get(kind);
             let add = added.get(kind);
@@ -553,6 +564,7 @@ impl RunLedger {
             gc_paused_cycles: values[8].load(std::sync::atomic::Ordering::Relaxed),
             gc_failures: values[9].load(std::sync::atomic::Ordering::Relaxed),
             capacity_guard_dropped: values[10].load(std::sync::atomic::Ordering::Relaxed),
+            capacity_guard_dropped_reserve: values[11].load(std::sync::atomic::Ordering::Relaxed),
         };
         let added = load(&self.added);
         let deleted = load(&self.deleted);
@@ -841,6 +853,7 @@ mod tests {
             RunStatKind::GcPausedCycles,
             RunStatKind::GcFailures,
             RunStatKind::CapacityGuardDropped,
+            RunStatKind::CapacityGuardDroppedReserve,
         ];
         let ledger = RunLedger::new("all-kinds");
         for (index, kind) in kinds.iter().enumerate() {
@@ -876,22 +889,29 @@ mod tests {
         // 首次采样只建基线，不产生虚假增量。
         ledger.observe_total(RunStatKind::EtwEventsLost, 0);
         ledger.observe_total(RunStatKind::CapacityGuardDropped, 0);
+        ledger.observe_total(RunStatKind::CapacityGuardDroppedReserve, 0);
         let snapshot = ledger.snapshot();
         assert_eq!(snapshot.added.etw_events_lost, 0);
         assert_eq!(snapshot.added.capacity_guard_dropped, 0);
+        assert_eq!(snapshot.added.capacity_guard_dropped_reserve, 0);
         // 累计计数器增长后：只累计真实区间增量。
         ledger.observe_total(RunStatKind::EtwEventsLost, 6);
         ledger.observe_total(RunStatKind::CapacityGuardDropped, 3);
+        ledger.observe_total(RunStatKind::CapacityGuardDroppedReserve, 1);
         // 同一累计值重复采样：不重复计数。
         ledger.observe_total(RunStatKind::EtwEventsLost, 6);
         ledger.observe_total(RunStatKind::CapacityGuardDropped, 3);
+        ledger.observe_total(RunStatKind::CapacityGuardDroppedReserve, 1);
         let snapshot = ledger.snapshot();
         assert_eq!(snapshot.added.etw_events_lost, 6);
         assert_eq!(snapshot.added.capacity_guard_dropped, 3);
+        assert_eq!(snapshot.added.capacity_guard_dropped_reserve, 1);
         assert_eq!(snapshot.deleted.etw_events_lost, 0);
         assert_eq!(snapshot.deleted.capacity_guard_dropped, 0);
+        assert_eq!(snapshot.deleted.capacity_guard_dropped_reserve, 0);
         assert_eq!(snapshot.closing.etw_events_lost, 6);
         assert_eq!(snapshot.closing.capacity_guard_dropped, 3);
+        assert_eq!(snapshot.closing.capacity_guard_dropped_reserve, 1);
         assert!(snapshot.identity_ok);
         // 重启边界：账本清零，新 run 从新基线开始。
         ledger.restart("loss-kinds-2", RunCounters::default());

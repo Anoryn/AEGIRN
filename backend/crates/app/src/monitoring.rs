@@ -24,8 +24,8 @@ use aegirn_storage::wal::{
     BatchSink, BatchSinkMetrics, WalBatchSink, WalManager, WalMetrics, WalOnlyBatchSink,
 };
 use aegirn_storage::{
-    retention, BatchWriter, BatchWriterConfig, CapacityGuard, Database, DatabaseMetrics,
-    FailureCounters, FlushPolicy, RetentionParams, WalConfig,
+    retention, BatchWriter, BatchWriterConfig, CapacityGuard, CapacityState, Database,
+    DatabaseMetrics, FailureCounters, FlushPolicy, RetentionParams, WalConfig,
 };
 
 /// 流水线去重配置。
@@ -170,6 +170,19 @@ fn observe_capacity_guard_drops(ledger: &RunLedger, guard: &CapacityGuard) -> u6
     total
 }
 
+/// G5：把 CapacityGuard 严格级/预留线口径的丢弃累计总数喂入 run 账本。
+///
+/// 口径：来源是同一 `CapacityGuard` 实例的 `dropped_reserve()`（Strict 态或普通
+/// 事件越过预留硬限线时的准入丢弃，非硬保护归属），**是 `dropped_ordinary` 的
+/// 子集**：独立 `RunStatKind::CapacityGuardDroppedReserve`，用于区分「严格级准入
+/// 收紧生效」与「Protect 硬限丢弃」，绝不与 `CapacityGuardDropped` / `Dropped`
+/// 相加；同为保护事件计数（`observe_total` 区间增量），不属于资产平衡式。
+fn observe_capacity_guard_reserve_drops(ledger: &RunLedger, guard: &CapacityGuard) -> u64 {
+    let total = guard.dropped_reserve();
+    ledger.observe_total(RunStatKind::CapacityGuardDroppedReserve, total);
+    total
+}
+
 struct Sources {
     /// 无锁采样视图：四条 lane 的深度/丢弃/水位 + 调度器计数器。
     intake: Option<PipelineView>,
@@ -186,8 +199,11 @@ struct Sources {
     batch: Option<Arc<BatchSink>>,
     /// F3：按分支的真实编码字节与提交计数。
     tier: Arc<TierByteCounter>,
-    /// 容量写入保护状态（四态 + 丢弃计数），用于可观测性。
+    /// 容量写入保护状态（四级水位 + 丢弃计数），用于可观测性。
     capacity: Arc<CapacityGuard>,
+    /// 实际生效的维护配置：决定 CapacityMetrics 的 auto_cleanup_enabled /
+    /// protect_no_auto_recovery 等部署事实字段。
+    maintenance: MaintenanceConfig,
     /// G5：四条采集 lane 的 ETW EventsLost 句柄；采集器在 bootstrap 启动后
     /// 通过 `register_collector_metrics` 一次性登记（RwLock 只在登记与读取
     /// 快照的瞬时持锁，绝不跨 await）。
@@ -254,10 +270,27 @@ impl RuntimeMonitor {
         let tier = Arc::new(TierByteCounter::default());
         let wal_dir = paths.wal_dir.clone();
         let effective_wal_config = wal.as_ref().map(|_| wal_config_for_report);
-        // 容量写入保护：Protect 态下批量写入只保留重要安全数据行与告警证据。
-        let capacity_guard = Arc::new(CapacityGuard::new(
+        // 容量写入保护：多级水位（Warning/Pressure/Strict/Protect + Recovery 滞回）
+        // 与高危事件预留预算。普通事件硬限触发点 = capacity * (1 - reserve)，
+        // 高严重度/告警/pinned 证据事件可用到预算全额。
+        //
+        // 可观测性接线（已完成）：
+        // - `CapacityMetrics` 新增 pressure_pct / strict_pct / critical_reserve_pct /
+        //   ordinary_hard_limit_bytes / capacity_state / dropped_reserve /
+        //   protect_no_auto_recovery（maintenance.enabled=false 且处于 Strict/Protect
+        //   时为 true） / auto_cleanup_enabled，来源均为 CapacityGuard getter 与生效配置；
+        // - `RunStatKind::CapacityGuardDroppedReserve` 接入 run 账本
+        //   （`observe_capacity_guard_reserve_drops`，区间增量，不与既有口径相加）；
+        // - `maintenance.auto_cleanup_on_pressure=true` 时 spawn_capacity_observer_task
+        //   改调 aegirn_storage::observe_capacity_and_respond（边沿触发有界清理轮，
+        //   结果计入 run 账本 GcDeleted/GcFailures 并落日志）；默认 false 时保持纯观测。
+        let capacity_guard = Arc::new(CapacityGuard::with_levels(
             config.maintenance.db_capacity_bytes,
             config.maintenance.db_warning_pct,
+            config.maintenance.db_pressure_pct,
+            config.maintenance.db_strict_pct,
+            aegirn_storage::DEFAULT_RECOVERY_PCT,
+            config.maintenance.db_critical_reserve_pct,
         ));
         // 告警证据固定集合：写入路径与清理路径共享同一实例。
         let evidence_pins = Arc::new(aegirn_storage::EvidencePinSet::default());
@@ -296,6 +329,7 @@ impl RuntimeMonitor {
             // 检测/行为告警追加事件（同批 stage），写入器按同一上限接收，否则满批告警被拒。
             let writer_config = BatchWriterConfig {
                 batch_size: config.isolation.batch_hard_limit(),
+                suppress_low_value_on_pressure: config.maintenance.suppress_low_value_on_pressure,
                 ..Default::default()
             };
             let (sink, handle): (Arc<dyn BatchEventSink>, BatchSinkHandle) = match database.as_ref()
@@ -380,6 +414,7 @@ impl RuntimeMonitor {
             batch,
             tier,
             capacity: capacity_guard.clone(),
+            maintenance: config.maintenance.clone(),
             etw_totals: RwLock::new(CollectorEtwTotals::default()),
             evidence_pins: evidence_pins.clone(),
             recovering: AtomicBool::new(recovering),
@@ -429,13 +464,15 @@ impl RuntimeMonitor {
             paths.clone(),
             run_ledger.clone(),
         );
-        // 独立容量观测：只测量、只刷新，绝不删除。与 Retention 是否启用无关。
+        // 独立容量观测：默认只测量、只刷新，绝不删除。与 Retention 是否启用无关；
+        // `auto_cleanup_on_pressure` 启用时在进入加压区的边沿上执行一次有界清理轮。
         let capacity_observer = spawn_capacity_observer_task(
             db_for_retention,
             capacity_guard,
             evidence_pins,
             config.maintenance.clone(),
             paths.clone(),
+            run_ledger.clone(),
         );
         let (snapshots, receiver) = watch::channel(None);
         let sampler = tokio::spawn(sample(
@@ -565,15 +602,38 @@ impl RuntimeMonitor {
     }
 }
 
-/// 容量治理快照：把四态与丢弃计数暴露给监控 API，
-/// 使「普通事件被丢弃」不再只存在于日志里。
-fn capacity_metrics(guard: &CapacityGuard) -> CapacityMetrics {
+/// 容量治理快照：把四级水位、阈值、预留硬限与丢弃计数暴露给监控 API，
+/// 使「普通事件被丢弃」「严格级准入收紧」「保护态无自动回落」不再只存在于日志里。
+///
+/// 所有字段均来自真实 `CapacityGuard` getter 与生效配置，无估算值。
+/// `protect_no_auto_recovery` 语义：`maintenance.enabled=false` 且当前处于
+/// Strict/Protect 时为 true —— 容量观测任务只测量不清理，退出该级只能靠
+/// 人工清理或重启，这是部署事实的如实呈现（运维告警规则可据此升级）。
+fn capacity_metrics(guard: &CapacityGuard, maintenance: &MaintenanceConfig) -> CapacityMetrics {
+    let state = guard.state();
+    let capacity_state = match state {
+        CapacityState::Normal => "normal",
+        CapacityState::Warning => "warning",
+        CapacityState::Pressure => "pressure",
+        CapacityState::Strict => "strict",
+        CapacityState::Protect => "protect",
+        CapacityState::Recovery => "recovery",
+    };
     CapacityMetrics {
-        state: guard.state(),
+        state,
+        capacity_state: capacity_state.to_string(),
+        pressure_pct: guard.pressure_pct(),
+        strict_pct: guard.strict_pct(),
+        critical_reserve_pct: guard.critical_reserve_pct(),
+        ordinary_hard_limit_bytes: guard.ordinary_hard_limit_bytes(),
+        protect_no_auto_recovery: !maintenance.enabled
+            && matches!(state, CapacityState::Strict | CapacityState::Protect),
+        auto_cleanup_enabled: maintenance.auto_cleanup_on_pressure,
         capacity_bytes: guard.capacity_bytes(),
         used_bytes: guard.used_bytes(),
         percent_used: guard.percent_used(),
         dropped_ordinary: guard.dropped_ordinary(),
+        dropped_reserve: guard.dropped_reserve(),
         dropped_process: guard.dropped_of("process"),
         dropped_file: guard.dropped_of("file"),
         dropped_network: guard.dropped_of("network"),
@@ -673,12 +733,35 @@ pub(crate) fn other_storage_bytes(paths: &ResolvedPaths) -> Result<u64, String> 
     Ok(total)
 }
 
+/// 由维护配置映射清理参数（周期清理与加压边沿清理共用同一口径）。
+fn retention_params_from(config: &MaintenanceConfig) -> RetentionParams {
+    RetentionParams {
+        delete_batch_size: config.delete_batch_size,
+        max_batches_per_cycle: config.max_batches_per_cycle,
+        event_retention_days: config.event_retention_days,
+        event_retention_hours: config.event_retention_hours,
+        protected_retention_days: config.protected_retention_days,
+        process_retention_days: config.process_retention_days,
+        stat_retention_days: config.stat_retention_days,
+        max_consecutive_failures: config.max_consecutive_failures,
+        disk_free_floor_bytes: config.disk_free_floor_bytes,
+        cleanup_time_budget_ms: config.cleanup_time_budget_ms,
+        // 周期总行数硬预算：任何配置组合下单周期删除不超过 100,000 行。
+        max_rows_per_cycle: aegirn_storage::MAX_ROWS_PER_CYCLE,
+    }
+}
+
 /// 启动独立容量观测任务。
 ///
 /// 设计约束（与 Retention 彻底解耦）：
 /// - **无条件启动**（只要有数据库连接），不受 `maintenance.enabled` 影响；
 ///   `maintenance.enabled=false` 时这是容量状态与 Protect 判定的唯一刷新来源；
-/// - 只测量、只刷新：绝不执行删除、Retention、VACUUM 或 WAL 强制清理；
+/// - 默认只测量、只刷新：绝不执行删除、Retention、VACUUM 或 WAL 强制清理；
+/// - `maintenance.auto_cleanup_on_pressure=true` 时改调
+///   `observe_capacity_and_respond`：进入加压区（Pressure/Strict/Protect）的
+///   **边沿**上执行一次有界保留清理轮（同人工触发口径：不删重要安全数据、不做
+///   证据 GC，受 MAX_ROWS_PER_CYCLE/批次/时间预算硬约束，证据保护完整生效）；
+///   清理结果（触发/删除行数/错误）计入 run 账本 GcDeleted/GcFailures 并落日志；
 /// - 采样间隔 `maintenance.capacity_interval_sec`（默认 30s，校验 5..=3600）；
 /// - 启动延迟 10s，避开 WAL 恢复重放与预热窗口；
 /// - 探测失败时保留最近一次有效值（不重置 used_bytes、不伪造 Normal），
@@ -689,13 +772,20 @@ pub(crate) fn other_storage_bytes(paths: &ResolvedPaths) -> Result<u64, String> 
 fn spawn_capacity_observer_task(
     database: Option<Arc<Database>>,
     guard: Arc<CapacityGuard>,
-    _pins: Arc<aegirn_storage::EvidencePinSet>,
+    pins: Arc<aegirn_storage::EvidencePinSet>,
     config: MaintenanceConfig,
     paths: ResolvedPaths,
+    run_ledger: Arc<RunLedger>,
 ) -> Option<JoinHandle<()>> {
     let database = database?;
     let interval = Duration::from_secs(config.capacity_interval_sec.clamp(5, 3600));
     let disk_floor = config.disk_free_floor_bytes;
+    // 仅当显式启用激进行为时才传入清理参数；否则保持纯观测（None 即 observe_capacity）。
+    let pressure_cleanup_params = if config.auto_cleanup_on_pressure {
+        Some(retention_params_from(&config))
+    } else {
+        None
+    };
     Some(tokio::spawn(async move {
         // 启动延迟：等 WAL 恢复与首轮写入稳定后再开始测量。
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -712,14 +802,30 @@ fn spawn_capacity_observer_task(
                 }
             };
             let other_bytes = other_storage_bytes(&paths);
-            let observation = retention::observe_capacity(
-                &database,
-                &guard,
-                other_bytes,
-                disk_free,
-                disk_floor,
-            )
-            .await;
+            let observation = match pressure_cleanup_params.as_ref() {
+                Some(params) => {
+                    retention::observe_capacity_and_respond(
+                        &database,
+                        &guard,
+                        other_bytes.clone(),
+                        disk_free,
+                        disk_floor,
+                        Some(pins.as_ref()),
+                        Some(params),
+                    )
+                    .await
+                }
+                None => {
+                    retention::observe_capacity(
+                        &database,
+                        &guard,
+                        other_bytes,
+                        disk_free,
+                        disk_floor,
+                    )
+                    .await
+                }
+            };
             if disk_probe_failed && observation.errors.is_empty() {
                 // 卷剩余空间探测失败同样属于观测不完整：保留已测得的 used_bytes，
                 // 但标记 stale，避免把旧/不完整观测当作 Normal 实时状态。
@@ -742,6 +848,23 @@ fn spawn_capacity_observer_task(
                     "capacity observation failed; last known values kept"
                 );
             }
+            // 加压边沿清理轮（仅 auto_cleanup_on_pressure=true 且本次有进入边沿时非空）：
+            // 真实删除行数/失败进入 run 账本（与周期 Retention 同一 Gc 口径，真实事件计数）。
+            if let Some(cleanup) = observation.pressure_cleanup.as_ref() {
+                if cleanup.triggered {
+                    if cleanup.deleted_rows > 0 {
+                        run_ledger.delete(RunStatKind::GcDeleted, cleanup.deleted_rows);
+                    }
+                    if !cleanup.errors.is_empty() {
+                        run_ledger.add(RunStatKind::GcFailures, cleanup.errors.len() as u64);
+                    }
+                    tracing::info!(
+                        deleted_rows = cleanup.deleted_rows,
+                        errors = cleanup.errors.len(),
+                        "pressure-edge bounded cleanup completed"
+                    );
+                }
+            }
             tokio::time::sleep(interval).await;
         }
     }))
@@ -763,20 +886,7 @@ fn spawn_retention_task(
     if !config.enabled {
         return None;
     }
-    let params = RetentionParams {
-        delete_batch_size: config.delete_batch_size,
-        max_batches_per_cycle: config.max_batches_per_cycle,
-        event_retention_days: config.event_retention_days,
-        event_retention_hours: config.event_retention_hours,
-        protected_retention_days: config.protected_retention_days,
-        process_retention_days: config.process_retention_days,
-        stat_retention_days: config.stat_retention_days,
-        max_consecutive_failures: config.max_consecutive_failures,
-        disk_free_floor_bytes: config.disk_free_floor_bytes,
-        cleanup_time_budget_ms: config.cleanup_time_budget_ms,
-        // 周期总行数硬预算：任何配置组合下单周期删除不超过 100,000 行。
-        max_rows_per_cycle: aegirn_storage::MAX_ROWS_PER_CYCLE,
-    };
+    let params = retention_params_from(&config);
     let interval = Duration::from_secs(config.interval_sec);
     let log_retention_days = config.log_retention_days;
     let log_max_total_bytes = config.log_max_total_bytes;
@@ -966,6 +1076,7 @@ async fn sample(
             .clone();
         observe_etw_events_lost(&sources.run_ledger, &etw_totals);
         observe_capacity_guard_drops(&sources.run_ledger, &sources.capacity);
+        observe_capacity_guard_reserve_drops(&sources.run_ledger, &sources.capacity);
         let run_ledger = Some(sources.run_ledger.snapshot());
         let tier_breakdown = Some(sources.tier.snapshot());
         let wal_quota = sources.wal_config.as_ref().map(|config| {
@@ -989,7 +1100,7 @@ async fn sample(
             database,
             batch_writer: batch_writer_metrics,
             persistence: persistence_metrics,
-            capacity: Some(capacity_metrics(&sources.capacity)),
+            capacity: Some(capacity_metrics(&sources.capacity, &sources.maintenance)),
             evidence_pins: Some(sources.evidence_pins.metrics()),
             rate_windows,
             run_ledger,
@@ -1026,6 +1137,113 @@ async fn sample(
 mod tests {
     use super::*;
     use aegirn_app_common::metrics::RunCounters;
+
+    /// 存储治理可观测性：`capacity_metrics` 快照必须来自真实 `CapacityGuard`
+    /// 与生效配置（无估算值）：四级水位字符串、阈值/预留硬限、
+    /// `protect_no_auto_recovery`（maintenance.enabled=false 且 Strict/Protect）、
+    /// `auto_cleanup_enabled`。
+    #[test]
+    fn capacity_metrics_snapshot_reflects_real_guard_states_and_config() {
+        // 真实四级水位 guard：预算 1000，warning=50/pressure=85/strict=95/recovery=90/预留=5。
+        let guard = Arc::new(CapacityGuard::with_levels(1_000, 50, 85, 95, 90, 5));
+        let maintenance_off = MaintenanceConfig {
+            enabled: false,
+            auto_cleanup_on_pressure: false,
+            ..Default::default()
+        };
+        let maintenance_on = MaintenanceConfig {
+            enabled: true,
+            auto_cleanup_on_pressure: true,
+            ..Default::default()
+        };
+
+        // Normal：四级字符串如实呈现，无回落路径缺口。
+        let metrics = capacity_metrics(&guard, &maintenance_off);
+        assert_eq!(metrics.capacity_state, "normal");
+        assert_eq!(metrics.state, CapacityState::Normal);
+        assert!(!metrics.protect_no_auto_recovery);
+        assert_eq!(metrics.auto_cleanup_enabled, false);
+        assert_eq!(metrics.pressure_pct, 85);
+        assert_eq!(metrics.strict_pct, 95);
+        assert_eq!(metrics.critical_reserve_pct, 5);
+        assert_eq!(metrics.ordinary_hard_limit_bytes, Some(950));
+
+        // 达到 100% 硬限 → Protect；maintenance.enabled=false → 无自动回落路径。
+        guard.observe(1_000);
+        assert_eq!(guard.state(), CapacityState::Protect);
+        let metrics = capacity_metrics(&guard, &maintenance_off);
+        assert_eq!(metrics.capacity_state, "protect");
+        assert!(metrics.protect_no_auto_recovery, "enabled=false 的 Protect 必须暴露无回落路径");
+
+        // 同一 Protect 态 + maintenance.enabled=true：回落路径存在，不再置位。
+        let metrics = capacity_metrics(&guard, &maintenance_on);
+        assert!(!metrics.protect_no_auto_recovery);
+        assert!(metrics.auto_cleanup_enabled);
+
+        // Strict 级（95%）：语义收紧必须可从快照看出。
+        let strict_guard = CapacityGuard::with_levels(1_000, 50, 0, 95, 90, 5);
+        strict_guard.observe(950);
+        assert_eq!(strict_guard.state(), CapacityState::Strict);
+        let metrics = capacity_metrics(&strict_guard, &maintenance_off);
+        assert_eq!(metrics.capacity_state, "strict");
+        assert!(metrics.protect_no_auto_recovery);
+        assert_eq!(metrics.dropped_reserve, 0);
+    }
+
+    /// G5 接线：真实 CapacityGuard 在预留线口径（非硬保护）下准入丢弃普通事件，
+    /// `dropped_reserve` 经 `observe_capacity_guard_reserve_drops` 进入 run 账本：
+    /// 首次采样建基线、区间增量如实累计、重复采样不重复计数；且该计数是
+    /// `CapacityGuardDropped` 的子集口径（独立 kind，不混账）。
+    #[test]
+    fn capacity_guard_reserve_drops_feed_run_ledger_without_double_counting() {
+        use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+
+        // 预算 1000、预留 5%：普通事件硬限线 950；pressure/strict 关闭时
+        // 越过预留线 → restricting()=true 且非硬保护 → 丢弃归属 reserve 口径。
+        let guard = CapacityGuard::with_levels(1_000, 50, 0, 0, 90, 5);
+        guard.observe(950);
+        assert_ne!(guard.state(), CapacityState::Protect, "非硬保护场景");
+        let ledger = RunLedger::new("reserve-wiring");
+
+        // 首次采样：只建基线。
+        observe_capacity_guard_drops(&ledger, &guard);
+        observe_capacity_guard_reserve_drops(&ledger, &guard);
+        assert_eq!(ledger.snapshot().added.capacity_guard_dropped_reserve, 0);
+
+        // 真实准入链路：Strict/预留线收紧下 admit() 丢弃普通（Info file）事件。
+        let events: Vec<UnifiedEvent> = (0..3)
+            .map(|_| {
+                UnifiedEvent::new(
+                    aegirn_app_common::DeviceId::new(),
+                    EventType::File,
+                    chrono::Utc::now(),
+                    "reserve-wiring-source",
+                    Severity::Info,
+                    serde_json::json!({ "path": "C:\\tmp\\a.txt" }),
+                )
+            })
+            .collect();
+        let (kept, dropped) = guard.admit(events, None);
+        assert_eq!((kept.len(), dropped), (0, 3));
+        assert_eq!(guard.dropped_reserve(), 3);
+        assert_eq!(guard.dropped_ordinary(), 3, "reserve 计数是 ordinary 的子集");
+
+        // 第二次采样：区间增量如实入账。
+        observe_capacity_guard_drops(&ledger, &guard);
+        observe_capacity_guard_reserve_drops(&ledger, &guard);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.added.capacity_guard_dropped, 3);
+        assert_eq!(snapshot.added.capacity_guard_dropped_reserve, 3);
+
+        // 同值重复采样：不重复计数；保护计数 deleted 恒为 0，恒等式闭合。
+        observe_capacity_guard_drops(&ledger, &guard);
+        observe_capacity_guard_reserve_drops(&ledger, &guard);
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.added.capacity_guard_dropped_reserve, 3, "same total must not add again");
+        assert_eq!(snapshot.deleted.capacity_guard_dropped_reserve, 0);
+        assert_eq!(snapshot.closing.capacity_guard_dropped_reserve, 3);
+        assert!(snapshot.identity_ok);
+    }
 
     /// G5 接线真实链路：真实采集器指标结构（`*CollectorMetrics`，经
     /// `observe_events_lost` fetch_max 入口喂入）与真实 CapacityGuard（Protect 态
