@@ -5,13 +5,17 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use serde_json::json;
 use aegirn_app_common::{CorrelationId, DeviceId, InstanceId};
 use aegirn_event_model::{
     DnsPayload, EventType, NetworkPayload, ProcessAction, ProcessPayload, UnifiedEvent,
 };
 use uuid::Uuid;
 
-use crate::model::{DetectionRule, DetectorConfig, RuleHit, RuleMeta};
+use crate::model::{
+    ConnectionExclusion, DetectionRule, DetectorConfig, EndpointExclusion, EndpointSide,
+    NetworkExclusionPolicy, RuleHit, RuleMeta,
+};
 use crate::thresholds::{self, Thresholds};
 
 /// 窗口内一条紧凑观测记录。仅保存计数/关联所需字段，不含原始负载内容。
@@ -82,6 +86,26 @@ struct SubjectKey {
     instance: InstanceId,
 }
 
+/// 连接关闭跟踪键：设备 + 五元组。用于防止关闭后复用同一五元组的新连接
+/// 被旧的连接实例排除误伤。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClosedConnKey {
+    device: DeviceId,
+    protocol: String,
+    local_addr: String,
+    local_port: u16,
+    remote_addr: String,
+    remote_port: u16,
+}
+
+/// 排除命中记录：只携带归因所需的最小信息，供指标与影子模式标记使用。
+#[derive(Debug, Clone, PartialEq)]
+struct ExclusionMatch {
+    /// `direction` / `endpoint` / `connection`。
+    kind: &'static str,
+    id: String,
+}
+
 impl SubjectKey {
     fn from_event(event: &UnifiedEvent) -> Option<Self> {
         Some(Self {
@@ -122,12 +146,20 @@ pub struct DetectorMetrics {
     pub hits_accepted: u64,
     pub hits_deduplicated: u64,
     pub rule_errors: u64,
+    /// R5-6：被排除策略抑制的网络事件数（影子模式不计入）。
+    pub network_events_excluded: u64,
+    /// R5-6：影子模式下被标记但未抑制的命中条数。
+    pub network_shadow_marked: u64,
 }
 
 /// 有界状态 + 规则执行器。
 pub struct DetectionContext {
     config: DetectorConfig,
     rules: Vec<Box<dyn DetectionRule>>,
+    /// R5-6：网络告警排除策略（配置化；默认为空，不做任何排除）。
+    exclusion_policy: NetworkExclusionPolicy,
+    /// R5-6：五元组最近一次关闭时间，有界（见 `NET_CLOSED_CONN_TRACK_MAX`）。
+    closed_conns: HashMap<ClosedConnKey, (u64, DateTime<Utc>)>,
     windows: HashMap<SubjectKey, SubjectWindow>,
     /// 父实例 -> (最近活动序号, 有界子活动)。供父维度统计规则使用。
     parent_children: HashMap<InstanceId, (u64, VecDeque<ChildActivity>)>,
@@ -149,6 +181,8 @@ impl DetectionContext {
         Self {
             config: config.sanitized(),
             rules,
+            exclusion_policy: NetworkExclusionPolicy::default(),
+            closed_conns: HashMap::new(),
             windows: HashMap::new(),
             parent_children: HashMap::new(),
             instance_starts: HashMap::new(),
@@ -160,6 +194,15 @@ impl DetectionContext {
 
     pub fn config(&self) -> &DetectorConfig {
         &self.config
+    }
+
+    /// 设置网络告警排除策略（R5-6）。策略先经 `sanitized` 收敛到有界配置。
+    pub fn set_network_exclusion_policy(&mut self, policy: NetworkExclusionPolicy) {
+        self.exclusion_policy = policy.sanitized();
+    }
+
+    pub fn exclusion_policy(&self) -> &NetworkExclusionPolicy {
+        &self.exclusion_policy
     }
 
     pub fn rule_metas(&self) -> Vec<RuleMeta> {
@@ -204,6 +247,13 @@ impl DetectionContext {
         for (_, (_, observation)) in &self.instance_starts {
             bytes += observation.image_path.as_ref().map_or(0, |s| s.capacity());
         }
+        bytes += self.closed_conns.capacity()
+            * (std::mem::size_of::<ClosedConnKey>()
+                + std::mem::size_of::<(u64, DateTime<Utc>)>()
+                + 1);
+        for (key, _) in &self.closed_conns {
+            bytes += key.protocol.capacity() + key.local_addr.capacity() + key.remote_addr.capacity();
+        }
         bytes += self.seen.capacity() * std::mem::size_of::<String>();
         for key in &self.seen {
             bytes += key.capacity();
@@ -213,9 +263,28 @@ impl DetectionContext {
 
     /// 观测当前事件（若有界条件不满足则跳过），随后执行适用规则并去重。
     /// 顺序无关：窗口按 `event_time` 排序后交给规则评估。
+    ///
+    /// R5-6：网络事件先过配置化排除策略——
+    /// - 抑制模式：跳过规则评估并计数（事件仍入窗，保留关联上下文）；
+    /// - 影子模式：不抑制，命中规则的证据追加 `exclusion_shadow` 标记并计数，
+    ///   证据中保留进程、目的地址、端口、方向等完整检测上下文。
     pub fn observe_and_evaluate(&mut self, event: &UnifiedEvent) -> Vec<RuleHit> {
         if !self.observe(event) {
             return Vec::new();
+        }
+        self.record_connection_close(event);
+
+        let mut shadow_exclusion = None;
+        if event.event_type == EventType::Network && !self.exclusion_policy.is_empty() {
+            if let Some(matched) = self.match_network_exclusion(event) {
+                if self.exclusion_policy.shadow_only {
+                    shadow_exclusion = Some(matched);
+                } else {
+                    self.metrics.network_events_excluded =
+                        self.metrics.network_events_excluded.saturating_add(1);
+                    return Vec::new();
+                }
+            }
         }
 
         // 规则只读上下文；下面两个不可变借用互不冲突，循环结束后才能修改指标。
@@ -236,6 +305,17 @@ impl DetectionContext {
             }
         }
         self.metrics.rule_errors = self.metrics.rule_errors.saturating_add(errors);
+
+        // 影子模式：只标记不抑制，计数并保留完整检测上下文到告警证据。
+        if let Some(matched) = shadow_exclusion {
+            for hit in &mut candidates {
+                annotate_exclusion_shadow(hit, event, &matched);
+            }
+            self.metrics.network_shadow_marked = self
+                .metrics
+                .network_shadow_marked
+                .saturating_add(candidates.len() as u64);
+        }
 
         let mut accepted = Vec::new();
         for hit in candidates {
@@ -325,6 +405,158 @@ impl DetectionContext {
             .iter()
             .find(|(h, _)| *h == hash)
             .map(|(_, s)| s.as_str())
+    }
+
+    // ---- R5-6：网络告警排除 ----
+
+    /// 记录连接关闭事件（`state == "closed"`），供连接实例排除识别五元组复用。
+    /// 有界：超过 `NET_CLOSED_CONN_TRACK_MAX` 淘汰最旧记录。
+    fn record_connection_close(&mut self, event: &UnifiedEvent) {
+        if event.event_type != EventType::Network {
+            return;
+        }
+        let Ok(payload) = serde_json::from_value::<NetworkPayload>(event.payload.clone()) else {
+            return;
+        };
+        if payload.state != "closed" || payload.local_addr.is_empty() || payload.remote_addr.is_empty() {
+            return;
+        }
+        let key = ClosedConnKey {
+            device: event.device_id,
+            protocol: payload.protocol.to_ascii_lowercase(),
+            local_addr: payload.local_addr.clone(),
+            local_port: payload.local_port,
+            remote_addr: payload.remote_addr.clone(),
+            remote_port: payload.remote_port,
+        };
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        let entry = self.closed_conns.entry(key).or_insert((seq, event.event_time));
+        entry.0 = seq;
+        if event.event_time > entry.1 {
+            entry.1 = event.event_time;
+        }
+        if self.closed_conns.len() > Thresholds::NET_CLOSED_CONN_TRACK_MAX {
+            if let Some(victim) = self
+                .closed_conns
+                .iter()
+                .min_by_key(|(_, (order, _))| *order)
+                .map(|(key, _)| key.clone())
+            {
+                self.closed_conns.remove(&victim);
+            }
+        }
+    }
+
+    /// 该五元组最近一次关闭时间（若有）。
+    fn last_close_time(&self, event: &UnifiedEvent, payload: &NetworkPayload) -> Option<DateTime<Utc>> {
+        let key = ClosedConnKey {
+            device: event.device_id,
+            protocol: payload.protocol.to_ascii_lowercase(),
+            local_addr: payload.local_addr.clone(),
+            local_port: payload.local_port,
+            remote_addr: payload.remote_addr.clone(),
+            remote_port: payload.remote_port,
+        };
+        self.closed_conns.get(&key).map(|(_, time)| *time)
+    }
+
+    /// 网络事件排除匹配：方向 → 端点 → 连接实例，按配置顺序取首个命中。
+    fn match_network_exclusion(&self, event: &UnifiedEvent) -> Option<ExclusionMatch> {
+        let policy = &self.exclusion_policy;
+        let payload = serde_json::from_value::<NetworkPayload>(event.payload.clone()).ok()?;
+        let direction = crate::model::DirectionClass::parse(&payload.direction);
+        for entry in &policy.directions {
+            if entry.direction == direction {
+                return Some(ExclusionMatch {
+                    kind: "direction",
+                    id: entry.id.clone().unwrap_or_default(),
+                });
+            }
+        }
+        for entry in &policy.endpoints {
+            if endpoint_entry_matches(entry, direction, &payload) {
+                return Some(ExclusionMatch {
+                    kind: "endpoint",
+                    id: entry.id.clone().unwrap_or_default(),
+                });
+            }
+        }
+        for entry in &policy.connections {
+            if self.connection_entry_matches(entry, event, &payload) {
+                return Some(ExclusionMatch {
+                    kind: "connection",
+                    id: entry.id.clone().unwrap_or_default(),
+                });
+            }
+        }
+        None
+    }
+
+    /// 连接实例条目匹配：
+    /// - `Some` 字段必须与事件精确一致（五元组 / conn_id / PID）；
+    /// - 仅在 `[valid_from, valid_from + window_secs]` 时间窗内生效；
+    /// - 同五元组在关闭事件之后出现的新连接（端口复用 / PID 复用后重连）
+    ///   不再命中旧排除（关闭事件本身不受此约束）。
+    fn connection_entry_matches(
+        &self,
+        entry: &ConnectionExclusion,
+        event: &UnifiedEvent,
+        payload: &NetworkPayload,
+    ) -> bool {
+        if let Some(protocol) = &entry.protocol {
+            if !protocol.eq_ignore_ascii_case(&payload.protocol) {
+                return false;
+            }
+        }
+        if let Some(net) = &entry.local_addr {
+            if !net.contains(&payload.local_addr) {
+                return false;
+            }
+        }
+        if let Some(port) = entry.local_port {
+            if port != payload.local_port {
+                return false;
+            }
+        }
+        if let Some(net) = &entry.remote_addr {
+            if !net.contains(&payload.remote_addr) {
+                return false;
+            }
+        }
+        if let Some(port) = entry.remote_port {
+            if port != payload.remote_port {
+                return false;
+            }
+        }
+        if let Some(expected) = &entry.conn_id {
+            let actual = payload
+                .collector
+                .as_ref()
+                .and_then(|c| c.conn_id.as_deref());
+            match actual {
+                Some(conn_id) if conn_id == expected => {}
+                _ => return false,
+            }
+        }
+        if let Some(pid) = entry.pid {
+            if payload.pid != Some(pid) {
+                return false;
+            }
+        }
+        let window_end =
+            entry.valid_from + chrono::Duration::seconds(entry.window_secs as i64);
+        if event.event_time < entry.valid_from || event.event_time > window_end {
+            return false;
+        }
+        if payload.state != "closed" {
+            if let Some(close_time) = self.last_close_time(event, payload) {
+                if event.event_time > close_time {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// 有界写入。返回是否已在窗口内记录该事件。
@@ -738,6 +970,63 @@ fn dns_status(status: &str) -> u8 {
         "timeout" => Thresholds::DNS_STATUS_TIMEOUT,
         _ => Thresholds::DNS_STATUS_UNKNOWN,
     }
+}
+
+/// 端点排除条目匹配：
+/// - `side` 指定匹配本地 / 远程端点（`Any` 表示任一端点命中即算）；
+/// - `addr`（精确 IP 或 CIDR）与 `port`（精确或范围）均为可选，`Some` 才参与匹配；
+/// - `direction` 可选，对事件归一化方向进一步收敛。
+/// 本地与远程端点分开判定，绝不把远程地址误判成本地端点。
+fn endpoint_entry_matches(
+    entry: &EndpointExclusion,
+    direction: crate::model::DirectionClass,
+    payload: &NetworkPayload,
+) -> bool {
+    let endpoint_hit = |addr: &str, port: u16| -> bool {
+        entry
+            .addr
+            .as_ref()
+            .map_or(true, |net| net.contains(addr))
+            && entry.port.map_or(true, |matcher| matcher.contains(port))
+    };
+    let side_hit = match entry.side {
+        EndpointSide::Local => endpoint_hit(&payload.local_addr, payload.local_port),
+        EndpointSide::Remote => endpoint_hit(&payload.remote_addr, payload.remote_port),
+        EndpointSide::Any => {
+            endpoint_hit(&payload.local_addr, payload.local_port)
+                || endpoint_hit(&payload.remote_addr, payload.remote_port)
+        }
+    };
+    side_hit && entry.direction.map_or(true, |allowed| allowed == direction)
+}
+
+/// 影子模式标记：在命中证据中追加 `exclusion_shadow`，保留进程、目的地址、端口、
+/// 方向、连接实例等完整检测上下文，便于人工研判与下游审计；不改变命中本身。
+fn annotate_exclusion_shadow(hit: &mut RuleHit, event: &UnifiedEvent, matched: &ExclusionMatch) {
+    let Ok(payload) = serde_json::from_value::<NetworkPayload>(event.payload.clone()) else {
+        return;
+    };
+    let Some(obj) = hit.evidence.as_object_mut() else {
+        return;
+    };
+    obj.insert(
+        "exclusion_shadow".to_string(),
+        json!({
+            "shadow": true,
+            "kind": matched.kind,
+            "id": matched.id,
+            "process_instance_id": event.process_instance_id.map(|i| i.to_string()),
+            "protocol": payload.protocol,
+            "direction": payload.direction,
+            "local_addr": payload.local_addr,
+            "local_port": payload.local_port,
+            "remote_addr": payload.remote_addr,
+            "remote_port": payload.remote_port,
+            "state": payload.state,
+            "pid": payload.pid,
+            "conn_id": payload.collector.as_ref().and_then(|c| c.conn_id.clone()),
+        }),
+    );
 }
 
 #[cfg(test)]

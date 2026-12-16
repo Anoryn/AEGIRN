@@ -99,4 +99,14 @@ impl Thresholds {
     pub const DNS_STATUS_FAILURE: u8 = 2;
     pub const DNS_STATUS_TIMEOUT: u8 = 3;
     pub const DNS_STATUS_UNKNOWN: u8 = 255;
+
+    // ---- 网络告警排除策略（R5-6）----
+    /// 每类排除条目（方向 / 端点 / 连接实例）上限，防配置膨胀。
+    /// 依据：单终端人工维护的收敛清单远小于此；超限属配置错误，一律截断。
+    pub const NET_EXCLUSION_MAX_ENTRIES: usize = 256;
+    /// 连接实例排除窗口上限（秒）：排除必须是有限时间窗，不允许永久放行。
+    pub const NET_EXCLUSION_MAX_WINDOW_SECS: u64 = 86_400;
+    /// 引擎跟踪的"连接关闭"（五元组 -> 最近关闭时间）条目上限，
+    /// 用于防止五元组复用的新连接被旧排除误伤；超出淘汰最旧记录。
+    pub const NET_CLOSED_CONN_TRACK_MAX: usize = 1024;
 }
