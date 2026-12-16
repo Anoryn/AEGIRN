@@ -1065,11 +1065,9 @@ async fn run_cycle_inner(
         }
     }
 
-    let deleted_rows = report.ordinary_events_deleted
-        + report.protected_events_deleted
-        + report.processes_deleted
-        + report.stats_deleted;
-    if deleted_rows > 0 && Instant::now() < deadline {
+    // 增量 vacuum 不再以「本轮删过行」为前提：上一轮 DELETE 遗留的 freelist 只有真正
+    // 调用 reclaim_free_pages 才会从文件尾部释放。只要还在时间预算内就执行一次。
+    if Instant::now() < deadline {
         match db.reclaim_free_pages().await {
             Ok(bytes) => report.reclaimed_bytes = bytes,
             Err(error) => report.errors.push(format!("incremental vacuum failed: {error}")),
@@ -2733,6 +2731,24 @@ mod tests {
             .await
             .unwrap();
 
+        // 过期隔离记录属于受保护表：created_at 远早于保留窗口也不得被清理。
+        let quarantine_id = "pressure-expired-quarantine";
+        let old_quarantine = (Utc::now() - TimeDelta::days(365))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        sqlx::query(
+            "INSERT INTO quarantine_record \
+             (id, original_path, quarantine_path, sha256, file_size, created_at, status) \
+             VALUES (?, ?, ?, ?, 1, ?, 'quarantined')",
+        )
+        .bind(quarantine_id)
+        .bind("/tmp/original.bin")
+        .bind("/tmp/quarantine/original.bin")
+        .bind("0".repeat(64))
+        .bind(&old_quarantine)
+        .execute(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+
         // 预算 1 字节：首次观测必然跨过全部水位（进入加压区）。
         let guard = CapacityGuard::new(1, 80);
         let params = RetentionParams {
@@ -2775,6 +2791,13 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(evidence_left, 1, "被告警引用的证据不得因加压清理悬空");
+        let quarantine_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM quarantine_record WHERE id = ?")
+                .bind(quarantine_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(quarantine_left, 1, "隔离记录属于受保护表，清理后必须仍在");
 
         // 仍在加压区（无新的进入边沿）：不得重复触发。
         let second = observe_capacity_and_respond(
@@ -2817,11 +2840,15 @@ mod tests {
         let pool = db.sqlite_pool().unwrap();
         let old = (Utc::now() - TimeDelta::days(5))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        // 大 device_id 使 15 行统计至少占满若干独立页：删除后 freelist 非空，
+        // 才能实测 incremental_vacuum 是否真正回收页面，而非仅复用页内空洞。
+        let padded_device = "d".repeat(4096);
         for _ in 0..20 {
             sqlx::query(
-                "INSERT INTO system_ingest_stat (bucket_start, device_id, received) VALUES (?, 'dev', 1)",
+                "INSERT INTO system_ingest_stat (bucket_start, device_id, received) VALUES (?, ?, 1)",
             )
             .bind(&old)
+            .bind(&padded_device)
             .execute(pool)
             .await
             .unwrap();
@@ -2848,11 +2875,22 @@ mod tests {
             max_rows_per_cycle: 15,
             ..Default::default()
         };
+        let bytes_before = db.sqlite_file_bytes().unwrap();
         let report =
             run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.stats_deleted, 15, "最低价值的统计先删，预算耗尽");
         assert_eq!(report.ordinary_events_deleted, 0, "普通事件必须排在统计之后");
+
+        let bytes_after = db.sqlite_file_bytes().unwrap();
+        assert!(
+            report.reclaimed_bytes > 0,
+            "首轮 vacuum 必须真正回收 freelist；bytes_before={bytes_before} bytes_after={bytes_after}"
+        );
+        // WAL 语义如实记录：incremental_vacuum 先把页面回收写进 -wal，主库文件要等
+        // checkpoint 才会物理收缩；本测试窗口内 WAL 远小于 autocheckpoint 阈值且连接
+        // 未关闭，不会触发 checkpoint，故不伪造「主库文件字节下降」断言。磁盘回收的
+        // 可信证据是上面的 reclaimed_bytes>0（直接来自 page_count 前后差值）。
 
         // 下一周期继续：剩余统计 5 行删完后，剩余预算给普通事件。
         let second =
