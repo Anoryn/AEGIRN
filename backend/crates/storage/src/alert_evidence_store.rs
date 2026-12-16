@@ -1690,4 +1690,168 @@ mod tests {
         assert_eq!(left, 0);
         db.close().await;
     }
+
+    /// R3-7：证据保护截止时间必须取全部存续引用所需的最大值。
+    ///
+    /// 现实现语义：保护截止不是逐告警记录的期限，而是由反向索引权威重算——
+    /// 只要 `alert_evidence_index` 中仍存在任一存续引用（`ref_count > 0`），
+    /// 保护截止为“无限期”（GC 与 Retention DELETE 双重豁免）；仅当全部引用
+    /// 消失后才从 `zero_since` 起算 24h 安全窗。该语义是“逐源最大截止”的
+    /// 保守上界：关闭一条告警重算出的截止不会低于仍存续引用所需值。
+    /// 本测试逐段证明：引用减少不缩短保护、重放幂等、重启后保护持久、
+    /// 引用增加只延不减、安全窗差 1 秒 / 恰好到期的时间边界。
+    #[tokio::test]
+    async fn shared_evidence_protection_takes_max_of_all_surviving_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("maxref.db");
+        let db = crate::test_support::connect_sqlite(&path).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let pool = db.sqlite_pool().unwrap();
+
+        let shared = uuid::Uuid::new_v4().to_string();
+        let only2 = uuid::Uuid::new_v4().to_string();
+        let alert1 = alert_event("mx1", "1.0.0", std::slice::from_ref(&shared));
+        let alert2 = alert_event("mx2", "1.0.0", &[shared.clone(), only2.clone()]);
+        let id1 = alert1.event_id.to_string();
+        let id2 = alert2.event_id.to_string();
+        writer
+            .write_batch(&db, &[alert1, alert2.clone()])
+            .await
+            .unwrap();
+
+        async fn pin_state(pool: &SqlitePool, evidence_id: &str) -> (i64, Option<String>) {
+            sqlx::query_as(
+                "SELECT s.ref_count, s.zero_since FROM evidence_pin_state s \
+                 JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.evidence_id = ?",
+            )
+            .bind(evidence_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+        assert_eq!(pin_state(pool, &shared).await, (2, None), "两条告警共享同一证据");
+        assert_eq!(pin_state(pool, &only2).await, (1, None));
+
+        // 1) 告警状态变化（关闭 alert1，引用减少）：按反向索引权威重算后共享证据
+        //    仍有存续引用，zero_since 保持 NULL；即使以“远超任何安全窗”的截止
+        //    时间（now）执行 GC 也不得回收——保护截止 = 全部存续引用的最大值，
+        //    不因一条告警关闭而被重算为更短的窗口。
+        crate::alert_version::delete_alert(&db, &id1).await.unwrap();
+        assert_eq!(
+            pin_state(pool, &shared).await,
+            (1, None),
+            "关闭一条告警不得缩短仍存续引用的保护"
+        );
+        assert_eq!(pin_state(pool, &only2).await, (1, None));
+        assert_eq!(
+            gc_unreferenced_pins(pool, Utc::now()).await.unwrap(),
+            0,
+            "存续引用存在时任何截止时间都不得回收字典条目"
+        );
+
+        // 2) 重放同一告警（版本相等，幂等接受）：引用计数与 zero_since 不得漂移。
+        writer.write_batch(&db, &[alert2.clone()]).await.unwrap();
+        assert_eq!(
+            pin_state(pool, &shared).await,
+            (1, None),
+            "重放不得重复计数或提前进入安全窗"
+        );
+        assert_eq!(pin_state(pool, &only2).await, (1, None));
+
+        // 3) 重启（重新打开数据库）：保护状态来自持久化的 evidence_pin_state 与
+        //    反向索引；Retention 每周期执行的对账重算也不得重置或提前结束保护。
+        db.close().await;
+        let db = crate::test_support::connect_sqlite(&path).await;
+        let pool = db.sqlite_pool().unwrap();
+        assert_eq!(
+            pin_state(pool, &shared).await,
+            (1, None),
+            "重启后引用计数必须持久"
+        );
+        reconcile_pin_states(pool).await.unwrap();
+        assert_eq!(
+            pin_state(pool, &shared).await,
+            (1, None),
+            "重启 + 对账不得重置或提前结束保护"
+        );
+        assert_eq!(gc_unreferenced_pins(pool, Utc::now()).await.unwrap(), 0);
+        assert!(evidence_is_referenced(&db, &shared).await.unwrap());
+
+        // 4) 关闭最后一条存续引用：全部引用消失，两条证据同事务进入安全窗
+        //    （毫秒精度 zero_since，同一 now）。
+        crate::alert_version::delete_alert(&db, &id2).await.unwrap();
+        let (shared_count, shared_zero) = pin_state(pool, &shared).await;
+        assert_eq!(shared_count, 0);
+        let shared_zero = shared_zero.expect("全部引用消失后必须进入安全窗");
+        let (_, only2_zero) = pin_state(pool, &only2).await;
+        assert_eq!(
+            only2_zero.as_deref(),
+            Some(shared_zero.as_str()),
+            "同一重算事务内 zero_since 时刻一致"
+        );
+
+        // 5) 时间边界（差 1 秒）：截止时间早于 zero_since 1 秒 → 两条均不回收。
+        let boundary = chrono::DateTime::parse_from_rfc3339(&shared_zero)
+            .unwrap()
+            .with_timezone(&Utc);
+        let one_second_before = boundary - chrono::TimeDelta::seconds(1);
+        assert_eq!(
+            gc_unreferenced_pins(pool, one_second_before).await.unwrap(),
+            0,
+            "安全窗差 1 秒不得回收"
+        );
+
+        // 6) 引用增加（只延不减）：安全窗内重新引用 shared，其 zero_since 立即
+        //    清空并恢复全额保护；only2 未被重新引用，zero_since 保持原值不变。
+        let alert3 = alert_event("mx3", "1.0.0", std::slice::from_ref(&shared));
+        let id3 = alert3.event_id.to_string();
+        writer.write_batch(&db, &[alert3]).await.unwrap();
+        assert_eq!(
+            pin_state(pool, &shared).await,
+            (1, None),
+            "新增引用必须清空 zero_since（保护只延不减）"
+        );
+        assert_eq!(
+            pin_state(pool, &only2).await,
+            (0, Some(only2_zero.unwrap())),
+            "未被重新引用的证据安全窗不受影响"
+        );
+
+        // 7) 时间边界（恰好到期）：截止时间恰好等于 only2 的 zero_since → only2
+        //    被回收（1 条）；shared 仍被 alert3 存续引用（保护截止为无限期），
+        //    即使以远超安全窗的截止时间（now）执行 GC 也不得回收。
+        assert_eq!(
+            gc_unreferenced_pins(pool, boundary).await.unwrap(),
+            1,
+            "恰好到期即回收，且不得波及仍被引用的证据"
+        );
+        let shared_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM evidence_id_map WHERE evidence_id = ?")
+                .bind(&shared)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(shared_left, 1, "存续引用使保护截止为无限期，任何 cutoff 都不得回收");
+        assert_eq!(
+            gc_unreferenced_pins(pool, Utc::now()).await.unwrap(),
+            0,
+            "存续引用存在时 GC 截止时间再晚也不得回收"
+        );
+
+        // 8) 关闭 alert3：shared 从新的时刻重新进入安全窗（单调，不沿用旧值），
+        //    期满（此处以 now 为已过期截止模拟）后随清理回收。
+        crate::alert_version::delete_alert(&db, &id3).await.unwrap();
+        let (_, shared_zero2) = pin_state(pool, &shared).await;
+        let shared_zero2 = shared_zero2.expect("重新清零后必须重新开始安全窗");
+        assert!(
+            shared_zero2 > shared_zero,
+            "二次清零的 zero_since 必须晚于第一次（单调）"
+        );
+        assert_eq!(
+            gc_unreferenced_pins(pool, Utc::now()).await.unwrap(),
+            1,
+            "shared 二次安全窗期满后随清理回收"
+        );
+        db.close().await;
+    }
 }
