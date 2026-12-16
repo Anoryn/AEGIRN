@@ -129,6 +129,37 @@ pub struct MaintenanceConfig {
     /// 容量观测与 Retention 删除是两个独立机制：观测任务无论 `enabled` 与否
     /// 都会按此间隔运行（只测量文件大小并刷新容量状态，绝不删除）。
     pub capacity_interval_sec: u64,
+    /// 加压水位（百分比，占容量预算）：达到后进入 Pressure 态。
+    ///
+    /// 默认 85%，且该级默认**仅"观测+日志"**：激进行为（自动清理、低价值摘要
+    /// 削减）必须由 `auto_cleanup_on_pressure` / `suppress_low_value_on_pressure`
+    /// 显式启用，保证缺省行为与既有部署兼容。
+    /// `0` = 不启用加压级。低于 `db_warning_pct` 时按预警线处理。
+    pub db_pressure_pct: u8,
+    /// 严格水位（百分比，占容量预算）：达到后进入 Strict 态，仅接受核心安全事件
+    /// （severity >= High、告警/审计/安全类、pinned 证据引用）；普通事件计入
+    /// `dropped_ordinary`。退出 Strict 与退出 Protect 共用同一滞回线（防抖）。
+    /// `0` = 不启用严格级。
+    pub db_strict_pct: u8,
+    /// 高危事件预留预算（百分比，默认 5）：普通事件的硬限触发点 =
+    /// `db_capacity_bytes * (1 - reserve/100)`；高严重度/告警/pinned 证据事件
+    /// 可用到 `db_capacity_bytes` 全额。预留不被普通事件挤占。
+    /// `0` = 不启用预留。取值范围 0..=50。
+    pub db_critical_reserve_pct: u8,
+    /// 加压（>= `db_pressure_pct`）自动触发一次**有界**过期清理轮。
+    ///
+    /// 默认 `false`：与 `maintenance.enabled=false` 现网语义兼容（不产生任何
+    /// 自动删除）。启用后由独立容量观测任务在**进入加压区的边沿**上执行，
+    /// 与 `maintenance.enabled` 无关；每轮只回收过期普通事件/进程实例/统计，
+    /// 不删除重要安全数据、不做证据 GC，并受 `MAX_ROWS_PER_CYCLE`、
+    /// `delete_batch_size`、`max_batches_per_cycle` 与时间预算硬约束。
+    pub auto_cleanup_on_pressure: bool,
+    /// 加压（>= `db_pressure_pct`）停止低价值聚合摘要的逐条持久化
+    /// （单触发摘要 triggers<=1 与重复摘要 digest_seq>=1）。
+    ///
+    /// 默认 `false`。检测、关联与内存实时侧不受影响——只影响持久化层是否落库；
+    /// 高严重度（>= High）、非聚合首报告警与普通事件不受该削减影响。
+    pub suppress_low_value_on_pressure: bool,
 }
 
 impl Default for MaintenanceConfig {
@@ -165,6 +196,15 @@ impl Default for MaintenanceConfig {
             // 容量观测 30s 一次：只做文件 stat，成本可忽略；保证 Protect 判定
             // 不依赖 Retention 调度（maintenance.enabled=false 时仍然生效）。
             capacity_interval_sec: 30,
+            // 多级水位默认：70/85/95/100 口径中的加压/严格级。70% 预警沿用既有
+            // db_warning_pct=80（不改生产配置），85/95 默认仅收紧写入准入语义中
+            // 与预留线重合的 95% 一档；85 级默认仅观测+日志（见字段文档）。
+            db_pressure_pct: 85,
+            db_strict_pct: 95,
+            db_critical_reserve_pct: 5,
+            // 默认关闭激进行为：缺省部署不产生新的自动删除或持久化削减。
+            auto_cleanup_on_pressure: false,
+            suppress_low_value_on_pressure: false,
         }
     }
 }
@@ -209,6 +249,21 @@ impl MaintenanceConfig {
         if !(5..=3600).contains(&self.capacity_interval_sec) {
             return Err(AEGIRNError::Config(
                 "maintenance.capacity_interval_sec must be in 5..=3600".to_string(),
+            ));
+        }
+        if self.db_pressure_pct > 100 {
+            return Err(AEGIRNError::Config(
+                "maintenance.db_pressure_pct must be in 0..=100".to_string(),
+            ));
+        }
+        if self.db_strict_pct > 100 {
+            return Err(AEGIRNError::Config(
+                "maintenance.db_strict_pct must be in 0..=100".to_string(),
+            ));
+        }
+        if self.db_critical_reserve_pct > 50 {
+            return Err(AEGIRNError::Config(
+                "maintenance.db_critical_reserve_pct must be in 0..=50".to_string(),
             ));
         }
         Ok(())
@@ -621,5 +676,42 @@ mod tests {
     fn config_does_not_contain_password_field() {
         let json = serde_json::to_string(&DatabaseConfig::default()).unwrap();
         assert!(!json.to_lowercase().contains("password"));
+    }
+
+    /// 多级水位与高危预留：默认值、旧配置兼容（缺新字段按默认加载）与越界拒绝。
+    #[test]
+    fn capacity_water_levels_defaults_validation_and_legacy_compat() {
+        let cfg = MaintenanceConfig::default();
+        assert_eq!(cfg.db_warning_pct, 80, "既有预警线语义不变");
+        assert_eq!(cfg.db_pressure_pct, 85);
+        assert_eq!(cfg.db_strict_pct, 95);
+        assert_eq!(cfg.db_critical_reserve_pct, 5);
+        assert!(!cfg.auto_cleanup_on_pressure, "默认不产生新的自动删除");
+        assert!(!cfg.suppress_low_value_on_pressure, "默认不削减持久化");
+        cfg.validate().unwrap();
+
+        // 旧配置文件没有新字段：按默认值加载且整体有效（serde(default)）。
+        let legacy: AppConfig =
+            serde_json::from_str(r#"{"maintenance":{"db_warning_pct":80}}"#).unwrap();
+        legacy.validate().unwrap();
+        assert_eq!(legacy.maintenance.db_pressure_pct, 85);
+        assert_eq!(legacy.maintenance.db_strict_pct, 95);
+        assert_eq!(legacy.maintenance.db_critical_reserve_pct, 5);
+
+        // 越界拒绝：预留 > 50% 与水位 > 100。
+        let mut bad = AppConfig::default();
+        bad.maintenance.db_critical_reserve_pct = 51;
+        assert_eq!(bad.validate().unwrap_err().code(), "E_CONFIG");
+        bad.maintenance.db_critical_reserve_pct = 5;
+        bad.maintenance.db_strict_pct = 101;
+        assert_eq!(bad.validate().unwrap_err().code(), "E_CONFIG");
+        bad.maintenance.db_strict_pct = 95;
+        bad.maintenance.db_pressure_pct = 101;
+        assert_eq!(bad.validate().unwrap_err().code(), "E_CONFIG");
+        // 0 = 关闭该级/预留，合法。
+        bad.maintenance.db_pressure_pct = 0;
+        bad.maintenance.db_strict_pct = 0;
+        bad.maintenance.db_critical_reserve_pct = 0;
+        bad.validate().unwrap();
     }
 }

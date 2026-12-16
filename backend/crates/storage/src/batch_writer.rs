@@ -37,6 +37,10 @@ pub struct BatchWriterConfig {
     pub max_retries: u32,
     /// 重试基础退避（毫秒）。
     pub retry_base_ms: u64,
+    /// 加压（CapacityGuard >= Pressure 级）时停止低价值聚合摘要的逐条持久化。
+    /// 由应用配置 `maintenance.suppress_low_value_on_pressure` 管道注入；默认 false
+    /// （缺省行为与既有部署完全一致）。
+    pub suppress_low_value_on_pressure: bool,
 }
 
 impl Default for BatchWriterConfig {
@@ -46,6 +50,7 @@ impl Default for BatchWriterConfig {
             max_wait_ms: 200,
             max_retries: 3,
             retry_base_ms: 100,
+            suppress_low_value_on_pressure: false,
         }
     }
 }
@@ -203,6 +208,44 @@ fn compact_alert_payloads(
     (events, reference_batches)
 }
 
+/// 85% 加压削减的低价值判定（持久化层视角，检测语义不变）：
+/// - **单触发摘要**：聚合器仅为一个触发输出的摘要（`aggregation.triggers <= 1`）；
+/// - **重复摘要**：同一 episode 的后续聚合摘要（`aggregation.digest_seq >= 1`）。
+///
+/// 高严重度（>= High）、非聚合首报告警与普通事件不受影响；检测、关联与证据固定
+/// 仍在内存实时侧完整运行，本判定只决定该事件是否逐条落库。
+fn is_low_value_summary(event: &UnifiedEvent) -> bool {
+    if event.event_type != EventType::Alert || event.severity >= Severity::High {
+        return false;
+    }
+    let Some(agg) = event.payload.get("aggregation") else {
+        return false;
+    };
+    let digest_seq = agg
+        .get("digest_seq")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let triggers = agg
+        .get("triggers")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    digest_seq >= 1 || triggers <= 1
+}
+
+/// 剔除低价值聚合摘要，返回（保留事件副本, 抑制数）。
+fn drop_low_value_summaries(events: &[UnifiedEvent]) -> (Vec<UnifiedEvent>, usize) {
+    let mut kept = Vec::with_capacity(events.len());
+    let mut dropped = 0usize;
+    for event in events {
+        if is_low_value_summary(event) {
+            dropped += 1;
+        } else {
+            kept.push(event.clone());
+        }
+    }
+    (kept, dropped)
+}
+
 #[derive(Default)]
 struct CapacityLogState {
     last_log_at: Option<Instant>,
@@ -290,6 +333,7 @@ struct BatchOperations {
     retries: AtomicU64,
     dropped_by_capacity: AtomicU64,
     alert_cooldown_suppressed: AtomicU64,
+    pressure_suppressed: AtomicU64,
     last_success: AtomicI64,
     last_failure: AtomicI64,
     write_latency: LatencyHistogram,
@@ -303,6 +347,8 @@ pub struct BatchMetrics {
     pub duplicate_rows: u64,
     /// 容量保护丢弃的普通事件数。
     pub dropped_by_capacity: u64,
+    /// 加压削减抑制的低价值聚合摘要数（仅 `suppress_low_value_on_pressure` 开启时非零）。
+    pub pressure_low_value_suppressed: u64,
     /// 持久化层冷却抑制的低/中危重复告警数。
     pub alert_cooldown_suppressed: u64,
     pub batches_submitted: u64,
@@ -387,9 +433,9 @@ impl BatchWriter {
         (kept, suppressed)
     }
 
-    /// 写入前准入：固定告警证据，并在 Protect 态下按优先级过滤。
+    /// 写入前准入：固定告警证据，并在限制水位下按优先级过滤。
     ///
-    /// 返回（保留事件, 被容量保护丢弃数）。非 Protect 态零拷贝直接借用原切片。
+    /// 返回（保留事件, 被容量保护丢弃数）。非限制态零拷贝直接借用原切片。
     fn screen<'a>(&self, events: &'a [UnifiedEvent]) -> (Cow<'a, [UnifiedEvent]>, usize) {
         if let Some(pins) = self.evidence_pins.as_deref() {
             crate::evidence_pins::pin_alert_evidence(events, pins);
@@ -397,16 +443,32 @@ impl BatchWriter {
         let Some(guard) = self.capacity_guard.as_deref() else {
             return (Cow::Borrowed(events), 0);
         };
-        // Protect 判定必须与 CapacityGuard::protecting 同口径：逻辑预算 Protect、
-        // 物理磁盘低于保护线、binlog 超线任一成立都必须保护普通事件写入。
-        if !guard.protecting() {
-            // 状态退出保护即复位限流窗口：下一轮 Protect 从首条告警开始。
+        // 85% 加压写削减：低价值聚合摘要（单触发/重复摘要）停止逐条持久化。
+        // 只影响落库；检测、关联与内存实时侧不受影响。开关默认关闭。
+        let suppress_low_value =
+            self.config.suppress_low_value_on_pressure && guard.at_pressure();
+        // 写入限制判定与 CapacityGuard::restricting 同口径：Strict 级、硬保护
+        // （逻辑预算 100% / 物理磁盘保护线 / binlog 超线）或普通事件已越过
+        // 高危预留线（capacity * (1 - reserve)）。
+        if !guard.restricting() && !suppress_low_value {
+            // 状态退出限制即复位限流窗口：下一轮保护从首条告警开始。
             if let Ok(mut state) = self.capacity_log.lock() {
                 *state = CapacityLogState::default();
             }
             return (Cow::Borrowed(events), 0);
         }
-        let (keep, dropped) = guard.admit(events.to_vec(), self.evidence_pins.as_deref());
+        let mut working: Option<Vec<UnifiedEvent>> = None;
+        if suppress_low_value {
+            let (rest, suppressed) = drop_low_value_summaries(events);
+            if suppressed > 0 {
+                self.operations
+                    .pressure_suppressed
+                    .fetch_add(suppressed as u64, Relaxed);
+                working = Some(rest);
+            }
+        }
+        let input = working.unwrap_or_else(|| events.to_vec());
+        let (keep, dropped) = guard.admit(input, self.evidence_pins.as_deref());
         if dropped > 0 {
             self.log_capacity_drop(dropped, keep.len(), guard);
         }
@@ -464,6 +526,7 @@ impl BatchWriter {
             event_retry: ops.retries.load(Relaxed),
             duplicate_rows: ops.duplicates.load(Relaxed),
             dropped_by_capacity: ops.dropped_by_capacity.load(Relaxed),
+            pressure_low_value_suppressed: ops.pressure_suppressed.load(Relaxed),
             alert_cooldown_suppressed: ops.alert_cooldown_suppressed.load(Relaxed),
             batches_submitted: submitted,
             batches_succeeded: succeeded,
@@ -960,6 +1023,80 @@ mod tests {
         assert_eq!(dropped, 0);
         assert_eq!(kept.len(), 3);
         let _ = pin_alert_evidence(&batch, &pins);
+    }
+
+    /// 85% 加压削减：开关开启时，低价值聚合摘要（单触发/重复摘要）停止逐条落库；
+    /// 高严重度、非聚合首报与普通事件不受影响；开关关闭（默认）时 Pressure 态
+    /// 零削减，行为与既有部署一致。
+    #[test]
+    fn pressure_suppresses_low_value_summaries_only_when_enabled() {
+        use aegirn_app_common::DeviceId;
+        let make = |ty: EventType, sev: Severity, payload: serde_json::Value| {
+            UnifiedEvent::new(
+                DeviceId::new(),
+                ty,
+                Utc::now(),
+                "pressure-screen",
+                sev,
+                payload,
+            )
+        };
+        let repeat_summary = make(
+            EventType::Alert,
+            Severity::Medium,
+            serde_json::json!({"rule_id": "r1", "aggregation": {"digest_seq": 1, "triggers": 10}}),
+        );
+        let single_summary = make(
+            EventType::Alert,
+            Severity::Low,
+            serde_json::json!({"rule_id": "r2", "aggregation": {"digest_seq": 0, "triggers": 1}}),
+        );
+        let first_report = make(EventType::Alert, Severity::Medium, serde_json::json!({"rule_id": "r3"}));
+        let high = make(
+            EventType::Alert,
+            Severity::High,
+            serde_json::json!({"rule_id": "r4", "aggregation": {"digest_seq": 2, "triggers": 99}}),
+        );
+        let ordinary = make(EventType::File, Severity::Low, serde_json::json!({}));
+        let batch = vec![
+            repeat_summary,
+            single_summary,
+            first_report,
+            high,
+            ordinary,
+        ];
+
+        // 默认关闭：Pressure 态零削减。
+        let guard = Arc::new(CapacityGuard::new(1000, 80));
+        guard.observe(900); // Pressure（>= 85%）
+        assert_eq!(guard.state(), CapacityState::Pressure);
+        let writer = BatchWriter::new(BatchWriterConfig::default())
+            .unwrap()
+            .with_capacity_guard(guard);
+        let (kept, dropped) = writer.screen(&batch);
+        assert_eq!((kept.len(), dropped), (5, 0), "默认关闭时不做任何削减");
+        assert_eq!(writer.metrics().pressure_low_value_suppressed, 0);
+
+        // 开启：两条低价值摘要被抑制；首报/高危/普通事件保留，计数如实入账。
+        let guard2 = Arc::new(CapacityGuard::new(1000, 80));
+        guard2.observe(900);
+        let writer2 = BatchWriter::new(BatchWriterConfig {
+            suppress_low_value_on_pressure: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_capacity_guard(guard2);
+        let (kept, dropped) = writer2.screen(&batch);
+        assert_eq!((kept.len(), dropped), (3, 0), "首报/高危/普通事件不受削减影响");
+        assert!(
+            kept.iter().any(|e| e.severity >= Severity::High),
+            "高严重度摘要必须保留"
+        );
+        assert!(
+            kept.iter().any(|e| e.payload.get("aggregation").is_none()),
+            "非聚合首报告警必须保留"
+        );
+        assert_eq!(writer2.metrics().pressure_low_value_suppressed, 2);
     }
 
     #[tokio::test]

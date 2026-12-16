@@ -10,9 +10,14 @@
 //! - `system_ingest_stat` 统计按普通事件保留期清理。
 //! - `audit_log` 表不属于清理范围（审计记录）。
 //!
-//! 容量治理：information_schema 实测本库占用，按预算设 Normal / Warning / Protect
-//! 三态；Protect 态下批量写入只保留重要数据行。技术限制：MySQL 无库级硬配额，
-//! 此处上限是**应用层写入保护**（可验证），不等同数据库层硬上限（binlog/undo 不受控）。
+//! 容量治理：实测本库占用（主库三件套 + 其他纳入预算的目录，四目录去重），
+//! 按预算设四级水位：Normal / Warning（预警，默认仅观测+日志）/
+//! Pressure（加压 85%，默认仅观测+日志，激进行为需显式启用）/
+//! Strict（严格 95%，仅接受核心安全事件）/ Protect（100% 硬限，普通事件写入
+//! 被保护性丢弃），Protect/Strict 退出共用滞回线防抖。普通事件另有
+//! `critical_reserve` 高危预留：硬限触发点 = capacity * (1 - reserve)，
+//! 高严重度/证据引用事件可用到全额。技术限制：无库级硬配额，此处上限是
+//! **应用层写入保护**（可验证），不等同数据库层硬上限（binlog/undo 不受控）。
 
 #![allow(non_snake_case)]
 
@@ -40,11 +45,21 @@ pub fn is_protected(event_type: &str, severity: i8) -> bool {
     severity >= PROTECTED_SEVERITY_MIN || !ORDINARY_EVENT_TYPES.contains(&event_type)
 }
 
-/// 容量四态。
+/// 容量水位状态（四级 + 滞回过渡）。
 ///
-/// 迁移规则（P3）：`Normal → Warning → Protect` 由实测占用上升触发；
-/// `Protect → Recovery` 需要占用回落到 `recovery_pct` **以下**（滞回，
-/// 避免在阈值附近反复抖动）；`Recovery → Normal` 需要继续回落到 `warning_pct` 以下。
+/// 迁移规则：
+/// - 上行按阈值直接判定：`Normal → Warning(db_warning_pct) → Pressure(db_pressure_pct)
+///   → Strict(db_strict_pct) → Protect(100%)`；
+/// - `Protect → Recovery`：占用回落到 `recovery_pct` **以下**（滞回，避免在阈值附近
+///   反复抖动）；
+/// - `Strict → Recovery`：与 Protect **共用同一滞回线**（防抖），避免 90%~95% 区间内
+///   反复放开/收紧普通事件写入；
+/// - `Recovery → Protect`：占用反弹到严格线以上时重新硬保护；
+/// - `Recovery → Normal`：占用继续回落到 `warning_pct` 以下。
+///
+/// 行为分级：`Warning`/`Pressure` 默认仅"观测+日志"（Pressure 的自动清理与低价值
+/// 摘要削减由独立配置开关显式启用）；`Strict` 态仅接受核心安全事件（severity>=High、
+/// 告警/审计/安全类、pinned 证据引用）；`Protect` 为 100% 硬限。
 /// `Recovery` 态**恢复普通事件写入**，因此「回到可写」是真实可验证的状态，
 /// 而不是靠放宽预算掩盖问题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -53,17 +68,31 @@ pub enum CapacityState {
     /// 低于预警线，正常写入。
     #[default]
     Normal,
-    /// 达到预警线，记录告警但写入不受限。
+    /// 达到预警线（70% 口径的"预警"级），记录告警但写入不受限。
     Warning,
-    /// 达到上限，普通事件写入被保护性丢弃；重要数据、审计与清理任务不受限。
+    /// 加压（默认 85%）：默认仅观测+日志；`auto_cleanup_on_pressure` /
+    /// `suppress_low_value_on_pressure` 启用后执行对应削减。
+    Pressure,
+    /// 严格（默认 95%）：仅接受核心安全事件，普通事件计入 dropped。
+    Strict,
+    /// 达到上限（100% 硬限），普通事件写入被保护性丢弃；重要数据、审计与清理任务不受限。
     Protect,
     /// 占用已回落到滞回线以下：普通事件恢复写入，尚未回到 Normal。
     Recovery,
 }
 
-/// 默认滞回线：占用低于预算的该百分比才允许退出 Protect。
-/// 依据：预留 10% 余量，使一次清理/一次突发写入不足以重新触发 Protect。
+/// 默认滞回线：占用低于预算的该百分比才允许退出 Protect/Strict。
+/// 依据：预留 10% 余量，使一次清理/一次突发写入不足以重新触发保护。
 pub const DEFAULT_RECOVERY_PCT: u8 = 90;
+
+/// 默认加压水位：85%。该级默认仅"观测+日志"，激进行为需显式启用。
+pub const DEFAULT_PRESSURE_PCT: u8 = 85;
+
+/// 默认严格水位：95%。达到后仅接受核心安全事件。
+pub const DEFAULT_STRICT_PCT: u8 = 95;
+
+/// 默认高危事件预留预算：5%（普通事件硬限触发点 = capacity * 95%）。
+pub const DEFAULT_CRITICAL_RESERVE_PCT: u8 = 5;
 
 /// 默认物理磁盘保护线：数据库所在卷剩余空间低于 5GiB 时强制 Protect。
 pub const DEFAULT_DISK_FREE_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -105,15 +134,23 @@ pub fn evaluate_capacity(used_bytes: u64, capacity_bytes: u64, warning_pct: u8) 
     CapacityState::Normal
 }
 
-/// 带滞回的下一状态。
+/// 带滞回的下一状态（四级水位）。
 ///
-/// - 上一状态为 `Protect` 时，只有占用 < `recovery_pct` 才进入 `Recovery`；
-/// - 上一状态为 `Recovery` 时，占用回升到预算即回到 `Protect`，降到预警线以下才回 `Normal`。
+/// - 上一状态为 `Protect` / `Strict` 时，只有占用 < `recovery_pct` 才进入 `Recovery`
+///   （共用滞回线，防抖）；
+/// - 上一状态为 `Recovery` 时，占用反弹到严格线以上即回到 `Protect`，降到预警线以下
+///   才回 `Normal`；
+/// - 其余状态按 `strict → pressure → warning` 阈值直接判定。
+///
+/// `pressure_pct` / `strict_pct` 为 `0` 表示不启用该级；低于预警线的取值在内部
+/// 归一化到预警线，避免阈值错配产生抖动。
 pub fn next_capacity_state(
     previous: CapacityState,
     used_bytes: u64,
     capacity_bytes: u64,
     warning_pct: u8,
+    pressure_pct: u8,
+    strict_pct: u8,
     recovery_pct: u8,
 ) -> CapacityState {
     if capacity_bytes == 0 {
@@ -122,7 +159,27 @@ pub fn next_capacity_state(
     if used_bytes >= capacity_bytes {
         return CapacityState::Protect;
     }
-    let warning_at = capacity_bytes.saturating_mul(u64::from(warning_pct.min(100))) / 100;
+    let threshold = |pct: u8| -> u64 {
+        if pct == 0 {
+            u64::MAX // 0 = 该级不启用
+        } else {
+            capacity_bytes.saturating_mul(u64::from(pct.min(100))) / 100
+        }
+    };
+    let warning = warning_pct.min(100);
+    let warning_at = threshold(warning);
+    let pressure = if pressure_pct == 0 {
+        0
+    } else {
+        pressure_pct.min(100).max(warning)
+    };
+    let strict = if strict_pct == 0 {
+        0
+    } else {
+        strict_pct.min(100).max(pressure)
+    };
+    let pressure_at = threshold(pressure);
+    let strict_at = threshold(strict);
     let recovery_at = capacity_bytes.saturating_mul(u64::from(recovery_pct.min(100))) / 100;
     match previous {
         CapacityState::Protect => {
@@ -132,15 +189,29 @@ pub fn next_capacity_state(
                 CapacityState::Protect
             }
         }
+        CapacityState::Strict => {
+            if used_bytes < recovery_at {
+                CapacityState::Recovery
+            } else {
+                CapacityState::Strict
+            }
+        }
         CapacityState::Recovery => {
-            if used_bytes < warning_at {
+            if strict_at != u64::MAX && used_bytes >= strict_at {
+                // 反弹回严格区：重新硬保护（滞回带 [recovery, strict) 内维持 Recovery）。
+                CapacityState::Protect
+            } else if used_bytes < warning_at {
                 CapacityState::Normal
             } else {
                 CapacityState::Recovery
             }
         }
         _ => {
-            if used_bytes >= warning_at {
+            if used_bytes >= strict_at {
+                CapacityState::Strict
+            } else if used_bytes >= pressure_at {
+                CapacityState::Pressure
+            } else if used_bytes >= warning_at {
                 CapacityState::Warning
             } else {
                 CapacityState::Normal
@@ -155,9 +226,17 @@ pub struct CapacityGuard {
     state: AtomicU8,
     capacity_bytes: u64,
     warning_pct: u8,
+    /// 加压水位（0 = 不启用）。
+    pressure_pct: u8,
+    /// 严格水位（0 = 不启用）。
+    strict_pct: u8,
+    /// 高危事件预留预算（百分比，0 = 不启用）。
+    critical_reserve_pct: u8,
     recovery_pct: u8,
     used_bytes: AtomicU64,
     dropped_ordinary: AtomicU64,
+    /// 因严格级/高危预留线被拒的普通事件数（硬保护态丢弃不计入，⊆ dropped_ordinary）。
+    dropped_reserve: AtomicU64,
     /// 普通事件按类型的丢弃计数（process/file/network/dns）。
     dropped_by_type: [AtomicU64; 4],
     /// 状态迁移次数（含进入 Protect 的次数）。
@@ -182,19 +261,52 @@ pub struct CapacityGuard {
 }
 
 impl CapacityGuard {
+    /// 兼容构造：默认 85% 加压 / 95% 严格 / 5% 高危预留 / 90% 滞回线。
     pub fn new(capacity_bytes: u64, warning_pct: u8) -> Self {
-        Self::with_recovery(capacity_bytes, warning_pct, DEFAULT_RECOVERY_PCT)
+        Self::with_levels(
+            capacity_bytes,
+            warning_pct,
+            DEFAULT_PRESSURE_PCT,
+            DEFAULT_STRICT_PCT,
+            DEFAULT_RECOVERY_PCT,
+            DEFAULT_CRITICAL_RESERVE_PCT,
+        )
     }
 
+    /// 兼容构造：显式滞回线，其余取默认水位。
     pub fn with_recovery(capacity_bytes: u64, warning_pct: u8, recovery_pct: u8) -> Self {
+        Self::with_levels(
+            capacity_bytes,
+            warning_pct,
+            DEFAULT_PRESSURE_PCT,
+            DEFAULT_STRICT_PCT,
+            recovery_pct,
+            DEFAULT_CRITICAL_RESERVE_PCT,
+        )
+    }
+
+    /// 完整水位构造（应用配置管道）：四级水位 + 滞回线 + 高危预留。
+    /// 各百分比在内部钳制到合法范围；`pressure_pct` / `strict_pct` 为 0 表示不启用该级。
+    pub fn with_levels(
+        capacity_bytes: u64,
+        warning_pct: u8,
+        pressure_pct: u8,
+        strict_pct: u8,
+        recovery_pct: u8,
+        critical_reserve_pct: u8,
+    ) -> Self {
         Self {
             state: AtomicU8::new(0),
             capacity_bytes,
             warning_pct: warning_pct.min(100),
+            pressure_pct: pressure_pct.min(100),
+            strict_pct: strict_pct.min(100),
+            critical_reserve_pct: critical_reserve_pct.min(50),
             // 滞回线不得低于预警线，否则会退化成抖动。
             recovery_pct: recovery_pct.min(100).max(warning_pct.min(100)),
             used_bytes: AtomicU64::new(0),
             dropped_ordinary: AtomicU64::new(0),
+            dropped_reserve: AtomicU64::new(0),
             dropped_by_type: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -214,7 +326,8 @@ impl CapacityGuard {
         }
     }
 
-    /// 当前是否保护普通事件写入：逻辑预算达到上限**或**物理磁盘低于保护线。
+    /// 当前是否硬保护普通事件写入：逻辑预算达到 100% 上限**或**物理磁盘低于保护线
+    /// 或 binlog 超线。
     ///
     /// 两个条件不合并进同一个状态枚举：`capacity_state` 描述业务数据增长，
     /// `disk_pressure` 描述磁盘余量，运维需要能区分二者。
@@ -222,6 +335,62 @@ impl CapacityGuard {
         self.state() == CapacityState::Protect
             || self.disk_pressure.load(Relaxed)
             || self.binlog_pressure.load(Relaxed)
+    }
+
+    /// 当前是否限制普通事件写入（软硬合计）：Strict/Protect 态、普通事件已越过
+    /// 高危预留线、或物理磁盘/binlog 压力。达到该级别时 [`Self::admit`] 拒绝
+    /// 非核心普通事件（核心安全事件仍可用到预算全额）。
+    pub fn restricting(&self) -> bool {
+        matches!(
+            self.state(),
+            CapacityState::Strict | CapacityState::Protect
+        ) || self.disk_pressure.load(Relaxed)
+            || self.binlog_pressure.load(Relaxed)
+            || self.reserve_line_exceeded()
+    }
+
+    /// 当前是否处于加压级及以上（Pressure/Strict/Protect）或任一外部压力：
+    /// 85% 级削减行为（低价值摘要抑制等）的判定线。
+    pub fn at_pressure(&self) -> bool {
+        matches!(
+            self.state(),
+            CapacityState::Pressure | CapacityState::Strict | CapacityState::Protect
+        ) || self.disk_pressure.load(Relaxed)
+            || self.binlog_pressure.load(Relaxed)
+    }
+
+    /// 普通事件是否已越过预留硬限线（capacity 不启用或预留为 0 时恒为 false）。
+    fn reserve_line_exceeded(&self) -> bool {
+        match self.ordinary_hard_limit_bytes() {
+            Some(limit) => self.used_bytes.load(Relaxed) >= limit,
+            None => false,
+        }
+    }
+
+    /// 普通事件的硬限触发点：`capacity * (100 - reserve) / 100`。
+    /// `capacity_bytes == 0` 或预留为 0 时返回 `None`（不启用预留）。
+    /// 高严重度/告警/pinned 证据事件的硬限仍是 `capacity_bytes` 全额。
+    pub fn ordinary_hard_limit_bytes(&self) -> Option<u64> {
+        if self.capacity_bytes == 0 || self.critical_reserve_pct == 0 {
+            return None;
+        }
+        let reserved = self
+            .capacity_bytes
+            .saturating_mul(u64::from(self.critical_reserve_pct))
+            / 100;
+        Some(self.capacity_bytes.saturating_sub(reserved))
+    }
+
+    pub fn pressure_pct(&self) -> u8 {
+        self.pressure_pct
+    }
+
+    pub fn strict_pct(&self) -> u8 {
+        self.strict_pct
+    }
+
+    pub fn critical_reserve_pct(&self) -> u8 {
+        self.critical_reserve_pct
     }
 
     pub fn binlog_pressure(&self) -> bool {
@@ -285,6 +454,8 @@ impl CapacityGuard {
             1 => CapacityState::Warning,
             2 => CapacityState::Protect,
             3 => CapacityState::Recovery,
+            4 => CapacityState::Pressure,
+            5 => CapacityState::Strict,
             _ => CapacityState::Normal,
         }
     }
@@ -333,6 +504,12 @@ impl CapacityGuard {
         self.dropped_ordinary.load(Relaxed)
     }
 
+    /// 因严格级/高危预留线被拒的普通事件数（硬保护态的丢弃不计入；
+    /// 该计数是 [`Self::dropped_ordinary`] 的子集，供指标接线区分丢弃归属）。
+    pub fn dropped_reserve(&self) -> u64 {
+        self.dropped_reserve.load(Relaxed)
+    }
+
     pub fn dropped_of(&self, event_type: &str) -> u64 {
         ORDINARY_EVENT_TYPES
             .iter()
@@ -365,6 +542,8 @@ impl CapacityGuard {
             used_bytes,
             self.capacity_bytes,
             self.warning_pct,
+            self.pressure_pct,
+            self.strict_pct,
             self.recovery_pct,
         );
         self.used_bytes.store(used_bytes, Relaxed);
@@ -379,6 +558,8 @@ impl CapacityGuard {
             CapacityState::Warning => 1,
             CapacityState::Protect => 2,
             CapacityState::Recovery => 3,
+            CapacityState::Pressure => 4,
+            CapacityState::Strict => 5,
         };
         self.state.store(code, Relaxed);
         self.transitions.fetch_add(1, Relaxed);
@@ -390,18 +571,25 @@ impl CapacityGuard {
         Some((previous, next))
     }
 
-    /// 优先级准入：`Protect` 态下只保留重要数据行与**告警证据**，返回（保留, 丢弃数）。
+    /// 优先级准入：Strict/Protect 态（或普通事件越过预留线/物理压力）下只保留
+    /// 重要数据行与**告警证据**，返回（保留, 丢弃数）。
     ///
     /// `pins` 为告警证据固定集合：告警已引用的原始事件即便属于普通类型也予以保留，
     /// 避免「告警留下了、证据被丢掉」的悬空引用。
+    ///
+    /// 高危预留语义：普通事件的硬限触发点是 `capacity * (1 - reserve)`；
+    /// 高严重度/告警/pinned 证据事件在该线与 `capacity` 全额之间仍被接受，
+    /// 预留不被普通事件挤占。
     pub fn admit(
         &self,
         events: Vec<UnifiedEvent>,
         pins: Option<&crate::evidence_pins::EvidencePinSet>,
     ) -> (Vec<UnifiedEvent>, usize) {
-        if !self.protecting() {
+        if !self.restricting() {
             return (events, 0);
         }
+        // 丢弃归属：非硬保护（Protect/磁盘/binlog）时的丢弃来自 Strict 级或预留线。
+        let reserve_triggered = !self.protecting();
         let mut keep = Vec::with_capacity(events.len());
         let mut dropped = 0usize;
         for event in events {
@@ -420,6 +608,10 @@ impl CapacityGuard {
         if dropped > 0 {
             self.dropped_ordinary
                 .fetch_add(dropped as u64, Relaxed);
+            if reserve_triggered {
+                self.dropped_reserve
+                    .fetch_add(dropped as u64, Relaxed);
+            }
         }
         (keep, dropped)
     }
@@ -586,6 +778,20 @@ async fn run_cycle_inner(
                         percent = report.capacity_percent,
                         "storage capacity limit reached; ordinary event writes are protected"
                     ),
+                    CapacityState::Strict => warn!(
+                        used = bytes,
+                        capacity = guard.capacity_bytes(),
+                        percent = report.capacity_percent,
+                        ordinary_hard_limit = ?guard.ordinary_hard_limit_bytes(),
+                        "storage capacity at strict level; only core security events are admitted"
+                    ),
+                    CapacityState::Pressure => warn!(
+                        used = bytes,
+                        capacity = guard.capacity_bytes(),
+                        percent = report.capacity_percent,
+                        auto_cleanup = "gated by maintenance.auto_cleanup_on_pressure",
+                        "storage capacity at pressure level (observability only unless enforcement enabled)"
+                    ),
                     CapacityState::Recovery => info!(
                         used = bytes,
                         percent = report.capacity_percent,
@@ -719,7 +925,32 @@ async fn run_cycle_inner(
     }
     let delete_safe = pin_state_ok && evidence_consistent;
 
-    // 2) 普通事件过期清理（分批，排除仍被存续告警引用的证据）。
+    // 2) 采集统计（最低价值优先；0 = 停用）。
+    //
+    // 分级清理顺序（低价值优先）：统计 → 过期普通事件 → 重要安全数据 →
+    // 进程归因实例 → 证据字典 GC。行数/批次/时间三类预算跨目标共享，先到者生效；
+    // 任何目标都不触碰受保护表：identity_user / device_registry / audit_log /
+    // system_setting / trust_list / quarantine_record / _sqlx_migrations。
+    if delete_safe
+        && report.evidence_index_complete
+        && params.stat_retention_days > 0
+        && failures.stat < params.max_consecutive_failures
+    {
+        let cutoff = cutoff(now, params.stat_retention_days);
+        match delete_batches(db, "system_ingest_stat", "1=1", cutoff, params, &[], deadline, &mut row_budget).await
+        {
+            Ok(n) => {
+                failures.stat = 0;
+                report.stats_deleted = n;
+            }
+            Err(error) => {
+                failures.stat += 1;
+                report.errors.push(format!("stat cleanup failed: {error}"));
+            }
+        }
+    }
+
+    // 3) 普通事件过期清理（分批，排除仍被存续告警引用的证据）。
     if delete_safe && report.evidence_index_complete && failures.ordinary < params.max_consecutive_failures {
         let cutoff = match params.event_retention_hours {
             // 极大保留期超出日期范围时，使用最早日期以避免删除或溢出。
@@ -760,7 +991,7 @@ async fn run_cycle_inner(
         }
     }
 
-    // 3) 重要安全数据独立保留（可关闭）。
+    // 4) 重要安全数据独立保留（可关闭）。
     if allow_protected_deletion
         && delete_safe
         && report.evidence_index_complete
@@ -794,7 +1025,7 @@ async fn run_cycle_inner(
         }
     }
 
-    // 4) 进程归因实例（与重要数据保留期对齐，保护仍在引用的上下文；0 = 停用）。
+    // 5) 进程归因实例（与重要数据保留期对齐，保护仍在引用的上下文；0 = 停用）。
     if delete_safe
         && report.evidence_index_complete
         && params.process_retention_days > 0
@@ -811,26 +1042,6 @@ async fn run_cycle_inner(
                 report
                     .errors
                     .push(format!("process cleanup failed: {error}"));
-            }
-        }
-    }
-
-    // 5) 采集统计（0 = 停用）。
-    if delete_safe
-        && report.evidence_index_complete
-        && params.stat_retention_days > 0
-        && failures.stat < params.max_consecutive_failures
-    {
-        let cutoff = cutoff(now, params.stat_retention_days);
-        match delete_batches(db, "system_ingest_stat", "1=1", cutoff, params, &[], deadline, &mut row_budget).await
-        {
-            Ok(n) => {
-                failures.stat = 0;
-                report.stats_deleted = n;
-            }
-            Err(error) => {
-                failures.stat += 1;
-                report.errors.push(format!("stat cleanup failed: {error}"));
             }
         }
     }
@@ -880,7 +1091,7 @@ fn cutoff(now: DateTime<Utc>, days: u32) -> DateTime<Utc> {
     now - TimeDelta::days(i64::from(days))
 }
 
-/// 独立容量观测结果：只测量与刷新，不包含任何删除动作。
+/// 独立容量观测结果：只测量与刷新，默认不含任何删除动作。
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct CapacityObservation {
     /// 实测的容量预算占用（主库 + WAL/SHM + 其他纳入预算的目录）；
@@ -891,6 +1102,20 @@ pub struct CapacityObservation {
     /// 本次观测产生的容量状态迁移（旧, 新）。
     pub transitions: Vec<(CapacityState, CapacityState)>,
     /// 观测错误明细（非空即代表本次结果不可信，guard 已标记 stale）。
+    pub errors: Vec<String>,
+    /// 进入加压区（Pressure/Strict/Protect）边沿触发的有界清理结果。
+    /// 未启用 `auto_cleanup_on_pressure` 响应或本次无进入边沿时为 None。
+    pub pressure_cleanup: Option<PressureCleanupOutcome>,
+}
+
+/// 加压边沿触发的有界清理结果（85% 级响应，`auto_cleanup_on_pressure` 语义）。
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct PressureCleanupOutcome {
+    /// 是否执行了清理轮。
+    pub triggered: bool,
+    /// 累计删除行数（过期普通事件/进程实例/统计；重要安全数据恒为 0）。
+    pub deleted_rows: u64,
+    /// 清理轮的错误明细（空 = 全部成功）。
     pub errors: Vec<String>,
 }
 
@@ -911,6 +1136,37 @@ pub async fn observe_capacity(
     disk_free_bytes: Option<u64>,
     disk_floor_bytes: u64,
 ) -> CapacityObservation {
+    observe_capacity_and_respond(
+        db,
+        guard,
+        other_storage_bytes,
+        disk_free_bytes,
+        disk_floor_bytes,
+        None,
+        None,
+    )
+    .await
+}
+
+/// 独立容量观测 + 加压响应（`maintenance.auto_cleanup_on_pressure` 的执行入口）。
+///
+/// `pressure_cleanup_params` 为 `Some` 时：一旦观测到**进入**加压区
+/// （Pressure/Strict/Protect）的边沿，立即执行一次有界保留清理轮。该轮与人工触发
+/// 同口径：只回收过期普通事件/进程实例/统计（`allow_protected_deletion=false`、
+/// `allow_evidence_gc=false`），不删除重要安全数据、不做证据 GC，并受
+/// `MAX_ROWS_PER_CYCLE`、`delete_batch_size`、`max_batches_per_cycle` 与时间预算
+/// 硬约束；证据保护（pins 豁免 + DELETE 内反向索引复验）完整生效。
+/// 触发是**边沿**的：同处加压区的后续观测不重复触发。`None` 时行为与
+/// [`observe_capacity`] 完全一致（缺省兼容）。
+pub async fn observe_capacity_and_respond(
+    db: &Database,
+    guard: &CapacityGuard,
+    other_storage_bytes: Result<u64, String>,
+    disk_free_bytes: Option<u64>,
+    disk_floor_bytes: u64,
+    pins: Option<&EvidencePinSet>,
+    pressure_cleanup_params: Option<&RetentionParams>,
+) -> CapacityObservation {
     let mut result = CapacityObservation::default();
     let storage_bytes =
         |other: u64| db.sqlite_file_bytes().map(|value| value.saturating_add(other));
@@ -926,6 +1182,20 @@ pub async fn observe_capacity(
                         capacity = guard.capacity_bytes(),
                         percent = guard.percent_used(),
                         "capacity observer: storage capacity limit reached; ordinary event writes are protected"
+                    ),
+                    CapacityState::Strict => warn!(
+                        used = bytes,
+                        capacity = guard.capacity_bytes(),
+                        percent = guard.percent_used(),
+                        ordinary_hard_limit = ?guard.ordinary_hard_limit_bytes(),
+                        "capacity observer: storage capacity at strict level; only core security events are admitted"
+                    ),
+                    CapacityState::Pressure => warn!(
+                        used = bytes,
+                        capacity = guard.capacity_bytes(),
+                        percent = guard.percent_used(),
+                        auto_cleanup = "gated by maintenance.auto_cleanup_on_pressure",
+                        "capacity observer: storage capacity at pressure level"
                     ),
                     CapacityState::Recovery => info!(
                         used = bytes,
@@ -966,6 +1236,45 @@ pub async fn observe_capacity(
                 info!(free, from, "capacity observer: disk free space recovered above the safety floor");
             }
             result.transitions.push((guard.state(), guard.state()));
+        }
+    }
+    // 85% 加压响应：进入加压区的边沿上执行一次有界清理轮（maintenance.enabled
+    // 与否均可执行——该入口由独立容量观测任务调用）。
+    let entered_pressure = result
+        .transitions
+        .iter()
+        .any(|(_, to)| matches!(to, CapacityState::Pressure | CapacityState::Strict | CapacityState::Protect));
+    if entered_pressure {
+        if let Some(params) = pressure_cleanup_params {
+            let mut failures = FailureCounters::default();
+            let cycle = run_cycle_inner(
+                db,
+                guard,
+                params,
+                &mut failures,
+                pins,
+                disk_free_bytes,
+                other_storage_bytes.clone(),
+                false,
+                false,
+            )
+            .await;
+            let deleted_rows = cycle.ordinary_events_deleted
+                + cycle.processes_deleted
+                + cycle.stats_deleted;
+            info!(
+                deleted_rows,
+                errors = cycle.errors.len(),
+                ordinary = cycle.ordinary_events_deleted,
+                stats = cycle.stats_deleted,
+                processes = cycle.processes_deleted,
+                "pressure-response cleanup finished (bounded, ordinary-only)"
+            );
+            result.pressure_cleanup = Some(PressureCleanupOutcome {
+                triggered: true,
+                deleted_rows,
+                errors: cycle.errors,
+            });
         }
     }
     result
@@ -1643,7 +1952,7 @@ mod tests {
     #[tokio::test]
     async fn observe_failure_keeps_last_values_and_marks_stale() {
         let guard = CapacityGuard::new(1_000, 80);
-        guard.observe(900); // 成功观测：Warning（>= 80%）
+        guard.observe(849); // 成功观测：Warning（>= 80% 预警线，< 85% 加压线）
         assert_eq!(guard.state(), CapacityState::Warning);
         assert!(!guard.observation_stale());
 
@@ -2235,5 +2544,322 @@ mod tests {
         assert_eq!(guard.dropped_of("network"), 1);
         assert_eq!(guard.dropped_of("dns"), 1);
         assert_eq!(guard.dropped_of("file"), 1);
+    }
+
+    /// 四级水位边界：恰在阈值进入该级、差 1 字节保持上一级；
+    /// Strict 与 Protect 共用滞回线（防抖）；Recovery 反弹回严格区立即重新硬保护；
+    /// `0` 表示该级不启用。
+    #[test]
+    fn four_level_water_marks_transition_at_exact_thresholds_with_hysteresis() {
+        // 70 / 85 / 95 / 100 四级口径，滞回线 90。
+        let guard = CapacityGuard::with_levels(1000, 70, 85, 95, 90, 5);
+        assert_eq!(guard.state(), CapacityState::Normal);
+
+        assert_eq!(guard.observe(699), None, "差 1 字节不迁移");
+        assert_eq!(
+            guard.observe(700),
+            Some((CapacityState::Normal, CapacityState::Warning)),
+            "恰在预警线进入 Warning"
+        );
+        assert_eq!(guard.observe(849), None);
+        assert_eq!(
+            guard.observe(850),
+            Some((CapacityState::Warning, CapacityState::Pressure))
+        );
+        assert_eq!(guard.observe(949), None);
+        assert_eq!(
+            guard.observe(950),
+            Some((CapacityState::Pressure, CapacityState::Strict))
+        );
+        assert_eq!(guard.observe(999), None);
+        assert_eq!(
+            guard.observe(1000),
+            Some((CapacityState::Strict, CapacityState::Protect))
+        );
+
+        // Protect 滞回：90%~100% 区间不退出。
+        assert_eq!(guard.observe(960), None);
+        assert_eq!(
+            guard.observe(899),
+            Some((CapacityState::Protect, CapacityState::Recovery))
+        );
+        // Recovery 反弹到严格线：重新硬保护。
+        assert_eq!(guard.observe(940), None, "滞回带内维持 Recovery");
+        assert_eq!(
+            guard.observe(950),
+            Some((CapacityState::Recovery, CapacityState::Protect))
+        );
+        assert_eq!(guard.protect_entries(), 2);
+
+        // Strict 滞回：与 Protect 共用 recovery 线，90%~95% 区间不放开普通写入。
+        let strict = CapacityGuard::with_levels(1000, 70, 85, 95, 90, 0);
+        strict.observe(950);
+        assert_eq!(strict.state(), CapacityState::Strict);
+        assert_eq!(strict.observe(920), None, "Strict 滞回防抖");
+        assert_eq!(
+            strict.observe(899),
+            Some((CapacityState::Strict, CapacityState::Recovery))
+        );
+
+        // 0 = 不启用该级：不产生 Pressure/Strict。
+        let legacy = CapacityGuard::with_levels(1000, 80, 0, 0, 90, 0);
+        assert_eq!(legacy.observe(900), Some((CapacityState::Normal, CapacityState::Warning)));
+        assert_eq!(legacy.observe(999), None);
+    }
+
+    /// 95% 严格级准入：普通事件被拒并计数，核心安全事件（高危/告警/安全类/pinned）
+    /// 通过；Pressure 态（默认仅观测+日志）不拒普通事件。
+    #[test]
+    fn strict_level_admits_only_core_security_events() {
+        use crate::evidence_pins::EvidencePinSet;
+        // reserve=0：隔离严格级语义，不与预留线耦合。
+        let guard = CapacityGuard::with_levels(1000, 80, 85, 95, 90, 0);
+        guard.observe(950);
+        assert_eq!(guard.state(), CapacityState::Strict);
+        assert!(guard.restricting());
+        assert!(!guard.protecting(), "Strict 不是硬保护态");
+
+        let pinned = mk(EventType::File, Severity::Low);
+        let pins = EvidencePinSet::default();
+        pins.pin_many([pinned.event_id]);
+        let batch = vec![
+            mk(EventType::File, Severity::Low),
+            mk(EventType::Network, Severity::Medium),
+            mk(EventType::Process, Severity::High),
+            mk(EventType::Alert, Severity::Info),
+            mk(EventType::Security, Severity::Low),
+            pinned.clone(),
+        ];
+        let (keep, dropped) = guard.admit(batch, Some(&pins));
+        assert_eq!(dropped, 2, "两条普通事件被严格级拒绝");
+        assert_eq!(keep.len(), 4, "高危/告警/安全类/pinned 证据保留");
+        assert!(keep.iter().all(|e| {
+            is_protected(e.event_type.as_str(), e.severity as i8) || e.event_id == pinned.event_id
+        }));
+        assert_eq!(guard.dropped_ordinary(), 2);
+        assert_eq!(guard.dropped_reserve(), 2, "非硬保护丢弃归属严格级/预留口径");
+
+        // Pressure 态默认仅观测+日志：普通事件零丢弃。
+        let soft = CapacityGuard::with_levels(1000, 80, 85, 95, 90, 0);
+        soft.observe(900);
+        assert_eq!(soft.state(), CapacityState::Pressure);
+        assert!(!soft.restricting());
+        let (keep, dropped) = soft.admit(vec![mk(EventType::File, Severity::Low)], None);
+        assert_eq!((keep.len(), dropped), (1, 0));
+        assert_eq!(soft.dropped_ordinary(), 0);
+    }
+
+    /// 高危预留不被挤占：普通事件在 capacity*(1-reserve) 处被拒；
+    /// 高严重度/pinned 证据可用到 capacity 全额（含 100% 硬限处）；
+    /// reserve=0 时预留不启用。
+    #[test]
+    fn critical_reserve_blocks_ordinary_but_admits_critical_events() {
+        use crate::evidence_pins::EvidencePinSet;
+        // reserve=10%、禁用严格级：隔离预留语义（普通硬限 900 < Pressure 线 850 之上）。
+        let guard = CapacityGuard::with_levels(1000, 80, 85, 0, 90, 10);
+        assert_eq!(guard.ordinary_hard_limit_bytes(), Some(900));
+        guard.observe(920);
+        assert_eq!(guard.state(), CapacityState::Pressure);
+
+        let pinned = mk(EventType::File, Severity::Low);
+        let pins = EvidencePinSet::default();
+        pins.pin_many([pinned.event_id]);
+        let batch = vec![
+            mk(EventType::File, Severity::Low),
+            mk(EventType::Network, Severity::Medium),
+            mk(EventType::Process, Severity::High),
+            pinned.clone(),
+        ];
+        let (keep, dropped) = guard.admit(batch, Some(&pins));
+        assert_eq!(dropped, 2, "普通事件在预留线（900）被拒");
+        assert_eq!(keep.len(), 2, "高危与 pinned 证据越过预留线仍被接受");
+        assert_eq!(guard.dropped_reserve(), 2);
+        assert_eq!(guard.dropped_ordinary(), 2);
+
+        // 回落到预留线下 1 字节：普通事件恢复写入。
+        guard.observe(899);
+        let (keep, dropped) = guard.admit(vec![mk(EventType::File, Severity::Low)], None);
+        assert_eq!((keep.len(), dropped), (1, 0), "恰低于预留线恢复准入");
+
+        // 100% 硬限处：普通事件拒、高危仍收（预留不被普通事件挤占的镜像语义）。
+        guard.observe(1000);
+        assert_eq!(guard.state(), CapacityState::Protect);
+        let (keep, dropped) = guard.admit(
+            vec![mk(EventType::File, Severity::Low), mk(EventType::Process, Severity::High)],
+            None,
+        );
+        assert_eq!((keep.len(), dropped), (1, 1));
+        assert_eq!(keep[0].severity, Severity::High);
+
+        // reserve = 0：预留不启用，990% 处 Pressure 态不拒普通事件。
+        let no_reserve = CapacityGuard::with_levels(1000, 80, 85, 0, 90, 0);
+        assert_eq!(no_reserve.ordinary_hard_limit_bytes(), None);
+        no_reserve.observe(990);
+        assert_eq!(no_reserve.state(), CapacityState::Pressure);
+        let (keep, dropped) = no_reserve.admit(vec![mk(EventType::File, Severity::Low)], None);
+        assert_eq!((keep.len(), dropped), (1, 0));
+    }
+
+    /// 85% 加压边沿触发一次有界清理轮（auto_cleanup_on_pressure 语义）：
+    /// 只回收过期普通事件/统计/进程实例，告警与被告警引用的证据不动；
+    /// 同处加压区不重复触发；未启用响应时与 observe_capacity 完全一致。
+    #[tokio::test]
+    async fn pressure_entry_triggers_one_bounded_ordinary_cleanup() {
+        use crate::evidence_pins::EvidencePinSet;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("pressure.db")).await;
+        let old = Utc::now() - TimeDelta::hours(48);
+        let mut events = Vec::new();
+        for _ in 0..30 {
+            let mut event = mk(EventType::File, Severity::Low);
+            event.event_time = old;
+            events.push(event);
+        }
+        let mut evidence = mk(EventType::File, Severity::Low);
+        evidence.event_time = old;
+        let evidence_id = evidence.event_id.to_string();
+        let mut alert = mk(EventType::Alert, Severity::High);
+        alert.event_time = old;
+        alert.payload = serde_json::json!({
+            "rule_id": "pressure",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence_id]
+        });
+        events.push(evidence);
+        events.push(alert);
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &events)
+            .await
+            .unwrap();
+
+        // 预算 1 字节：首次观测必然跨过全部水位（进入加压区）。
+        let guard = CapacityGuard::new(1, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            delete_batch_size: 10,
+            max_batches_per_cycle: 10,
+            ..Default::default()
+        };
+        let pins = EvidencePinSet::default();
+        let first = observe_capacity_and_respond(
+            &db,
+            &guard,
+            Ok(0),
+            Some(1 << 34),
+            0,
+            Some(&pins),
+            Some(&params),
+        )
+        .await;
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        let outcome = first
+            .pressure_cleanup
+            .expect("进入加压区必须触发一次有界清理");
+        assert!(outcome.triggered);
+        assert_eq!(outcome.deleted_rows, 30, "过期普通事件在一轮预算内清完");
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+
+        // 清理后引用完整性：告警与被告警引用的证据不得成为孤儿。
+        let pool = db.sqlite_pool().unwrap();
+        let alerts: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_type = 'alert'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(alerts, 1, "告警不得被加压清理触碰");
+        let evidence_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                .bind(&evidence_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(evidence_left, 1, "被告警引用的证据不得因加压清理悬空");
+
+        // 仍在加压区（无新的进入边沿）：不得重复触发。
+        let second = observe_capacity_and_respond(
+            &db,
+            &guard,
+            Ok(0),
+            Some(1 << 34),
+            0,
+            Some(&pins),
+            Some(&params),
+        )
+        .await;
+        assert!(
+            second.pressure_cleanup.is_none(),
+            "同处加压区不得重复触发清理"
+        );
+
+        // 未启用响应（None）：行为与 observe_capacity 完全一致，不删除任何行。
+        let rows_before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let third = observe_capacity(&db, &guard, Ok(0), Some(1 << 34), 0).await;
+        assert!(third.pressure_cleanup.is_none());
+        let rows_after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(rows_before, rows_after, "默认观测路径不得删除任何行");
+        db.close().await;
+    }
+
+    /// 分级清理顺序（低价值优先）：行数预算耗尽时统计先删、普通事件排在统计之后。
+    #[tokio::test]
+    async fn run_cycle_cleans_low_value_targets_first_under_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("order.db")).await;
+        let pool = db.sqlite_pool().unwrap();
+        let old = (Utc::now() - TimeDelta::days(5))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        for _ in 0..20 {
+            sqlx::query(
+                "INSERT INTO system_ingest_stat (bucket_start, device_id, received) VALUES (?, 'dev', 1)",
+            )
+            .bind(&old)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let mut events = Vec::new();
+        for _ in 0..30 {
+            let mut event = mk(EventType::File, Severity::Low);
+            event.event_time = Utc::now() - TimeDelta::hours(48);
+            events.push(event);
+        }
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &events)
+            .await
+            .unwrap();
+
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            stat_retention_days: 1,
+            delete_batch_size: 10,
+            max_batches_per_cycle: 100,
+            // 预算 15 行 < 统计 20 行 + 普通事件 30 行：预算先于目标穷尽。
+            max_rows_per_cycle: 15,
+            ..Default::default()
+        };
+        let report =
+            run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.stats_deleted, 15, "最低价值的统计先删，预算耗尽");
+        assert_eq!(report.ordinary_events_deleted, 0, "普通事件必须排在统计之后");
+
+        // 下一周期继续：剩余统计 5 行删完后，剩余预算给普通事件。
+        let second =
+            run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(second.stats_deleted, 5);
+        assert_eq!(second.ordinary_events_deleted, 10);
+        db.close().await;
     }
 }
