@@ -3,10 +3,10 @@
 # 目的：让 Rust 构建/测试过程中由 rustc、链接器与构建脚本产生的临时文件离开 C 盘。
 # 说明：
 # - 本文件只约束「临时目录」。Cargo registry/git 缓存由用户级 CARGO_HOME 指向
-#   D:\AEGIRN-data\cargo-home；不属于本工作区的路径约束。
+#   D:\AEGIRN\data\cargo-home；不属于本工作区的路径约束。
 # - 不设置 build.target-dir：backend 工作区本身位于 D 盘，默认 target 已在 D 盘。
 # - force = true 覆盖继承自父进程的 C 盘 TEMP/TMP，避免误写 C 盘。
 # - 该目录必须由部署脚本预先创建（scripts/check-rust.ps1 会创建并检查）。
 [env]
-TMP = { value = "D:/AEGIRN-data/temp", force = true }
-TEMP = { value = "D:/AEGIRN-data/temp", force = true }
+TMP = { value = "D:/AEGIRN/data/temp", force = true }
+TEMP = { value = "D:/AEGIRN/data/temp", force = true }

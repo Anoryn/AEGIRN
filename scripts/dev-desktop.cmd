@@ -30,7 +30,7 @@ cd /d "%~dp0.."
 set "REPO_ROOT=%CD%"
 set "SERVICE_BIN=%REPO_ROOT%\backend\target\release\aegirn-service.exe"
 set "SERVICE_CONFIG=%REPO_ROOT%\backend\config.json"
-set "DATA_ROOT=D:\AEGIRN-data\runtime"
+set "DATA_ROOT=D:\AEGIRN\data\runtime"
 set "LOG_DIR=%DATA_ROOT%\var\log"
 
 if not exist "%LOG_DIR%" (

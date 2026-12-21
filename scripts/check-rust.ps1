@@ -24,7 +24,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # --- Unified path policy constants -------------------------------------------
-$DataRoot = 'D:\AEGIRN-data'
+$DataRoot = 'D:\AEGIRN\data'
 $CargoHome = Join-Path $DataRoot 'cargo-home'
 $RustupHome = Join-Path $DataRoot 'rustup-home'
 $TempDir = Join-Path $DataRoot 'temp'
