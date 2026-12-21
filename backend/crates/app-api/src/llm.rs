@@ -42,6 +42,34 @@ pub struct EvidenceInput {
     pub domain: Option<String>,
 }
 
+/// 研判历史列表响应条目（来自 llm_analysis 表，仅摘要字段）。
+#[derive(Debug, Serialize)]
+pub struct AnalysisHistoryItem {
+    pub request_id: String,
+    pub alert_id: String,
+    pub model: String,
+    pub risk_level: String,
+    pub confidence: f64,
+    pub reasons_summary: String,
+    pub evidence_refs: Vec<String>,
+    pub needs_review: bool,
+    pub review_flags: Vec<String>,
+    pub duration_ms: i64,
+    pub created_at: String,
+}
+
+/// 理由摘要写入上限（字符），超出截断；原始完整理由不入库。
+const REASONS_SUMMARY_MAX_CHARS: usize = 500;
+
+fn reasons_summary(reasons: &[String]) -> String {
+    let joined = reasons.join("；");
+    if joined.chars().count() <= REASONS_SUMMARY_MAX_CHARS {
+        return joined;
+    }
+    let cut: String = joined.chars().take(REASONS_SUMMARY_MAX_CHARS).collect();
+    format!("{cut}…")
+}
+
 /// 分析响应：裁决 + 复核标记 + 摘要。
 #[derive(Debug, Serialize)]
 pub struct AnalyzeResponse {
@@ -125,6 +153,32 @@ pub(crate) async fn analyze(
             )
             .await;
 
+            // 持久化研判历史（仅摘要字段）。写入失败不影响响应，只记警告。
+            // 用 serde snake_case 序列化，与前端 review_flags 枚举保持一致
+            // （如 SuspectedInjection -> suspected_injection）。
+            let flags: Vec<String> = validated
+                .review_flags
+                .iter()
+                .filter_map(|f| serde_json::to_value(f).ok())
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let summary_text = reasons_summary(&validated.verdict.reasons);
+            let entry = aegirn_storage::LlmAnalysisEntry {
+                request_id: &request_id.0,
+                alert_id: &req.alert_id,
+                model: &summary.model,
+                risk_level: validated.verdict.risk_level.as_str(),
+                confidence: validated.verdict.confidence,
+                reasons_summary: &summary_text,
+                evidence_refs: &validated.verdict.evidence_refs,
+                needs_review: validated.needs_review,
+                review_flags: &flags,
+                duration_ms: summary.duration_ms,
+            };
+            if let Err(error) = aegirn_storage::insert_analysis(pool, &entry).await {
+                warn!(code = error.code(), "llm analysis history persist failed; degraded");
+            }
+
             Ok(Json(AnalyzeResponse {
                 request_id: request_id.0,
                 alert_id: req.alert_id,
@@ -161,6 +215,52 @@ pub(crate) async fn analyze(
             }
         }
     }
+}
+
+/// GET /api/v1/llm/history?limit=20
+///
+/// 读取已落库的研判历史（仅摘要字段）。数据库不可用时返回空列表，前端优雅降级。
+pub(crate) async fn history(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<HistoryQuery>,
+) -> Json<Vec<AnalysisHistoryItem>> {
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let Some(pool) = state
+        .database
+        .as_ref()
+        .and_then(|db| db.sqlite_pool())
+    else {
+        return Json(Vec::new());
+    };
+    match aegirn_storage::list_recent(pool, limit).await {
+        Ok(records) => Json(
+            records
+                .into_iter()
+                .map(|r| AnalysisHistoryItem {
+                    request_id: r.request_id,
+                    alert_id: r.alert_id,
+                    model: r.model,
+                    risk_level: r.risk_level,
+                    confidence: r.confidence,
+                    reasons_summary: r.reasons_summary,
+                    evidence_refs: r.evidence_refs,
+                    needs_review: r.needs_review,
+                    review_flags: r.review_flags,
+                    duration_ms: r.duration_ms,
+                    created_at: r.created_at,
+                })
+                .collect(),
+        ),
+        Err(error) => {
+            warn!(code = error.code(), "llm history query failed; degraded");
+            Json(Vec::new())
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HistoryQuery {
+    pub limit: Option<i64>,
 }
 
 /// GET /api/v1/llm/status

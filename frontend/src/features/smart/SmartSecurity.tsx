@@ -1,17 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Descriptions, Form, Input, Space, Tabs, Tag, Typography } from 'antd';
 import { HistoryOutlined, UserOutlined } from '@ant-design/icons';
-import { PageHeading, PanelState, requestFailure, useLocalPreference } from '../../app/presentation';
+import {
+  PageHeading,
+  PanelState,
+  requestFailure,
+  useLocalPreference,
+  type RequestFailure,
+} from '../../app/presentation';
 import { ApiError, apiGetSignal } from '../../services/http';
 import { decodeRiskEventPage } from '../../services/decoders';
 import { buildRiskEventQuery } from '../detection/query';
 import {
   analyzeLlm,
+  fetchLlmHistory,
   fetchLlmStatus,
   LLM_REVIEW_FLAG_META,
   LLM_RISK_LEVEL_META,
 } from '../../services/llm';
-import type { LlmAnalyzeResponse, LlmStatus } from '../../types/api';
+import type { AnalysisHistoryItem, LlmAnalyzeResponse, LlmStatus } from '../../types/api';
 
 const blank = { environment: '', focus: '', notes: '' };
 type Profile = typeof blank;
@@ -44,6 +51,46 @@ function TextList({ title, items, empty }: { title: string; items: string[]; emp
   );
 }
 
+/** 历史条目均为纯文本展示；风险等级/复核标记沿用研判结果同一套中文口径。 */
+function HistoryCard({ item }: { item: AnalysisHistoryItem }) {
+  const risk = LLM_RISK_LEVEL_META[item.risk_level] ?? { label: item.risk_level, color: 'default' };
+  return (
+    <div className="llm-history-item">
+      <Descriptions size="small" column={1} bordered>
+        <Descriptions.Item label="分析时间">
+          <Typography.Text code>{item.created_at}</Typography.Text>
+        </Descriptions.Item>
+        <Descriptions.Item label="告警 ID">
+          <Typography.Text code>{item.alert_id}</Typography.Text>
+        </Descriptions.Item>
+        <Descriptions.Item label="风险等级"><Tag color={risk.color}>{risk.label}</Tag></Descriptions.Item>
+        <Descriptions.Item label="置信度">{(item.confidence * 100).toFixed(1)}%</Descriptions.Item>
+        <Descriptions.Item label="模型">{item.model || '—'}</Descriptions.Item>
+        <Descriptions.Item label="耗时">{item.duration_ms} ms</Descriptions.Item>
+        <Descriptions.Item label="理由摘要">{item.reasons_summary || '未提供理由摘要。'}</Descriptions.Item>
+      </Descriptions>
+      <TextList title="证据引用（event_id）" items={item.evidence_refs} empty="本次研判未引用证据。" />
+      {item.needs_review && (
+        <Alert
+          type="warning"
+          showIcon
+          message="需人工复核"
+          description={
+            <div>
+              <p>该历史记录存在复核标记，请勿直接采信：</p>
+              {item.review_flags.length > 0
+                ? <ul>{item.review_flags.map((flag) => (
+                  <li key={flag}>{LLM_REVIEW_FLAG_META[flag] ?? flag}</li>
+                ))}</ul>
+                : <p className="muted">未提供具体复核标记，请人工核对结论。</p>}
+            </div>
+          }
+        />
+      )}
+    </div>
+  );
+}
+
 export default function SmartSecurity({ openAlerts }: { openAlerts: () => void }) {
   const [view, setView] = useState('profile');
   const [saved, setSaved] = useState(false);
@@ -56,6 +103,35 @@ export default function SmartSecurity({ openAlerts }: { openAlerts: () => void }
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const analyzeAbort = useRef<AbortController | null>(null);
+
+  const [history, setHistory] = useState<AnalysisHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyFailure, setHistoryFailure] = useState<RequestFailure | null>(null);
+  const historyAbort = useRef<AbortController | null>(null);
+
+  /** 读取持久化历史；失败按空列表降级，不阻断研判入口。 */
+  const loadHistory = useCallback(async () => {
+    historyAbort.current?.abort();
+    const controller = new AbortController();
+    historyAbort.current = controller;
+    setHistoryLoading(true);
+    setHistoryFailure(null);
+    try {
+      const items = await fetchLlmHistory(20, controller.signal);
+      if (!controller.signal.aborted) setHistory(items);
+    } catch (cause) {
+      if (controller.signal.aborted || (cause instanceof Error && cause.name === 'AbortError')) return;
+      setHistory([]);
+      setHistoryFailure(requestFailure(cause));
+    } finally {
+      if (!controller.signal.aborted) setHistoryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHistory();
+    return () => historyAbort.current?.abort();
+  }, [loadHistory]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -195,7 +271,7 @@ export default function SmartSecurity({ openAlerts }: { openAlerts: () => void }
                   <TextList title="建议动作（仅供参考）" items={result.verdict.suggested_actions} empty="模型未提供建议动作。" />
                   <TextList title="证据引用（event_id）" items={result.verdict.evidence_refs} empty="本次研判未引用证据。" />
                 </div>
-              ) : <PanelState empty="暂无分析记录" />}
+              ) : <p className="muted">尚未发起本次研判，可点击上方按钮生成结论。</p>}
             </>
           ) : (
             <>
@@ -206,10 +282,33 @@ export default function SmartSecurity({ openAlerts }: { openAlerts: () => void }
               <p className="muted">{statusLoading
                 ? '正在检测本地推理服务…'
                 : '当前没有可用的 AI 模型、分析结论或分析历史。已检测到的异常可在安全提醒中查看。'}</p>
-              <PanelState empty="暂无分析记录" />
               <Button onClick={openAlerts}>查看安全提醒</Button>
             </>
           )}
+          <section className="llm-history" style={{ marginTop: 24 }}>
+            <header className="section-header">
+              <h2 className="section-title"><HistoryOutlined /> 已保存的研判历史</h2>
+              <Space>
+                {historyLoading && <Tag>加载中</Tag>}
+                <Tag>{history.length} 条记录</Tag>
+              </Space>
+            </header>
+            {historyFailure && (
+              <Alert
+                type="warning"
+                showIcon
+                message="分析历史加载失败，已按空列表展示。"
+                description={historyFailure.detail}
+              />
+            )}
+            {history.length > 0 ? (
+              <Space direction="vertical" style={{ width: '100%' }}>
+                {history.map((item) => <HistoryCard key={item.request_id} item={item} />)}
+              </Space>
+            ) : (
+              <PanelState loading={historyLoading} empty="暂无分析记录" />
+            )}
+          </section>
         </section>
       )}
     </section>

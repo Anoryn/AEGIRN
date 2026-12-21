@@ -437,16 +437,17 @@ mod tests {
                 "错误文本不得泄露 prompt 内容"
             );
         }
-        // HTTP 错误分类同样不含端点/正文。
+        // HTTP 错误分类（classify_http_error 的返回值）同样是固定短标签，不含正文。
         assert!(!classify_label("timeout").contains(MARKER));
+        assert_eq!(classify_label("timeout"), "timeout");
     }
-}
 
-/// 供测试断言使用的分类标签（与日志中的 failure 字段同源的固定值）。
-fn classify_label(kind: &str) -> &str {
-    match kind {
-        "timeout" => "timeout",
-        "connect" => "connection refused",
-        _ => "transport error",
+    /// 供测试断言使用的分类标签（与日志中的 failure 字段同源的固定值）。
+    fn classify_label(kind: &str) -> &str {
+        match kind {
+            "timeout" => "timeout",
+            "connect" => "connection refused",
+            _ => "transport error",
+        }
     }
 }

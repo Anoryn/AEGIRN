@@ -1,5 +1,6 @@
 import { apiGet, apiGetSignal, apiPost } from './http';
 import type {
+  AnalysisHistoryItem,
   LlmAnalyzeRequest,
   LlmAnalyzeResponse,
   LlmReviewFlag,
@@ -11,13 +12,21 @@ import type {
 /**
  * 本地 LLM 研判服务。
  *
- * 后端：GET /api/v1/llm/status、POST /api/v1/llm/analyze。
+ * 后端：GET /api/v1/llm/status、POST /api/v1/llm/analyze、GET /api/v1/llm/history。
  * 令牌与并发闸门由 http.ts 统一处理；本模块只做响应解码与错误归一化。
  * 研判结果仅供参考，不驱动任何自动处置。
  */
 
 const STATUS_PATH = '/api/v1/llm/status';
 const ANALYZE_PATH = '/api/v1/llm/analyze';
+const HISTORY_PATH = '/api/v1/llm/history';
+const DEFAULT_HISTORY_LIMIT = 20;
+const MAX_HISTORY_LIMIT = 100;
+/** 单项文本上限（字符数）；与后端理由摘要口径一致，超出以省略号结尾。 */
+const MAX_ITEM_CHARS = 500;
+/** 数组项数与历史条数上限，防止异常载荷放大 DOM。 */
+const MAX_ARRAY_ITEMS = 32;
+const MAX_HISTORY_ITEMS = 100;
 
 /** 风险等级展示口径：通用安全语义色（非股票涨跌色）。 */
 export const LLM_RISK_LEVEL_META: Record<LlmRiskLevel, { label: string; color: string }> = {
@@ -70,11 +79,20 @@ function requireNumber(source: Record<string, unknown>, field: string, label: st
   return value;
 }
 
-/** 非法元素直接丢弃，避免畸形数组导致渲染崩溃；上限防止异常载荷放大。 */
-function stringArray(source: Record<string, unknown>, field: string): string[] {
+/** 按 Unicode 字符数截断单项文本，保持纯文本，不做任何 HTML 处理。 */
+function truncateItem(value: string): string {
+  const chars = Array.from(value);
+  return chars.length <= MAX_ITEM_CHARS ? value : `${chars.slice(0, MAX_ITEM_CHARS).join('')}…`;
+}
+
+/** 非法元素直接丢弃，避免畸形数组导致渲染崩溃；单项字符级截断 + 项数上限防止异常载荷放大。 */
+function stringArray(source: Record<string, unknown>, field: string, label = '研判结果'): string[] {
   const value = source[field];
-  if (!Array.isArray(value)) throw new Error(`研判结果响应缺少 ${field}。`);
-  return value.filter((item): item is string => typeof item === 'string').slice(0, 32);
+  if (!Array.isArray(value)) throw new Error(`${label}响应缺少 ${field}。`);
+  return value
+    .filter((item): item is string => typeof item === 'string')
+    .slice(0, MAX_ARRAY_ITEMS)
+    .map(truncateItem);
 }
 
 /** 防御性解码：字段类型不符即抛错，由调用方降级展示。 */
@@ -126,6 +144,47 @@ export function decodeAnalyzeResponse(value: unknown): LlmAnalyzeResponse {
   };
 }
 
+function decodeHistoryItem(value: unknown): AnalysisHistoryItem {
+  const item = requireObject(value, '研判历史');
+  const level = item.risk_level;
+  if (typeof level !== 'string' || !RISK_LEVELS.includes(level as LlmRiskLevel)) {
+    throw new Error('研判历史的风险等级无效。');
+  }
+  const confidence = requireNumber(item, 'confidence', '研判历史');
+  if (confidence < 0 || confidence > 1) throw new Error('研判历史的置信度超出范围。');
+  const durationMs = requireNumber(item, 'duration_ms', '研判历史');
+  if (durationMs < 0) throw new Error('研判历史的耗时无效。');
+  const flags = item.review_flags;
+  if (!Array.isArray(flags)) throw new Error('研判历史响应缺少 review_flags。');
+
+  return {
+    request_id: requireString(item, 'request_id', '研判历史'),
+    alert_id: requireString(item, 'alert_id', '研判历史'),
+    model: requireString(item, 'model', '研判历史'),
+    risk_level: level as LlmRiskLevel,
+    confidence,
+    reasons_summary: truncateItem(requireString(item, 'reasons_summary', '研判历史')),
+    evidence_refs: stringArray(item, 'evidence_refs', '研判历史'),
+    needs_review: requireBoolean(item, 'needs_review', '研判历史'),
+    review_flags: flags.filter((flag): flag is LlmReviewFlag =>
+      REVIEW_FLAGS.includes(flag as LlmReviewFlag)),
+    duration_ms: durationMs,
+    created_at: requireString(item, 'created_at', '研判历史'),
+  };
+}
+
+/** 防御性解码历史列表：顶层必须是数组；单条畸形丢弃而非整页失败，另设条数上限。 */
+export function decodeAnalysisHistory(value: unknown): AnalysisHistoryItem[] {
+  if (!Array.isArray(value)) throw new Error('研判历史响应格式不正确。');
+  return value.slice(0, MAX_HISTORY_ITEMS).flatMap((item) => {
+    try {
+      return [decodeHistoryItem(item)];
+    } catch {
+      return [];
+    }
+  });
+}
+
 /** 查询推理服务状态；请求失败或响应畸形时抛错，由调用方降级展示。 */
 export async function fetchLlmStatus(signal?: AbortSignal): Promise<LlmStatus> {
   const raw = signal
@@ -144,4 +203,22 @@ export async function analyzeLlm(
     throw new Error('证据数量必须在 1 到 32 条之间。');
   }
   return decodeAnalyzeResponse(await apiPost<unknown>(ANALYZE_PATH, req, signal));
+}
+
+/**
+ * 读取已落库的研判历史；服务未接入/数据库不可用时后端返回空数组，此处原样降级。
+ * limit 缺省 20，非法值回退缺省值，并夹到 1..100。
+ */
+export async function fetchLlmHistory(
+  limit: number = DEFAULT_HISTORY_LIMIT,
+  signal?: AbortSignal,
+): Promise<AnalysisHistoryItem[]> {
+  const normalized = typeof limit === 'number' && Number.isFinite(limit)
+    ? Math.max(1, Math.min(MAX_HISTORY_LIMIT, Math.floor(limit)))
+    : DEFAULT_HISTORY_LIMIT;
+  const path = `${HISTORY_PATH}?limit=${normalized}`;
+  const raw = signal
+    ? await apiGetSignal<unknown>(path, signal)
+    : await apiGet<unknown>(path);
+  return decodeAnalysisHistory(raw);
 }

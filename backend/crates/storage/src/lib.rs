@@ -12,6 +12,7 @@ pub mod dialect;
 pub mod dead_letter;
 pub mod evidence_integrity;
 pub mod evidence_pins;
+pub mod llm_history;
 pub mod measurement;
 pub mod migrate;
 pub mod repositories;
@@ -35,6 +36,7 @@ pub use evidence_pins::{
     hydrate_from_database, hydrate_with, pin_alert_evidence, EvidencePinMetrics, EvidencePinSet,
     HydrationReport,
 };
+pub use llm_history::{insert_analysis, list_recent, LlmAnalysisEntry, LlmAnalysisRecord};
 pub use migrate::run_migrations;
 pub use measurement::{
     measure_app_wal, measure_database, measure_pool, migration_phase_measurement,

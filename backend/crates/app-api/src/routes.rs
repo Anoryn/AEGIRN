@@ -96,8 +96,9 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ("GET", p) if p.starts_with("/api/v1/correlation") => {
             Some(Permission::ReadCorrelation)
         }
-        // 本地 LLM 研判（本机自用）：只读状态 + 分析（分析仅产出线索，不驱动处置）。
+        // 本地 LLM 研判（本机自用）：只读状态/历史 + 分析（分析仅产出线索，不驱动处置）。
         ("GET", "/api/v1/llm/status") => Some(Permission::ReadAlerts),
+        ("GET", "/api/v1/llm/history") => Some(Permission::ReadAlerts),
         ("POST", "/api/v1/llm/analyze") => Some(Permission::ReadAlerts),
         _ => None,
     }
@@ -219,6 +220,7 @@ pub fn build_router(state: AppState) -> Router {
     let llm_routes = Router::new()
         .route("/api/v1/llm/analyze", post(crate::llm::analyze))
         .route("/api/v1/llm/status", get(crate::llm::status))
+        .route("/api/v1/llm/history", get(crate::llm::history))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             state.llm_timeout,

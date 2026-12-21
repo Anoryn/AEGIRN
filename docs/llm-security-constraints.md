@@ -246,3 +246,29 @@ cargo test -p aegirn-llm --test live_service -- --ignored --nocapture --test-thr
 - `live_analyze_returns_schema_valid_verdict`：正常研判，断言输出通过 schema 且 `evidence_refs` 不含编造 ID。
 - `prompt_injection_inside_evidence_cannot_break_schema_or_fabricate_refs`：把注入文本放进证据数据，断言 schema 未被突破、置信度合法、编造引用被标记复核。
 - 非 `#[ignore]` 的 `unreachable_service_degrades_without_panic` 使用不可达端口，验证服务关闭时优雅降级（无需真实服务，普通 `cargo test` 即运行）。
+
+---
+
+## 附三：分析历史持久化
+
+采用 `0010_llm_analysis.sql` 迁移新建 `llm_analysis` 表（append-only 迁移，不改既有表）。存储层唯一访问点为 `crates/storage/src/llm_history.rs`，app-api 经 `GET /api/v1/llm/history?limit=20` 读取，前端 SmartSecurity"分析历史"Tab 展示。
+
+字段：`request_id`（唯一，写入幂等）、`alert_id`、`model`、`risk_level`、`confidence`、`reasons_summary`（≤500 字符截断）、`evidence_refs_json`、`needs_review`、`review_flags_json`、`duration_ms`、`created_at`。并建立 `created_at DESC` 与 `(alert_id, created_at DESC)` 索引。
+
+**明确不落库**：原始 prompt、证据明细（路径/命令行/身份/域名）、`reasoning_content`、模型原始响应文本。`audit_log` 记合规审计（谁在何时做了什么），`llm_analysis` 记研判结论摘要，两者以 `request_id` 关联，职责分离。
+
+前端展示约束：`suggested_actions` / `reasons` / `evidence_refs` 单项字符串在解码层截断至 500 字符，全程纯文本 `<li>` 渲染，无按钮/链接/`onClick` 执行入口；`needs_review=true` 显示"需人工复核"警告，`review_flags` 以固定中文文案映射展示。
+
+---
+
+## 附四：未做项与后续观察
+
+### 未做项（阶段 3 可选，当前不阻塞）
+
+- **NodeDrawer / InvestigationPage 的 AI 研判入口未做**：当前 AI 研判仅在 SmartSecurity"分析历史"Tab 提供入口。威胁图谱 `NodeDrawer` 节点详情、调查页 `InvestigationPage` 中尚无"AI 研判"区块。该增强属阶段 3 可选范围，不影响阶段 0/1 的主链路与安全约束。实施时须复用同一后端 `/api/v1/llm/analyze` 与输出契约，不得新增绕过 schema 校验的直连路径。
+
+### 超时余量与后续观察
+
+- `timeout_secs = 60` 相对实测最慢 36.7s 约 **1.6 倍余量**。该倍数基于本机 3 次样本（29.0/34.0/36.7s），样本量小，**尚不足以覆盖长尾分布**。
+- 后续应在真实使用中以 `llm_analysis.duration_ms` 累计耗时样本，观察 P50/P95/P99 与长尾；若 P99 逼近 45s（余量降至约 1.3 倍）或出现超时失败，须上调 `timeout_secs` 或降低 `max_tokens` / 缩短证据上下文后重新实测。
+- 换用更大模型、更长证据上下文或开启多模态时，必须重新测定耗时分布并相应调整超时与并发参数，不得沿用当前 60s 默认值。

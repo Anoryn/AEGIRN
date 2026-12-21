@@ -747,3 +747,21 @@ export interface LlmAnalyzeResponse {
   model: string;
   duration_ms: number;
 }
+
+/** GET /api/v1/llm/history?limit=20 的单条研判历史（已落库摘要，非完整裁决）。 */
+export interface AnalysisHistoryItem {
+  request_id: string;
+  alert_id: string;
+  model: string;
+  risk_level: LlmRiskLevel;
+  /** 0.0 ~ 1.0。 */
+  confidence: number;
+  /** 后端已按字符数截断的理由摘要。 */
+  reasons_summary: string;
+  evidence_refs: string[];
+  needs_review: boolean;
+  review_flags: LlmReviewFlag[];
+  duration_ms: number;
+  /** RFC3339 UTC。 */
+  created_at: string;
+}
