@@ -165,5 +165,26 @@ Protect/高写入期间新告警持续落库并分配新 pin_id（快照间 `evi
 3. 确认 `protected_retention_days` 是否符合“历史告警保留”预期（当前=1 天），再执行任何解除阻断操作；
 4. 执行前备份数据库，执行后观察 `retention cycle done`、`used_bytes`、`health` 与 `collector-file` 降级是否随 Protect 退出恢复。
 
-## 8. 本次诊断未做
+## 8. 本次诊断未做（诊断阶段）
 - 未修改/删除任何告警、证据、引用映射、配置或数据库文件；未停止服务；未触发 retention/manual cleanup；未执行任何方案 A–D；未提交数据修复；仅只读查询。
+
+---
+
+# 第二部分：A+B+C 执行与验收记录（2026-12-21 20:00–21:41）
+
+> 执行前备份：`D:\AEGIRN-data\runtime\var\backup-pre-evidence-fix-20261221\`（aegirn.db 1,891,155,968B + wal 156,667,152B + shm）。全程未 push / 未 reset/checkout/clean。
+
+## 9. 代码变更与提交
+- `326ea4c`（C）：`blocks_deletion()` 改为只保留结构性损坏闸门（corrupt_bundles/dangling_ref_pins/orphan_index_* /index_not_in_bundle/missing_reverse_index/bundle_without_alert/allocator）；missing_source/version/payload/截断等改为报告项，普通事件按 `delete_one_batch` SQL 逐条按引用保护。新增迁移 `0011_evidence_integrity_support.sql`（`idx_alert_evidence_index_alert` 索引 + `alert_evidence_legacy` 表）。`protected_retention_days` 配置 1→90（config.json + default.json）。补测试：无关缺口下未引用普通事件删除、被引用证据保留；更新语义测试。
+- `24544a5`（A+B）：新增 `storage/src/alert_legacy.rs`（幂等分类仅写独立 legacy 表，不改告警/引用/证据；`tombstone_alert_tx` 删除告警时同步清理标记）；对账区分 legacy 与非 legacy 缺失；保留期 90 天下 legacy 告警正常到期。修复 0008 回填哈希（`alert_evidence.rs` 使用真实 severity）；新增启动时幂等 `repair_backfill_content_hashes`；对账改为单一只读事务。补测试：legacy 不阻断、legacy 90 天到期、版本哈希修复/不可修复保留、回填真实 severity。
+- `721d550`（性能/稳定）：legacy 分类改 `BEGIN IMMEDIATE` + 启动停写窗口兜底；对账 `state_count_mismatches` 改 Rust 分组比对、告警版本/引用束时间检查改内存集合比对（消除 SQLite 误选 `idx_type_time` 的分钟级慢查询）；删除豁免列表由数千 `?` 占位符改单参数 `json_each`；删除批次对 `SQLITE_BUSY`（code 5）有界退避重试（最多 4 次）。
+
+## 10. 执行结果
+- **启动迁移**：`0011` 成功（`idx_alert_evidence_index_alert` 建立，legacy 表建立）。
+- **B 修复**：启动日志 `alert version content_hash repair finished scanned=9271 repaired=3360 unresolved=0`；后续对账 `alert_version_mismatches=0`（原 3,360 → 0）。
+- **A 标记**：启动分类 `newly_marked=1675/total_legacy=1675`（随后过渡期增量标记至 2,111 条）；对账中 `missing_source_events=0`（非 legacy），legacy 单独报告 `legacy_orphan_alerts≈2065–2111`、`legacy_missing_events≈52,210–52,xxx`；`evidence_deletes_blocked=false`。未修改任何告警 payload/引用束/证据。
+- **C 对账**：单事务一致化后 `alert_payload_ref_mismatches=0`（原日志 3,298/4,868 假阳性消失）。最新自动 cycle：`ordinary=100000, missing_source_events=0, alert_version_mismatches=0, alert_payload_ref_mismatches=0, evidence_deletes_blocked=false`。
+- **Retention/容量**：自动 retention 多轮每轮删除 100,000 行普通事件 + 回收 67,190,784B；人工触发 3 轮 ×100,000 行成功（无错误）。普通事件表由 1,123,202 行降至 287,599 行（≥v 12-15/16 旧普通事件大幅清理）；主库 1.986GB→1.454GB；`used_bytes` 峰值 2.66GB（含删除期间 WAL 峰值 0.9GB）→ 观测到 **Normal**：`1,589,963,890 B / 2,147,483,648 B = 74.04%`，`protecting=false`（transitions=20）；Protect 已解除。随后在持续高文件事件负载与并发 vacancy 下短暂回升到 Warning（84.6%，protecting=false），自动 retention 仍按配置每周期继续清理剩余旧普通事件（约 17 万行）。
+- **未误删核对**：告警分区 2026-12-15=3,052、2026-12-16=2,969（均与执行前一致，未删除）；`audit_log=14` 不变；合计告警由 9,580 增至 10,898（新增，未删旧）；证据字典 `evidence_id_map` 仍在增长（127,370），被引用证据按 SQL 保留；`process_instance` 按既有 `process_retention_days=1` 清理 10,292 行（正常保留策略，非告警/证据/审计）。
+- **新数据**：0008 后新告警版本哈希 0 不一致（回填修复仅修回填缺陷行）；新的告警/引用持续写入且 `alert_payload_ref_mismatches=0`；Protect 解除后 `missing_source_events=0`（新缺失停止增长，过渡期产生的不可恢复缺失已在下一 cycle 由 legacy 分类登记）。
+- **遗留观察**：`collector-file` 仍为 degraded——`bridge_dropped` 在 Protect 解除后、系统高文件事件负载（decoded ~1,400 万/20min）与清理并发期间继续增长（44,574→85,094），`pipeline_dropped=144,597`；这是采集桥/流水线吞吐背压在高负载下的累计丢事件与健康降级（与容量保护独立），需后续评估 collector 背压/过滤与事件负载来源，不是本次证据/容量阻断问题。当前手动 retention 任务可能仍在收尾，自动 retention 正常调度。
