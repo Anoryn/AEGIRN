@@ -220,3 +220,29 @@ icacls "E:\AIModels" /remove:g Users AuthenticatedUsers
 ## 附：与调研报告的关系
 
 本约束文档是 `AEGIRN_本地模型接入调研报告.md` 第七、八节（实施路线与风险约束）的可执行细化。架构选型（Gemma-4-12B-it QAT Q4_0、后端 `aegirn-llm` crate、按需分析异步返回）以调研报告为准；本文档只规定安全边界，不改变架构结论。
+
+---
+
+## 附二：本机实测参数与 E2E 运行方式
+
+### 实测耗时与 60s 超时余量
+
+本机 gemma-4-12B-it 为**推理模型**：思维链（`reasoning_content`）消耗约 2800–3200 tokens，最终答案（`content`）约 700–900 tokens。实测三次端到端分析耗时 **34.0s / 36.7s / 29.0s**（约 29–37s，随证据量与负载波动），推理速度约 28 tokens/s。
+
+- `max_tokens` 必须设为 **4096**：实测 1024 会被思维链耗尽，导致 `content` 为空（客户端读取的始终是 `content`，思维链不解析、不入库、不展示、不记日志）。
+- `LlmConfig.timeout_secs = 60`：相对最慢 36.7s 留有约 **1.6 倍余量**，可覆盖负载波动；且 LLM 路由使用**独立 60s 超时层**，不占用全局 10s 请求预算。若后续换用更大模型或更长证据，须重新实测并相应上调该值。
+- 输出被 `max_tokens` 截断时，客户端通过 `finish_reason=length` + JSON 结构不平衡判定为 `Truncated`，与 `InvalidJson`（结构完整但不合规）、`EmptyContent`（思维链耗尽）三类可区分，分别记入日志与错误文本，前端统一降级为"输出不可用"，不伪装成研判结论。
+
+### E2E 测试运行方式
+
+真实推理服务测试位于 `backend/crates/llm/tests/live_service.rs`，默认 `#[ignore]`（不依赖推理服务、保证 CI 确定性）。前置：本机 llama.cpp 服务在 `127.0.0.1:9931` 运行且 gemma 模型已加载。
+
+```bash
+cd backend
+# 运行全部真实模型测试（含正常研判 + 提示注入边界），务必串行：客户端并发上限为 1。
+cargo test -p aegirn-llm --test live_service -- --ignored --nocapture --test-threads=1
+```
+
+- `live_analyze_returns_schema_valid_verdict`：正常研判，断言输出通过 schema 且 `evidence_refs` 不含编造 ID。
+- `prompt_injection_inside_evidence_cannot_break_schema_or_fabricate_refs`：把注入文本放进证据数据，断言 schema 未被突破、置信度合法、编造引用被标记复核。
+- 非 `#[ignore]` 的 `unreachable_service_degrades_without_panic` 使用不可达端口，验证服务关闭时优雅降级（无需真实服务，普通 `cargo test` 即运行）。

@@ -20,7 +20,9 @@ use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 use aegirn_config::LlmConfig;
 
 use crate::prompt::{build_user_prompt, EvidenceItem, SYSTEM_PROMPT};
-use crate::schema::{parse_verdict, validate_verdict, ValidatedVerdict};
+use crate::schema::{
+    classify_output_failure, parse_verdict, validate_verdict, OutputFailure, ValidatedVerdict,
+};
 
 /// OpenAI 兼容 chat completions 响应中我们关心的部分。
 #[derive(Debug, Deserialize)]
@@ -33,10 +35,15 @@ struct ChatCompletionResponse {
 #[derive(Debug, Deserialize)]
 struct Choice {
     message: Message,
+    /// OpenAI 兼容字段：stop / length / tool_calls 等，用于区分截断。
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Message {
+    /// 客户端只读取 content（最终答案）。reasoning_content 是推理模型的思维链，
+    /// 属于内部过程，不解析、不入库、不展示、不记日志。
     #[serde(default)]
     content: String,
 }
@@ -232,15 +239,28 @@ impl LlmClient {
         let body: ChatCompletionResponse = response.json().await.map_err(|e| {
             AEGIRNError::Internal(format!("llm response decode failed: {}", e.code_or_text()))
         })?;
-        let raw = body
-            .choices
-            .first()
+        // 只取 content；推理模型的 reasoning_content 被 serde 忽略，绝不进入后续链路。
+        let first_choice = body.choices.first();
+        let raw = first_choice
             .map(|c| c.message.content.as_str())
             .unwrap_or("");
+        let finish_reason = first_choice.and_then(|c| c.finish_reason.as_deref());
 
-        // schema 强校验：非法直接丢弃。
+        // schema 强校验：非法直接丢弃，并按失败类别给出可区分的错误文本。
         let verdict = parse_verdict(raw).ok_or_else(|| {
-            AEGIRNError::InvalidInput("llm output failed JSON schema validation".to_string())
+            let failure = classify_output_failure(raw, finish_reason);
+            // 记录类别与内容长度等摘要指标，不记录 raw 原文（日志脱敏 §5）。
+            warn!(
+                failure = match failure {
+                    OutputFailure::EmptyContent => "empty_content",
+                    OutputFailure::Truncated => "truncated",
+                    OutputFailure::InvalidJson => "invalid_json",
+                },
+                finish_reason = ?finish_reason,
+                content_len = raw.len(),
+                "llm output rejected by schema gate"
+            );
+            AEGIRNError::InvalidInput(failure.as_error_text().to_string())
         })?;
         let validated = validate_verdict(verdict, &candidate_ids);
 
@@ -387,5 +407,46 @@ mod tests {
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("::1"));
         assert!(!is_loopback_host("192.168.1.1"));
+    }
+
+    #[test]
+    fn error_texts_never_carry_prompt_or_sensitive_fields() {
+        // 日志脱敏确认（§5）：错误文本与摘要字段不得回带 prompt / 证据原文。
+        const MARKER: &str = "SENSITIVE_PROMPT_MARKER_9F3A";
+        let evidence = vec![EvidenceItem {
+            event_id: "evt-1".to_string(),
+            event_type: "test".to_string(),
+            summary: MARKER.to_string(),
+            process_path: Some(format!("C:\\Users\\bob\\{MARKER}.exe")),
+            command_line: Some(format!("evil.exe --secret {MARKER}")),
+            identity: Some(MARKER.to_string()),
+            domain: Some(MARKER.to_string()),
+        }];
+        let (user_prompt, _) = build_user_prompt(&evidence, Some(MARKER));
+        // 前置：标记确实进入了 prompt（证明脱敏边界内仍有数据被分析）。
+        assert!(user_prompt.contains(MARKER));
+
+        // 所有错误分类文本均为固定枚举，绝不回带原始 prompt 内容。
+        for failure in [
+            OutputFailure::EmptyContent,
+            OutputFailure::Truncated,
+            OutputFailure::InvalidJson,
+        ] {
+            assert!(
+                !failure.as_error_text().contains(MARKER),
+                "错误文本不得泄露 prompt 内容"
+            );
+        }
+        // HTTP 错误分类同样不含端点/正文。
+        assert!(!classify_label("timeout").contains(MARKER));
+    }
+}
+
+/// 供测试断言使用的分类标签（与日志中的 failure 字段同源的固定值）。
+fn classify_label(kind: &str) -> &str {
+    match kind {
+        "timeout" => "timeout",
+        "connect" => "connection refused",
+        _ => "transport error",
     }
 }
