@@ -10,7 +10,7 @@ use aegirn_app_api::monitoring::{
     PipelineHealthSnapshot, PipelineMetrics, RateWindowSnapshot, TierByteCounter, WalQuotaReport,
 };
 use aegirn_app_common::metrics::{MultiWindowStats, RunLedger, RunStatKind, SampleWindow};
-use aegirn_app_common::AEGIRNResult;
+use aegirn_app_common::{AEGIRNResult, RuntimePolicy};
 use aegirn_collector_core::{
     CollectorMetrics, DnsCollectorMetrics, FileCollectorMetrics, NetworkCollectorMetrics,
 };
@@ -237,6 +237,18 @@ impl RuntimeMonitor {
         paths: &ResolvedPaths,
         database: Option<Database>,
     ) -> AEGIRNResult<(Self, MonitoringReceiver)> {
+        // 独立调用方（测试/探针）：按当前配置构造策略实例。
+        let protection = Arc::new(RuntimePolicy::new(config.protection));
+        Self::start_with_protection(config, paths, database, protection).await
+    }
+
+    /// 与 `start` 相同，但注入与 API、Windows 采集器共享的运行时防护策略实例。
+    pub async fn start_with_protection(
+        config: &AppConfig,
+        paths: &ResolvedPaths,
+        database: Option<Database>,
+        protection: Arc<RuntimePolicy>,
+    ) -> AEGIRNResult<(Self, MonitoringReceiver)> {
         let database = database.map(Arc::new);
         let wal_config = WalConfig {
             dir: paths.wal_dir.clone(),
@@ -375,7 +387,8 @@ impl RuntimeMonitor {
                 pipeline_config.backpressure.clone(),
                 preprocessor,
                 sink,
-            )?;
+            )?
+            .with_protection(protection.clone());
             isolated.start()?;
             intake = Some(isolated.view());
             batch_sink_handle = Some(handle);

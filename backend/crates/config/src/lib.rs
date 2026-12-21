@@ -7,7 +7,9 @@ pub mod loader;
 pub mod model;
 pub mod paths;
 
-pub use loader::{config_path_from_env, load, load_from_path, write_default_template};
+pub use loader::{
+    config_path_from_env, load, load_from_path, save_to_path, write_default_template,
+};
 pub use model::{
     AppConfig, CollectionConfig, DatabaseBackend, DatabaseConfig, LlmConfig, LoggingConfig,
     MaintenanceConfig, PathsConfig, ServerConfig,

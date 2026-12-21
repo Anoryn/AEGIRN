@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
-use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_app_common::{DeviceId, RuntimePolicy, AEGIRNError, AEGIRNResult};
 use aegirn_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
 use aegirn_collector_core::{
     channel, ExcludedPathMatcher, FileAlert, FileAlertKind, FileCollectorConfig,
@@ -401,6 +401,8 @@ pub struct WindowsFileCollector {
     state: CollectorState,
     last_error: Option<String>,
     probe: ProbeReport,
+    /// 共享运行时防护策略：门控大文件写入、可疑落地与恶意落地告警的投递。
+    protection: Arc<RuntimePolicy>,
 }
 
 impl WindowsFileCollector {
@@ -431,7 +433,14 @@ impl WindowsFileCollector {
             state: CollectorState::Stopped,
             last_error: None,
             probe,
+            protection: Arc::new(RuntimePolicy::default()),
         }
+    }
+
+    /// 注入共享运行时防护策略（仅服务装配期调用一次）。
+    pub fn with_protection(mut self, policy: Arc<RuntimePolicy>) -> Self {
+        self.protection = policy;
+        self
     }
 
     pub fn config(&self) -> &FileCollectorConfig {
@@ -549,6 +558,7 @@ impl WindowsFileCollector {
                 self.metrics.clone(),
                 self.config.excluded_paths.clone(),
                 self.config.persist_open_summary_only,
+                self.protection.clone(),
             )));
         self.state = CollectorState::Running;
 
@@ -719,6 +729,7 @@ async fn dispatch_loop(
     metrics: Arc<FileCollectorMetrics>,
     excluded_paths: Vec<String>,
     persist_open_summary_only: bool,
+    protection: Arc<RuntimePolicy>,
 ) {
     // 路径黑名单：按卷根与完整路径组件解析，仅在纯 Open 时抑制（不再做子串包含）。
     let exclusion = ExcludedPathMatcher::new(&excluded_paths);
@@ -817,37 +828,48 @@ async fn dispatch_loop(
                     let mut state = lock(&write_tracker);
                     state.observe(key, bytes, resolved.raw.recorded_at)
                 };
-                if let Some((mut alert, total)) = generated {
-                    alert.process_instance_id = resolved.process.instance_id();
-                    alert.correlation_id = resolved.process.correlation();
-                    // 告警事件已通过 sink 进入流水线与前端，日志降为 debug：
-                    // 高频写入场景（构建、解压）下每分钟可触发数十次，WARN 会刷屏。
-                    debug!(
-                        pid = alert.pid,
-                        path = %alert.path,
-                        total_bytes = total,
-                        threshold_bytes = alert.threshold_bytes,
-                        window_secs = alert.window_secs,
-                        removable_drive = alert.removable_drive,
-                        "large file write alert: threshold exceeded"
-                    );
-                    match sink.submit_alert(alert).await {
-                        Ok(SubmitOutcome::Accepted) => FileCollectorMetrics::inc(&metrics.submitted),
-                        Ok(SubmitOutcome::Dropped) => {
-                            FileCollectorMetrics::inc(&metrics.pipeline_dropped);
-                            warn!("large file write alert dropped by pipeline backpressure");
-                        }
-                        Ok(SubmitOutcome::ProtectionFailed) => {
-                            FileCollectorMetrics::inc(&metrics.pipeline_protection_failed);
-                        }
-                        Ok(SubmitOutcome::Closed) => {
-                            FileCollectorMetrics::inc(&metrics.pipeline_closed);
-                            warn!("pipeline closed; file dispatcher stops accepting events");
-                            break;
-                        }
-                        Err(error) => {
-                            FileCollectorMetrics::inc(&metrics.sink_errors);
-                            warn!(code = error.code(), "write alert sink rejected event");
+                if let Some((mut alert, _total)) = generated {
+                    // 大文件写入监测受运行时策略门控：关闭时直接丢弃该告警（不投递 sink）。
+                    if !protection.large_file_monitoring_enabled() {
+                        debug!(
+                            pid = alert.pid,
+                            path = %alert.path,
+                            "large file write monitoring disabled by runtime policy; alert suppressed"
+                        );
+                    } else {
+                        alert.process_instance_id = resolved.process.instance_id();
+                        alert.correlation_id = resolved.process.correlation();
+                        // 告警事件已通过 sink 进入流水线与前端，日志降为 debug：
+                        // 高频写入场景（构建、解压）下每分钟可触发数十次，WARN 会刷屏。
+                        debug!(
+                            pid = alert.pid,
+                            path = %alert.path,
+                            total_bytes = alert.total_bytes,
+                            threshold_bytes = alert.threshold_bytes,
+                            window_secs = alert.window_secs,
+                            removable_drive = alert.removable_drive,
+                            "large file write alert: threshold exceeded"
+                        );
+                        match sink.submit_alert(alert).await {
+                            Ok(SubmitOutcome::Accepted) => {
+                                FileCollectorMetrics::inc(&metrics.submitted)
+                            }
+                            Ok(SubmitOutcome::Dropped) => {
+                                FileCollectorMetrics::inc(&metrics.pipeline_dropped);
+                                warn!("large file write alert dropped by pipeline backpressure");
+                            }
+                            Ok(SubmitOutcome::ProtectionFailed) => {
+                                FileCollectorMetrics::inc(&metrics.pipeline_protection_failed);
+                            }
+                            Ok(SubmitOutcome::Closed) => {
+                                FileCollectorMetrics::inc(&metrics.pipeline_closed);
+                                warn!("pipeline closed; file dispatcher stops accepting events");
+                                break;
+                            }
+                            Err(error) => {
+                                FileCollectorMetrics::inc(&metrics.sink_errors);
+                                warn!(code = error.code(), "write alert sink rejected event");
+                            }
                         }
                     }
                 }
@@ -856,9 +878,11 @@ async fn dispatch_loop(
         }
 
         // 恶意文件落地查杀：高危后缀 + 高危目录 + 非系统目录的 Create 事件触发检测。
+        // 受运行时策略 `malicious_file_drop` 门控：关闭时不投递可疑落地告警，
+        // 也不启动 SHA-256 查杀任务（文件事件本身仍照常投递）。
         // 中危告警（可疑落地）在分发线程内同步投递；SHA-256 查杀在独立异步任务中
         // 分块读取取样，绝不阻塞 ETW 回调与本分发循环。
-        if resolved.kind == FileEventKind::Create {
+        if resolved.kind == FileEventKind::Create && protection.malicious_file_drop_enabled() {
             if let Some(path) = resolved.path.clone() {
                 if is_high_risk_drop_path(&path) {
                     let alert = FileAlert {
@@ -885,6 +909,7 @@ async fn dispatch_loop(
                     let blacklist = hash_blacklist.clone();
                     let hash_sink = sink.clone();
                     let hash_metrics = metrics.clone();
+                    let hash_protection = protection.clone();
                     let pid = resolved.raw.pid;
                     let event_time = resolved.raw.event_time();
                     let instance_id = resolved.process.instance_id();
@@ -893,26 +918,34 @@ async fn dispatch_loop(
                         match hash_file_sha256(&path).await {
                             Ok(digest) => {
                                 if blacklist.contains(&digest) {
-                                    let alert = FileAlert {
-                                        kind: FileAlertKind::MaliciousFileDrop,
-                                        event_time,
-                                        pid,
-                                        path,
-                                        total_bytes: 0,
-                                        threshold_bytes: 0,
-                                        window_secs: 0,
-                                        removable_drive: false,
-                                        sha256: Some(digest),
-                                        process_instance_id: instance_id,
-                                        correlation_id: correlation,
-                                    };
-                                    drop_scan_emit(
-                                        alert,
-                                        &hash_sink,
-                                        &hash_metrics,
-                                        "malicious file drop: sha256 blacklist hit",
-                                    )
-                                    .await;
+                                    // 运行中切换策略在投递前再核验一次：关闭后不投递恶意落地告警。
+                                    if !hash_protection.malicious_file_drop_enabled() {
+                                        debug!(
+                                            path = %path,
+                                            "malicious file drop monitoring disabled by runtime policy; hash verdict alert suppressed"
+                                        );
+                                    } else {
+                                        let alert = FileAlert {
+                                            kind: FileAlertKind::MaliciousFileDrop,
+                                            event_time,
+                                            pid,
+                                            path,
+                                            total_bytes: 0,
+                                            threshold_bytes: 0,
+                                            window_secs: 0,
+                                            removable_drive: false,
+                                            sha256: Some(digest),
+                                            process_instance_id: instance_id,
+                                            correlation_id: correlation,
+                                        };
+                                        drop_scan_emit(
+                                            alert,
+                                            &hash_sink,
+                                            &hash_metrics,
+                                            "malicious file drop: sha256 blacklist hit",
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                             // 取样失败通常意味着文件在落地后被立即删除/重命名
@@ -1318,6 +1351,7 @@ mod tests {
             metrics.clone(),
             Vec::new(),
             false,
+            Arc::new(RuntimePolicy::default()),
         ));
 
         assert_eq!(
@@ -1417,6 +1451,7 @@ mod tests {
             metrics.clone(),
             Vec::new(),
             false,
+            Arc::new(RuntimePolicy::default()),
         ));
         let at = RawFileEvent::truncate_to_micros(Utc::now());
         assert_eq!(
@@ -1509,6 +1544,7 @@ mod tests {
             metrics.clone(),
             Vec::new(),
             false,
+            Arc::new(RuntimePolicy::default()),
         ));
 
         assert_eq!(
@@ -1639,6 +1675,7 @@ mod tests {
             metrics.clone(),
             vec![r"\target\release\".to_string()],
             false,
+            Arc::new(RuntimePolicy::default()),
         ));
 
         // 1) 排除目录内的纯 Open：抑制，且计数 path_filtered。
@@ -1811,6 +1848,7 @@ mod tests {
             metrics.clone(),
             excluded_paths,
             persist_open_summary_only,
+            Arc::new(RuntimePolicy::default()),
         ));
         for event in input {
             assert_eq!(
@@ -2112,6 +2150,7 @@ mod tests {
             metrics.clone(),
             excluded_paths,
             persist_open_summary_only,
+            Arc::new(RuntimePolicy::default()),
         ));
         for event in input {
             assert_eq!(
@@ -2309,5 +2348,174 @@ mod tests {
             first, second,
             "同一批事件重放必须得到完全相同的 event_id 集合"
         );
+    }
+
+    // ---- 运行时防护策略门控：告警投递随开关实时变化 -------------------------
+
+    async fn dispatch_single_write(
+        policy: Arc<RuntimePolicy>,
+        path: &'static str,
+        bytes: u64,
+    ) -> Vec<FileAlert> {
+        let (bridge, receiver) = channel::<FileSignal>(8);
+        let alerts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(CountingSink {
+            accepted: Arc::new(AtomicUsize::new(0)),
+            paths: Arc::new(Mutex::new(Vec::new())),
+            alerts: alerts.clone(),
+        });
+        let metrics = Arc::new(FileCollectorMetrics::default());
+        let handle = tokio::spawn(dispatch_loop(
+            receiver,
+            Arc::new(Mutex::new(FilePathCache::new(64, 120))),
+            Arc::new(Mutex::new(WriteTracker::new())),
+            Arc::new(HashBlacklist::default()),
+            None,
+            sink,
+            metrics,
+            Vec::new(),
+            false,
+            policy,
+        ));
+        let mut write = raw(FileEventKind::Write, 0x500, Some(path));
+        write.io_size = Some(bytes);
+        assert_eq!(
+            bridge.try_offer(FileSignal::Event(write)),
+            aegirn_collector_core::BridgeOffer::Accepted
+        );
+        drop(bridge);
+        handle.await.unwrap();
+        let alerts = alerts.lock().unwrap().clone();
+        alerts
+    }
+
+    #[tokio::test]
+    async fn runtime_policy_gates_large_file_write_alerts() {
+        use aegirn_app_common::ProtectionFlags;
+
+        let policy = Arc::new(RuntimePolicy::default());
+        let bytes = 60 * 1024 * 1024;
+        // 默认启用：大文件写入越过阈值即投递告警。
+        let alerts =
+            dispatch_single_write(policy.clone(), r"D:\policy-large-enabled.bin", bytes).await;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, FileAlertKind::LargeFileWrite);
+
+        // 运行期关闭大文件监测：不再投递该类告警。
+        policy.replace(ProtectionFlags {
+            large_file_monitoring: false,
+            ..ProtectionFlags::default()
+        });
+        let alerts =
+            dispatch_single_write(policy.clone(), r"D:\policy-large-disabled.bin", bytes).await;
+        assert!(
+            alerts.is_empty(),
+            "disabled large_file_monitoring must suppress large file write alerts"
+        );
+
+        // 恢复后再次生效（同一策略实例运行中切换）。
+        policy.replace(ProtectionFlags::default());
+        let alerts =
+            dispatch_single_write(policy.clone(), r"D:\policy-large-resumed.bin", bytes).await;
+        assert_eq!(
+            alerts.len(),
+            1,
+            "large file monitoring must resume after re-enabling"
+        );
+        assert_eq!(alerts[0].kind, FileAlertKind::LargeFileWrite);
+    }
+
+    async fn dispatch_create_with_blacklist(
+        policy: Arc<RuntimePolicy>,
+        path: &std::path::Path,
+        expect_alerts: usize,
+    ) -> (usize, Vec<FileAlert>) {
+        let (bridge, receiver) = channel::<FileSignal>(8);
+        let alerts = Arc::new(Mutex::new(Vec::new()));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::new(CountingSink {
+            accepted: accepted.clone(),
+            paths: Arc::new(Mutex::new(Vec::new())),
+            alerts: alerts.clone(),
+        });
+        let metrics = Arc::new(FileCollectorMetrics::default());
+        let handle = tokio::spawn(dispatch_loop(
+            receiver,
+            Arc::new(Mutex::new(FilePathCache::new(64, 120))),
+            Arc::new(Mutex::new(WriteTracker::new())),
+            Arc::new(HashBlacklist::with_test_entries()),
+            None,
+            sink,
+            metrics,
+            Vec::new(),
+            false,
+            policy,
+        ));
+        assert_eq!(
+            bridge.try_offer(FileSignal::Event(raw(
+                FileEventKind::Create,
+                0x900,
+                Some(path.to_str().expect("temp path"))
+            ))),
+            aegirn_collector_core::BridgeOffer::Accepted
+        );
+        drop(bridge);
+        handle.await.unwrap();
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "file event itself must still be delivered to the sink"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while alerts.lock().unwrap().len() < expect_alerts && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let alerts = alerts.lock().unwrap().clone();
+        (accepted.load(Ordering::SeqCst), alerts)
+    }
+
+    #[tokio::test]
+    async fn runtime_policy_gates_malicious_file_drop_alerts() {
+        use aegirn_app_common::ProtectionFlags;
+
+        let dir = std::env::temp_dir()
+            .join("aegirn_drop_scan_policy")
+            .join(r"AppData\Local\Temp");
+        std::fs::create_dir_all(&dir).expect("create synthetic high-risk dir");
+        let path = dir.join("aegirn_policy_test.exe");
+        assert!(
+            is_high_risk_drop_path(path.to_str().expect("temp path")),
+            "test precondition: synthetic path must be classified as high-risk drop"
+        );
+
+        // 关闭恶意文件落地监测：可疑落地与恶意落地告警都不投递，但文件事件照常投递。
+        let policy = Arc::new(RuntimePolicy::default());
+        policy.replace(ProtectionFlags {
+            malicious_file_drop: false,
+            ..ProtectionFlags::default()
+        });
+        std::fs::File::create(&path).expect("create empty test file");
+        let (accepted, alerts) = dispatch_create_with_blacklist(policy.clone(), &path, 0).await;
+        assert_eq!(accepted, 1);
+        assert!(
+            alerts.is_empty(),
+            "disabled malicious_file_drop must suppress suspicious and malicious drop alerts"
+        );
+
+        // 运行期恢复：可疑落地 + 恶意落地（SHA-256 黑名单命中）两条告警都投递。
+        policy.replace(ProtectionFlags::default());
+        let (accepted, alerts) = dispatch_create_with_blacklist(policy.clone(), &path, 2).await;
+        assert_eq!(accepted, 1);
+        let kinds: Vec<FileAlertKind> = alerts.iter().map(|alert| alert.kind).collect();
+        assert!(
+            kinds.contains(&FileAlertKind::SuspiciousFileDrop),
+            "suspicious drop alert expected: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&FileAlertKind::MaliciousFileDrop),
+            "malicious drop alert expected: {kinds:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -34,6 +34,13 @@ pub struct AppState {
     pub llm: Option<Arc<LlmClient>>,
     /// LLM 路由独立超时（优先于全局 request_timeout）。
     pub llm_timeout: Duration,
+    /// 运行时防护策略（与检测/行为阶段、Windows 采集器共享同一实例）。
+    /// `None` 表示未注入（策略端点返回 503，不伪造默认策略）。
+    pub protection: Option<Arc<aegirn_app_common::RuntimePolicy>>,
+    /// 配置文件路径：策略更新时读取最新完整配置并原子写回。
+    pub config_path: Option<PathBuf>,
+    /// 串行化策略写操作（读盘 → 改 protection → 原子保存 → 替换运行时策略）。
+    pub protection_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -58,6 +65,9 @@ impl AppState {
             manual_retention: None,
             llm: None,
             llm_timeout: Duration::from_secs(60),
+            protection: None,
+            config_path: None,
+            protection_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -86,6 +96,18 @@ impl AppState {
     pub fn with_llm(mut self, client: LlmClient, timeout: Duration) -> Self {
         self.llm = Some(Arc::new(client));
         self.llm_timeout = timeout;
+        self
+    }
+
+    /// 绑定运行时防护策略与配置文件路径（仅服务启动时调用一次）。
+    pub fn with_protection(
+        mut self,
+        policy: Arc<aegirn_app_common::RuntimePolicy>,
+        config_path: PathBuf,
+    ) -> Self {
+        self.protection = Some(policy);
+        self.config_path = Some(config_path);
+        self.protection_write_lock = Arc::new(tokio::sync::Mutex::new(()));
         self
     }
 

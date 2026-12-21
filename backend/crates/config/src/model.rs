@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult, ProtectionFlags};
 use aegirn_collector_core::{
     DnsCollectorConfig, FileCollectorConfig, NetworkCollectorConfig, ProcessCollectorConfig,
     RegistryCollectorConfig,
@@ -35,6 +35,8 @@ pub struct AppConfig {
     pub maintenance: MaintenanceConfig,
     /// 本地 LLM 研判配置（本机自用）。缺省即为默认值，旧配置无需迁移。
     pub llm: LlmConfig,
+    /// 防护策略开关。缺省时启用全部保护能力且不暂停，旧配置无需迁移。
+    pub protection: ProtectionFlags,
 }
 
 impl Default for AppConfig {
@@ -54,6 +56,7 @@ impl Default for AppConfig {
             isolation: IsolationConfig::default(),
             maintenance: MaintenanceConfig::default(),
             llm: LlmConfig::default(),
+            protection: ProtectionFlags::default(),
         }
     }
 }
@@ -75,6 +78,8 @@ impl AppConfig {
         self.isolation.validate()?;
         self.maintenance.validate()?;
         self.llm.validate()?;
+        // ProtectionFlags 当前仅含布尔开关，没有非法取值；保留此入口便于后续扩展。
+        let _ = self.protection;
         Ok(())
     }
 }

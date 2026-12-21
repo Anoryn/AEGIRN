@@ -23,7 +23,7 @@ use serde::Serialize;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_app_common::{DeviceId, RuntimePolicy, AEGIRNError, AEGIRNResult};
 use aegirn_app_core::{HealthStatus, Module, ModuleContext, ModuleHealth};
 use aegirn_collector_core::{
     channel, classify_registry_path, InstanceTracker, PersistenceAlert, PersistenceAlertKind,
@@ -102,6 +102,8 @@ pub struct WindowsRegistryCollector {
     polling_fallback: bool,
     last_error: Option<String>,
     probe: ProbeReport,
+    /// 共享运行时防护策略：持久化监测关闭（或全局暂停）时不投递告警。
+    protection: Arc<RuntimePolicy>,
 }
 
 impl WindowsRegistryCollector {
@@ -128,12 +130,19 @@ impl WindowsRegistryCollector {
             polling_fallback: false,
             last_error: None,
             probe,
+            protection: Arc::new(RuntimePolicy::default()),
         }
     }
 
     /// 注入进程实例追踪表（与进程/文件/网络采集器共享同一份实例标识）。
     pub fn with_tracker(mut self, tracker: Option<Arc<Mutex<InstanceTracker>>>) -> Self {
         self.tracker = tracker;
+        self
+    }
+
+    /// 注入共享运行时防护策略（仅服务装配期调用一次）。
+    pub fn with_protection(mut self, policy: Arc<RuntimePolicy>) -> Self {
+        self.protection = policy;
         self
     }
 
@@ -222,6 +231,7 @@ impl WindowsRegistryCollector {
             self.sink.clone(),
             self.metrics.clone(),
             self.last_scan_at.clone(),
+            self.protection.clone(),
         ));
 
         info!(
@@ -266,6 +276,7 @@ impl WindowsRegistryCollector {
             self.metrics.clone(),
             tracker,
             self.dispatcher_alive.clone(),
+            self.protection.clone(),
         )));
         Ok(())
     }
@@ -432,6 +443,7 @@ async fn dispatch_loop(
     metrics: Arc<PersistenceCollectorMetrics>,
     tracker: Option<Arc<Mutex<InstanceTracker>>>,
     alive: Arc<AtomicBool>,
+    protection: Arc<RuntimePolicy>,
 ) {
     let mut suppressor = RepeatSuppressor::new(REPEAT_WINDOW_SECS, REPEAT_CAPACITY);
     while let Some(raw) = receiver.recv().await {
@@ -453,6 +465,11 @@ async fn dispatch_loop(
         if kind == PersistenceAlertKind::RegistryRun
             && raw.operation != RegistryOperation::SetValue
         {
+            continue;
+        }
+        // 运行时策略门控：持久化监测关闭（或全局暂停）时不投递告警，也不做回读/归因；
+        // 采集会话与队列结构保持不变，恢复后下一事件立即恢复告警。
+        if !protection.persistence_monitoring_enabled() {
             continue;
         }
 
@@ -593,6 +610,7 @@ fn spawn_scanner(
     sink: Arc<dyn PersistenceEventSink>,
     metrics: Arc<PersistenceCollectorMetrics>,
     last_scan_at: Arc<Mutex<Option<DateTime<Utc>>>>,
+    protection: Arc<RuntimePolicy>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let scanner = Arc::new(Mutex::new(PersistenceScanner::new(
@@ -640,6 +658,11 @@ fn spawn_scanner(
                 last_errors = None;
             }
             for item in report.changes {
+                // 运行时策略门控：持久化监测关闭（或全局暂停）时跳过投递；
+                // 扫描结构不变，恢复后下一轮扫描检测到的新变化立即恢复告警。
+                if !protection.persistence_monitoring_enabled() {
+                    continue;
+                }
                 PersistenceCollectorMetrics::inc(&metrics.scan_alerts);
                 let kind = match item.kind {
                     ScanKind::Run => PersistenceAlertKind::RegistryRun,
@@ -798,5 +821,96 @@ mod tests {
             "Other",
         ));
         assert!(suppressor.allow(&other, at(2)));
+    }
+
+    struct RecordingSink {
+        alerts: Mutex<Vec<(PersistenceAlertKind, Option<String>)>>,
+    }
+
+    #[async_trait]
+    impl PersistenceEventSink for RecordingSink {
+        async fn submit(&self, alert: PersistenceAlert) -> AEGIRNResult<SubmitOutcome> {
+            self.alerts
+                .lock()
+                .unwrap()
+                .push((alert.kind, alert.registry_value_name));
+            Ok(SubmitOutcome::Accepted)
+        }
+
+        fn name(&self) -> &'static str {
+            "recording-sink"
+        }
+    }
+
+    fn run_key_event(value_name: &str) -> RawRegistryEvent {
+        RawRegistryEvent {
+            event_id: 5,
+            operation: RegistryOperation::SetValue,
+            pid: 4242,
+            timestamp: at(0),
+            key_path: r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+                .to_string(),
+            value_name: Some(value_name.to_string()),
+            value_type: Some(1),
+            value_data: Some(r"C:\Temp\updater.exe".to_string()),
+        }
+    }
+
+    async fn dispatch_one_registry_event(
+        policy: Arc<RuntimePolicy>,
+        value_name: &str,
+    ) -> Vec<(PersistenceAlertKind, Option<String>)> {
+        let (bridge, receiver) = channel::<RawRegistryEvent>(8);
+        let sink = Arc::new(RecordingSink {
+            alerts: Mutex::new(Vec::new()),
+        });
+        let alive = Arc::new(AtomicBool::new(true));
+        let metrics = Arc::new(PersistenceCollectorMetrics::default());
+        let handle = tokio::spawn(dispatch_loop(
+            receiver,
+            sink.clone(),
+            metrics,
+            None,
+            alive,
+            policy,
+        ));
+        assert_eq!(
+            bridge.try_offer(run_key_event(value_name)),
+            aegirn_collector_core::BridgeOffer::Accepted
+        );
+        drop(bridge);
+        handle.await.unwrap();
+        let alerts = sink.alerts.lock().unwrap().clone();
+        alerts
+    }
+
+    #[tokio::test]
+    async fn runtime_policy_gates_persistence_alert_delivery() {
+        use aegirn_app_common::ProtectionFlags;
+
+        let policy = Arc::new(RuntimePolicy::default());
+
+        // 默认启用：Run 键写入告警正常投递。
+        let delivered = dispatch_one_registry_event(policy.clone(), "UpdaterEnabled").await;
+        assert_eq!(delivered.len(), 1, "enabled policy must deliver the persistence alert");
+        assert_eq!(delivered[0].0, PersistenceAlertKind::RegistryRun);
+        assert_eq!(delivered[0].1.as_deref(), Some("UpdaterEnabled"));
+
+        // 关闭持久化监测：事件被消费但不投递任何告警。
+        policy.replace(ProtectionFlags {
+            persistence_monitoring: false,
+            ..ProtectionFlags::default()
+        });
+        let suppressed = dispatch_one_registry_event(policy.clone(), "UpdaterDisabled").await;
+        assert!(
+            suppressed.is_empty(),
+            "disabled persistence_monitoring must suppress alerts: {suppressed:?}"
+        );
+
+        // 运行期恢复：告警投递恢复。
+        policy.replace(ProtectionFlags::default());
+        let resumed = dispatch_one_registry_event(policy.clone(), "UpdaterResumed").await;
+        assert_eq!(resumed.len(), 1, "persistence monitoring must resume after re-enabling");
+        assert_eq!(resumed[0].1.as_deref(), Some("UpdaterResumed"));
     }
 }

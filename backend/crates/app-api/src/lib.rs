@@ -9,6 +9,7 @@ pub mod llm;
 pub mod maintenance;
 pub mod middleware;
 pub mod process_kill;
+pub mod protection;
 pub mod routes;
 pub mod state;
 pub mod trust;

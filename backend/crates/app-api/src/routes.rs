@@ -60,6 +60,9 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ("GET", "/api/v1/system/status") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/settings/trust") => Some(Permission::ReadHealth),
         ("POST" | "DELETE", "/api/v1/settings/trust") => Some(Permission::DeleteData),
+        // 防护策略：读取使用 ReadHealth，修改属高权策略变更（ManagePolicies）。
+        ("GET", "/api/v1/protection/policy") => Some(Permission::ReadHealth),
+        ("PUT", "/api/v1/protection/policy") => Some(Permission::ManagePolicies),
         // 响应处置：防火墙进程网络阻断为高风险写操作，需 ModifyNetworkAccess。
         (
             "POST",
@@ -172,6 +175,11 @@ pub fn build_router(state: AppState) -> Router {
                 .post(crate::trust::add)
                 .delete(crate::trust::delete),
         )
+        // 防护策略：走全局 10s 超时与认证中间件（不占用 LLM 长超时）。
+        .route(
+            "/api/v1/protection/policy",
+            get(crate::protection::get_policy).put(crate::protection::update_policy),
+        )
         .route(
             "/api/v1/response/quarantine",
             get(crate::quarantine::list_handler).post(crate::quarantine::quarantine_handler),
@@ -267,7 +275,7 @@ fn build_cors_layer(allow_dev_origins: bool) -> CorsLayer {
     }
     CorsLayer::new()
         .allow_origin(origins)
-        .allow_methods([Method::GET, Method::POST])
+        .allow_methods([Method::GET, Method::POST, Method::PUT])
         .allow_headers([header::AUTHORIZATION, header::ACCEPT])
 }
 

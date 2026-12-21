@@ -44,7 +44,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use aegirn_app_common::metrics::{LatencyHistogram, LatencySnapshot};
-use aegirn_app_common::{AEGIRNError, AEGIRNResult};
+use aegirn_app_common::{AEGIRNError, AEGIRNResult, RuntimePolicy};
 use aegirn_event_model::UnifiedEvent;
 
 use crate::isolation::{
@@ -363,6 +363,20 @@ struct DropNotice {
     detail: String,
 }
 
+/// 暂存告警的来源阶段：用于在能力被关闭时精确门控各自输出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertSource {
+    Detection,
+    Behavior,
+}
+
+/// 批次无余量时暂存的到期告警（带来源，便于按策略丢弃或保留）。
+#[derive(Debug, Clone)]
+struct DeferredAlert {
+    source: AlertSource,
+    event: UnifiedEvent,
+}
+
 /// 统一持久化调度器。
 pub(crate) struct PersistenceScheduler {
     readers: Vec<LaneReader>,
@@ -380,7 +394,9 @@ pub(crate) struct PersistenceScheduler {
     behavior: Option<crate::behavior_stage::BehaviorStage>,
     /// 聚合到期告警的暂存队列：批次无余量时暂存，下一批优先写出。
     /// 上限等于批大小（有界），溢出计数丢弃并可在指标中观测。
-    deferred_alerts: VecDeque<UnifiedEvent>,
+    deferred_alerts: VecDeque<DeferredAlert>,
+    /// 共享运行时防护策略：暂停期间不输出检测暂存告警；行为关联关闭时不输出行为暂存告警。
+    protection: Arc<RuntimePolicy>,
 }
 
 impl PersistenceScheduler {
@@ -428,7 +444,14 @@ impl PersistenceScheduler {
             detection,
             behavior,
             deferred_alerts: VecDeque::new(),
+            protection: Arc::new(RuntimePolicy::default()),
         })
+    }
+
+    /// 注入共享运行时防护策略（默认不暂停、全能力启用，保持既有调用兼容）。
+    pub(crate) fn with_protection(mut self, policy: Arc<RuntimePolicy>) -> Self {
+        self.protection = policy;
+        self
     }
 
     /// 启动调度任务。返回句柄用于读取指标与关闭。
@@ -466,28 +489,56 @@ impl PersistenceScheduler {
     ) -> Vec<DropNotice> {
         let queue_cap = self.config.batch_size;
         let mut notices: Vec<DropNotice> = Vec::new();
-        while events.len() < capacity {
-            let Some(alert) = self.deferred_alerts.pop_front() else {
-                break;
-            };
-            self.counters.alerts_generated.fetch_add(1, Relaxed);
-            events.push(alert);
+        // 策略门控（调度器出口）：
+        // - 全局暂停：不输出任何暂存告警（保留队列，恢复后继续）；
+        // - 行为关联关闭：丢弃行为来源的暂存告警（检测来源不受影响）。
+        if !self.protection.paused() {
+            let behavior_enabled = self.protection.behavior_correlation_enabled();
+            while events.len() < capacity {
+                let Some(front) = self.deferred_alerts.front() else {
+                    break;
+                };
+                if front.source == AlertSource::Behavior && !behavior_enabled {
+                    self.deferred_alerts.pop_front();
+                    continue;
+                }
+                let Some(alert) = self.deferred_alerts.pop_front() else {
+                    break;
+                };
+                self.counters.alerts_generated.fetch_add(1, Relaxed);
+                events.push(alert.event);
+            }
         }
 
         let now = Utc::now();
-        let mut due: Vec<UnifiedEvent> = Vec::new();
+        // 阶段自身的 flush_due 已按同一策略门控（暂停/行为关闭时返回空），
+        // 这里仍按来源记录，保证暂存后的下一批也遵守同一门控。
+        let mut due: Vec<(AlertSource, UnifiedEvent)> = Vec::new();
         if let Some(detection) = self.detection.as_mut() {
-            due.extend(detection.flush_due(now));
+            due.extend(
+                detection
+                    .flush_due(now)
+                    .into_iter()
+                    .map(|alert| (AlertSource::Detection, alert)),
+            );
         }
         if let Some(behavior) = self.behavior.as_mut() {
-            due.extend(behavior.flush_due(now));
+            due.extend(
+                behavior
+                    .flush_due(now)
+                    .into_iter()
+                    .map(|alert| (AlertSource::Behavior, alert)),
+            );
         }
-        for alert in due {
+        for (source, alert) in due {
             if events.len() < capacity {
                 self.counters.alerts_generated.fetch_add(1, Relaxed);
                 events.push(alert);
             } else if self.deferred_alerts.len() < queue_cap {
-                self.deferred_alerts.push_back(alert);
+                self.deferred_alerts.push_back(DeferredAlert {
+                    source,
+                    event: alert,
+                });
             } else {
                 self.counters.alerts_dropped.fetch_add(1, Relaxed);
                 // 不再仅记日志静默丢弃：返回丢弃通知，由 persist_batch 写耐久记录。
@@ -1113,6 +1164,8 @@ pub struct IsolatedPipeline {
     handle: Option<PersistenceHandle>,
     /// 关闭后的最终指标快照：关闭流程会交出 handle，但验收与排障仍需要最终数字。
     last_metrics: Option<SchedulerMetrics>,
+    /// 共享运行时防护策略（注入检测/行为阶段与调度器出口）。
+    protection: Arc<RuntimePolicy>,
 }
 
 impl IsolatedPipeline {
@@ -1131,7 +1184,14 @@ impl IsolatedPipeline {
             isolation,
             handle: None,
             last_metrics: None,
+            protection: Arc::new(RuntimePolicy::default()),
         })
+    }
+
+    /// 注入共享运行时防护策略（默认不暂停、全能力启用，保持既有调用兼容）。
+    pub fn with_protection(mut self, policy: Arc<RuntimePolicy>) -> Self {
+        self.protection = policy;
+        self
     }
 
     pub fn start(&mut self) -> AEGIRNResult<()> {
@@ -1151,6 +1211,7 @@ impl IsolatedPipeline {
                 aegirn_detection::DetectorConfig::default(),
                 self.isolation.detection.max_alerts_per_batch,
             )
+            .with_policy(self.protection.clone())
         });
         // 行为关联：配置在装配期已校验，这里再判一次上限，避免非法值进入运行期。
         let behavior = (self.isolation.behavior.enabled && self.isolation.behavior.validate())
@@ -1159,6 +1220,7 @@ impl IsolatedPipeline {
                     self.isolation.behavior.engine_config(),
                     self.isolation.behavior.max_alerts_per_batch,
                 )
+                .with_policy(self.protection.clone())
             });
         let scheduler = PersistenceScheduler::new(
             &self.isolation,
@@ -1168,7 +1230,8 @@ impl IsolatedPipeline {
             self.lanes.notifier(),
             detection,
             behavior,
-        )?;
+        )?
+        .with_protection(self.protection.clone());
         self.handle = Some(scheduler.start());
         Ok(())
     }
@@ -1609,6 +1672,22 @@ mod tests {
         max_alerts: usize,
         injected: Vec<UnifiedEvent>,
     ) -> PersistenceScheduler {
+        overflow_scheduler_with_protection(
+            sink,
+            batch_size,
+            max_alerts,
+            injected,
+            Arc::new(RuntimePolicy::default()),
+        )
+    }
+
+    fn overflow_scheduler_with_protection(
+        sink: Arc<dyn BatchEventSink>,
+        batch_size: usize,
+        max_alerts: usize,
+        injected: Vec<UnifiedEvent>,
+        protection: Arc<RuntimePolicy>,
+    ) -> PersistenceScheduler {
         let mut isolation = config(batch_size, 10_000, 1, 1);
         isolation.behavior.enabled = false;
         isolation.detection = crate::isolation::DetectionConfig {
@@ -1620,7 +1699,8 @@ mod tests {
         let mut detection = crate::detection_stage::DetectionStage::new(
             aegirn_detection::DetectorConfig::default(),
             max_alerts,
-        );
+        )
+        .with_policy(protection.clone());
         detection.inject_alerts_for_test(injected);
         PersistenceScheduler::new(
             &isolation,
@@ -1632,6 +1712,7 @@ mod tests {
             None,
         )
         .unwrap()
+        .with_protection(protection)
     }
 
     fn pending_source(seq: u64) -> PendingEvent {
@@ -2246,5 +2327,97 @@ mod tests {
             "staged-but-uncommitted batches must be counted alongside the failed stage"
         );
         assert_eq!(sink.inner.committed_count(), 0, "no batch reached commit");
+    }
+
+    #[tokio::test]
+    async fn paused_policy_suppresses_detection_alerts_while_raw_events_persist_and_resumes() {
+        use aegirn_app_common::ProtectionFlags;
+
+        let protection = Arc::new(RuntimePolicy::default());
+        protection.replace(ProtectionFlags {
+            paused: true,
+            ..ProtectionFlags::default()
+        });
+        let sink = Arc::new(CaptureSink::new());
+        // 注入两条 Critical 告警：暂停期间不得随批次写出，也不得被消耗。
+        let injected = vec![critical_alert(0x700), critical_alert(0x701)];
+        let mut scheduler = overflow_scheduler_with_protection(
+            sink.clone(),
+            8,
+            4,
+            injected,
+            protection.clone(),
+        );
+        scheduler.persist_batch(vec![pending_source(1)]).await;
+
+        // 原始事件照常持久化；检测告警被策略抑制。
+        assert_eq!(
+            sink.committed_count(),
+            1,
+            "raw events must still be persisted while paused"
+        );
+        let metrics = scheduler.counters.snapshot(&[], true);
+        assert_eq!(metrics.alerts_generated, 0, "paused policy must not emit alerts");
+
+        // 恢复后：此前被抑制的检测告警在下一次扫描正常输出。
+        protection.replace(ProtectionFlags::default());
+        scheduler.persist_batch(vec![pending_source(2)]).await;
+        assert_eq!(
+            sink.committed_count(),
+            4,
+            "2 raw events + 2 alerts after resuming"
+        );
+        let metrics = scheduler.counters.snapshot(&[], true);
+        assert_eq!(metrics.alerts_generated, 2);
+    }
+
+    #[tokio::test]
+    async fn deferred_alerts_obey_pause_and_behavior_gates() {
+        use aegirn_app_common::ProtectionFlags;
+
+        let protection = Arc::new(RuntimePolicy::default());
+        let sink = Arc::new(CaptureSink::new());
+        let mut scheduler = overflow_scheduler_with_protection(
+            sink.clone(),
+            8,
+            0,
+            Vec::new(),
+            protection.clone(),
+        );
+        scheduler.deferred_alerts.push_back(DeferredAlert {
+            source: AlertSource::Detection,
+            event: critical_alert(0x710),
+        });
+        scheduler.deferred_alerts.push_back(DeferredAlert {
+            source: AlertSource::Behavior,
+            event: critical_alert(0x711),
+        });
+
+        // 暂停期间：暂存告警一律不输出，原始事件照常落库；队列保留。
+        protection.replace(ProtectionFlags {
+            paused: true,
+            ..ProtectionFlags::default()
+        });
+        scheduler.persist_batch(vec![pending_source(1)]).await;
+        assert_eq!(sink.committed_count(), 1, "paused deferred alerts must not be emitted");
+        assert_eq!(scheduler.deferred_alerts.len(), 2, "deferred queue retained while paused");
+
+        // 仅关闭行为关联（未暂停）：检测暂存输出，行为暂存被丢弃。
+        protection.replace(ProtectionFlags {
+            behavior_correlation: false,
+            ..ProtectionFlags::default()
+        });
+        scheduler.persist_batch(vec![pending_source(2)]).await;
+        assert_eq!(
+            sink.committed_count(),
+            3,
+            "raw + detection deferred must persist; behavior deferred must be dropped"
+        );
+        let committed = sink.committed.lock().unwrap();
+        let ids: Vec<String> = committed.iter().map(|(id, _)| id.clone()).collect();
+        drop(committed);
+        assert!(ids.contains(&critical_alert(0x710).event_id.to_string()));
+        assert!(!ids.contains(&critical_alert(0x711).event_id.to_string()));
+        assert!(scheduler.deferred_alerts.is_empty());
     }
 }

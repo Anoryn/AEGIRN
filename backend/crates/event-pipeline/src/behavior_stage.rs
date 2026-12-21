@@ -12,10 +12,11 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 
 use chrono::Utc;
 use serde::Serialize;
-use aegirn_app_common::{CorrelationId, DeviceId, InstanceId};
+use aegirn_app_common::{CorrelationId, DeviceId, InstanceId, RuntimePolicy};
 use aegirn_correlation::{
     BehaviorConfig, BehaviorCorrelator, BehaviorHit, BehaviorRisk, Observation, ObservationKind,
 };
@@ -86,6 +87,8 @@ pub struct BehaviorStage {
     aggregator: AlertAggregator,
     counters: BehaviorCounters,
     pending_notice: Option<BehaviorDropNotice>,
+    /// 共享运行时防护策略：行为关联被关闭（含全局暂停）时不产出任何告警。
+    policy: Arc<RuntimePolicy>,
 }
 
 impl BehaviorStage {
@@ -111,7 +114,14 @@ impl BehaviorStage {
             aggregator: AlertAggregator::new(aggregation),
             counters: BehaviorCounters::default(),
             pending_notice: None,
+            policy: Arc::new(RuntimePolicy::default()),
         }
+    }
+
+    /// 注入共享运行时防护策略（仅服务装配期调用一次）。
+    pub fn with_policy(mut self, policy: Arc<RuntimePolicy>) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// 取走最近一次 scan 的普通告警丢弃记录（持久化层写耐久 drop_record）。
@@ -158,7 +168,11 @@ impl BehaviorStage {
     }
 
     /// 输出所有已到期的聚合周期。调度器每个批次都应调用。
+    /// 行为关联被关闭（含全局暂停）时不输出，周期保留至恢复后再收口。
     pub fn flush_due(&mut self, now: chrono::DateTime<Utc>) -> Vec<UnifiedEvent> {
+        if !self.policy.behavior_correlation_enabled() {
+            return Vec::new();
+        }
         self.aggregator.flush_due(now)
     }
 
@@ -168,6 +182,11 @@ impl BehaviorStage {
     pub fn scan(&mut self, events: &[UnifiedEvent], room: usize) -> Vec<UnifiedEvent> {
         let now = Utc::now();
         self.pending_notice = None;
+        // 行为关联关闭（或全局暂停）：不消费观测、不输出暂存告警、也不聚合输出。
+        // 原始事件仍由持久化层照常落库；开关恢复后的下一批立即继续工作。
+        if !self.policy.behavior_correlation_enabled() {
+            return Vec::new();
+        }
         let max_pending = self.max_alerts_per_batch;
         let limit = self.max_alerts_per_batch.min(room);
         let mut alerts: Vec<UnifiedEvent> = Vec::new();
@@ -895,5 +914,77 @@ mod tests {
             total_retained += retained;
         }
         assert!(total_retained <= PROCESSES * 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn disabled_behavior_correlation_suppresses_alerts_and_resumes() {
+        use aegirn_app_common::ProtectionFlags;
+
+        let policy = Arc::new(RuntimePolicy::default());
+        let mut stage = BehaviorStage::new(BehaviorConfig::default(), 16).with_policy(policy.clone());
+        let instance = InstanceId::new();
+        policy.replace(ProtectionFlags {
+            behavior_correlation: false,
+            ..ProtectionFlags::default()
+        });
+        assert!(stage
+            .scan(&[file_event(instance, t(0), "C:\\Users\\a\\dropper.exe")], 16)
+            .is_empty());
+        let connect = network_event(instance, t(10), "203.0.113.7");
+        assert!(
+            stage.scan(&[connect], 16).is_empty(),
+            "disabled behavior correlation must not emit alerts"
+        );
+        assert_eq!(
+            stage.metrics().observations,
+            0,
+            "disabled stage must not consume observations"
+        );
+
+        // 重新启用：新的行为链正常产出告警。
+        policy.replace(ProtectionFlags::default());
+        let fresh = InstanceId::new();
+        assert!(stage
+            .scan(&[file_event(fresh, t(20), "C:\\Users\\a\\dropper.exe")], 16)
+            .is_empty());
+        let alerts = stage.scan(&[network_event(fresh, t(25), "203.0.113.7")], 16);
+        assert_eq!(alerts.len(), 1, "behavior correlation must resume after re-enabling");
+    }
+
+    #[test]
+    fn paused_policy_suppresses_pending_and_aggregated_behavior_alerts_until_resumed() {
+        use aegirn_app_common::ProtectionFlags;
+
+        let policy = Arc::new(RuntimePolicy::default());
+        let mut stage = BehaviorStage::new(BehaviorConfig::default(), 16).with_policy(policy.clone());
+        let instance = InstanceId::new();
+        assert!(stage
+            .scan(&[file_event(instance, t(0), "C:\\Users\\a\\dropper.exe")], 16)
+            .is_empty());
+        // room=0：告警进入暂存队列而不是输出。
+        assert!(stage
+            .scan(&[network_event(instance, t(10), "203.0.113.7")], 0)
+            .is_empty());
+        assert!(stage.metrics().alerts_deferred > 0);
+
+        policy.replace(ProtectionFlags {
+            paused: true,
+            ..ProtectionFlags::default()
+        });
+        assert!(
+            stage.scan(&[], 16).is_empty(),
+            "paused stage must not emit deferred alerts"
+        );
+        assert!(
+            stage
+                .flush_due(Utc::now() + chrono::TimeDelta::hours(1))
+                .is_empty(),
+            "paused stage must not flush due aggregated alerts"
+        );
+
+        // 恢复后暂存告警补发，且状态未被清空。
+        policy.replace(ProtectionFlags::default());
+        let resumed = stage.scan(&[], 16);
+        assert_eq!(resumed.len(), 1, "deferred alert must be emitted after resuming");
     }
 }

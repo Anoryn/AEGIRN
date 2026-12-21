@@ -12,9 +12,11 @@
 //!   同时保留真实触发次数与有界证据引用（详见 `alert_aggregator` 模块文档）。
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 
 use chrono::Utc;
 use serde::Serialize;
+use aegirn_app_common::RuntimePolicy;
 use aegirn_detection::{DetectionContext, DetectorConfig};
 use aegirn_event_model::{EventType, RiskEventPayload, UnifiedEvent};
 use uuid::Uuid;
@@ -80,6 +82,8 @@ pub struct DetectionStage {
     max_alerts_per_batch: usize,
     aggregator: AlertAggregator,
     counters: DetectionCounters,
+    /// 共享运行时防护策略：暂停期间不产出任何新告警（含聚合到期输出）。
+    policy: Arc<RuntimePolicy>,
     /// 最近一次 scan 产生的截断记录；由持久化层取走并写耐久丢弃记录。
     pending_truncation: Option<TruncationNotice>,
     /// 仅测试用：向下一次 scan 注入已构造的告警（验证批量超限/Critical 跨批路径）。
@@ -112,10 +116,17 @@ impl DetectionStage {
             max_alerts_per_batch: max_alerts_per_batch.max(1),
             aggregator: AlertAggregator::new(aggregation),
             counters: DetectionCounters::default(),
+            policy: Arc::new(RuntimePolicy::default()),
             pending_truncation: None,
             #[cfg(test)]
             injected_alerts: Vec::new(),
         }
+    }
+
+    /// 注入共享运行时防护策略（仅服务装配期调用一次）。
+    pub fn with_policy(mut self, policy: Arc<RuntimePolicy>) -> Self {
+        self.policy = policy;
+        self
     }
 
     #[cfg(test)]
@@ -151,7 +162,11 @@ impl DetectionStage {
     }
 
     /// 输出所有已到期的聚合周期。调度器每个批次都应调用（保证聚合窗口准时收口）。
+    /// 暂停期间不输出：到期周期保留至恢复后再冲出口，避免暂停期仍写告警。
     pub fn flush_due(&mut self, now: chrono::DateTime<Utc>) -> Vec<UnifiedEvent> {
+        if self.policy.paused() {
+            return Vec::new();
+        }
         self.aggregator.flush_due(now)
     }
 
@@ -165,6 +180,11 @@ impl DetectionStage {
         let now = Utc::now();
         // 每次扫描重新生成本批截断记录（持久化层在 scan 后立即取走）。
         self.pending_truncation = None;
+        // 全局暂停：不评估规则、不产出新告警，也不冲出口任何聚合/暂存告警。
+        // 原始事件仍由持久化层照常处理；恢复后的下一批立即继续工作。
+        if self.policy.paused() {
+            return Vec::new();
+        }
         let limit = self.max_alerts_per_batch.min(room);
         let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
         let mut candidates: Vec<UnifiedEvent> = Vec::new();
@@ -517,5 +537,123 @@ mod tests {
         assert_eq!(notice.dropped_ordinary, 5);
         assert_eq!(kept.len(), 3, "critical alerts are never dropped");
         assert!(kept.iter().all(|alert| alert.severity == Severity::Critical));
+    }
+
+    #[test]
+    fn paused_policy_suppresses_alerts_and_resumes_after_unpause() {
+        use aegirn_app_common::ProtectionFlags;
+
+        let policy = Arc::new(RuntimePolicy::default());
+        let device = DeviceId::new();
+        let parent = InstanceId::new();
+        let t = Utc::now();
+        let mut stage =
+            DetectionStage::new(DetectorConfig::default(), 32).with_policy(policy.clone());
+        let parent_event = process_event(
+            device,
+            parent,
+            None,
+            ProcessAction::Start,
+            t,
+            "C:\\Windows\\System32\\services.exe",
+            None,
+        );
+        let child_event = process_event(
+            device,
+            InstanceId::new(),
+            Some(parent),
+            ProcessAction::Start,
+            t + TimeDelta::seconds(1),
+            "C:\\Users\\alice\\AppData\\Local\\Temp\\dropper.exe",
+            None,
+        );
+
+        policy.replace(ProtectionFlags {
+            paused: true,
+            ..ProtectionFlags::default()
+        });
+        assert!(stage.scan(&[parent_event.clone()], 64).is_empty());
+        assert!(
+            stage.scan(&[child_event.clone()], 64).is_empty(),
+            "paused detection must not emit alerts"
+        );
+        assert_eq!(
+            stage.metrics().events_scanned,
+            0,
+            "paused detection must not evaluate rules"
+        );
+
+        // 恢复后：同一对事件正常产出告警。
+        policy.replace(ProtectionFlags::default());
+        assert!(stage.scan(&[parent_event], 64).is_empty());
+        let alerts = stage.scan(&[child_event], 64);
+        assert_eq!(alerts.len(), 1, "detection must resume after unpausing");
+        assert_eq!(alerts[0].event_type, EventType::Alert);
+    }
+
+    #[test]
+    fn paused_policy_suppresses_due_aggregated_output() {
+        use aegirn_app_common::ProtectionFlags;
+
+        let policy = Arc::new(RuntimePolicy::default());
+        let device = DeviceId::new();
+        let parent = InstanceId::new();
+        let t = Utc::now();
+        // 60s 聚合窗口：首次命中只打开聚合周期，不立即输出告警。
+        let aggregation = AlertAggregationConfig {
+            high_bucket_secs: 60,
+            medium_bucket_secs: 60,
+            low_bucket_secs: 60,
+            ..AlertAggregationConfig::default()
+        };
+        let mut stage =
+            DetectionStage::with_aggregation(DetectorConfig::default(), 32, aggregation)
+                .with_policy(policy.clone());
+        let parent_event = process_event(
+            device,
+            parent,
+            None,
+            ProcessAction::Start,
+            t,
+            "C:\\Windows\\System32\\services.exe",
+            None,
+        );
+        let child_event = process_event(
+            device,
+            InstanceId::new(),
+            Some(parent),
+            ProcessAction::Start,
+            t + TimeDelta::seconds(1),
+            "C:\\Users\\alice\\AppData\\Local\\Temp\\aggregated.exe",
+            None,
+        );
+        assert!(stage.scan(&[parent_event], 64).is_empty());
+        assert!(
+            stage.scan(&[child_event], 64).is_empty(),
+            "delayed aggregation window must hold the alert open"
+        );
+        assert!(
+            stage.metrics().aggregation.active_buckets >= 1,
+            "an aggregation bucket must be open"
+        );
+
+        let due = t + TimeDelta::seconds(120);
+        policy.replace(ProtectionFlags {
+            paused: true,
+            ..ProtectionFlags::default()
+        });
+        assert!(
+            stage.flush_due(due).is_empty(),
+            "paused detection must not flush due aggregated alerts"
+        );
+        assert!(
+            stage.metrics().aggregation.active_buckets >= 1,
+            "aggregation state is retained while paused"
+        );
+
+        policy.replace(ProtectionFlags::default());
+        let flushed = stage.flush_due(due);
+        assert_eq!(flushed.len(), 1, "aggregated alert must flush after resuming");
+        assert_eq!(flushed[0].event_type, EventType::Alert);
     }
 }

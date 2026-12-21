@@ -5,7 +5,7 @@ use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use aegirn_app_api::{serve, AppState, ServerHandle};
-use aegirn_app_common::{DeviceId, AEGIRNError, AEGIRNResult};
+use aegirn_app_common::{DeviceId, RuntimePolicy, AEGIRNError, AEGIRNResult};
 use aegirn_app_core::{Module, ModuleHealth};
 use aegirn_auth::{generate_token, TokenVerifier};
 use aegirn_collector_core::{
@@ -77,6 +77,9 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     }
 
     let config = load_from_path(&config_path)?;
+    // 共享运行时防护策略：API 写策略、检测/行为阶段与 Windows 采集器共用同一实例，
+    // 使开关更新对真实防护行为立即生效（而非仅写配置文件）。
+    let protection = Arc::new(RuntimePolicy::new(config.protection));
     // 数据目录：按统一规则解析为绝对路径，并在启动前完成创建与可写性预检。
     // 任何一项失败都直接返回 E_CONFIG，不回退到当前工作目录。
     let paths: ResolvedPaths = config.resolve_storage_paths(console_mode)?;
@@ -220,7 +223,9 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     let device_id = load_or_create_device_id(&paths.data_root)?;
     info!(device_id = %device_id, "device identity resolved");
 
-    let (monitor, monitoring) = RuntimeMonitor::start(&config, &paths, database.clone()).await?;
+    let (monitor, monitoring) =
+        RuntimeMonitor::start_with_protection(&config, &paths, database.clone(), protection.clone())
+            .await?;
 
     // 本地 LLM 研判客户端：enabled=false 时不构造（UI 保持"服务未接入"）；
     // 构造/校验失败一律降级为未接入，绝不影响采集与 API 主链路。
@@ -231,7 +236,8 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
         aegirn_auth::Role::Administrator,
         Duration::from_millis(config.server.request_timeout_ms),
     )
-    .with_data_root(paths.data_root.clone());
+    .with_data_root(paths.data_root.clone())
+    .with_protection(protection.clone(), config_path.clone());
 
     if config.llm.enabled {
         match aegirn_llm::LlmClient::from_config(&config.llm) {
@@ -397,7 +403,8 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                     .excluded_paths
                     .extend(self_monitoring_exclusions(&paths));
                 let mut instance =
-                    WindowsFileCollector::new(file_config, sink, tracker);
+                    WindowsFileCollector::new(file_config, sink, tracker)
+                        .with_protection(protection.clone());
                 health.update(ModuleHealth::new("collector-file", HealthStatus::Starting))?;
                 match instance.start_with_device(device_id).await {
                     Ok(()) => {
@@ -624,7 +631,8 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                 let tracker = shared_tracker(&collector, "registry").await;
                 let mut instance =
                     WindowsRegistryCollector::new(config.registry_collector.clone(), sink)
-                        .with_tracker(tracker);
+                        .with_tracker(tracker)
+                        .with_protection(protection.clone());
                 health.update(ModuleHealth::new("collector-registry", HealthStatus::Starting))?;
                 // ETW 不可用时采集器降级为轮询并返回 Ok；只有 required=true 且 ETW 失败才返回 Err。
                 match instance.start_with_device(device_id).await {

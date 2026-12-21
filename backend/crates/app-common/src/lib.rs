@@ -7,6 +7,8 @@
 pub mod error;
 pub mod ids;
 pub mod metrics;
+pub mod protection;
 
 pub use error::{redact_error_text, AEGIRNError, AEGIRNResult, REDACTED};
 pub use ids::{CorrelationId, DeviceId, InstanceId};
+pub use protection::{ProtectionFlags, RuntimePolicy};
