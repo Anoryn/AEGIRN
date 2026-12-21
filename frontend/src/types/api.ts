@@ -691,6 +691,15 @@ export interface CorrelationUnifiedTimeline {
 // 本地 LLM 研判（/api/v1/llm/status、/api/v1/llm/analyze）
 // ---------------------------------------------------------------------------
 
+/** GET/PUT /api/v1/protection/policy 的防护策略开关（PATCH 全量语义：PUT 必须携带全部 5 个布尔字段）。 */
+export interface ProtectionPolicy {
+  paused: boolean;
+  behavior_correlation: boolean;
+  malicious_file_drop: boolean;
+  persistence_monitoring: boolean;
+  large_file_monitoring: boolean;
+}
+
 /** GET /api/v1/llm/status 的推理服务状态。 */
 export interface LlmStatus {
   enabled: boolean;

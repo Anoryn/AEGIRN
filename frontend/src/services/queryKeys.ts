@@ -61,5 +61,10 @@ export const queryKeys = {
   diagnostics: {
     all: (): QueryKey => ['diagnostics'],
     backendStatus: (): QueryKey => ['diagnostics', 'backendStatus'],
+    service: (): QueryKey => ['diagnostics', 'service'],
+  },
+  protection: {
+    all: (): QueryKey => ['protection'],
+    policy: (): QueryKey => ['protection', 'policy'],
   },
 };

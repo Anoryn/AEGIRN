@@ -26,7 +26,7 @@ const STATES: BackendState[] = ['running', 'unauthorized', 'offline'];
 const MAX_ERROR_LENGTH = 300;
 
 /** 与 http.ts 一致的最小运行时探测：不引入桌面端依赖。 */
-function isTauriRuntime(): boolean {
+export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 

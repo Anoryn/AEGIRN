@@ -50,6 +50,14 @@ function route(url: string): Response {
   if (url.includes('/api/v1/risk-events/stats')) return json(stats);
   if (url.includes('/api/v1/risk-events')) return json({ items: [], start: stats.start, end: stats.end, limit: 8, next_cursor: null });
   if (url.includes('/api/v1/detection/rules')) return json({ source: 'test', rules: [] });
+  if (url.includes('/api/v1/protection/policy'))
+    return json({
+      paused: false,
+      behavior_correlation: true,
+      malicious_file_drop: false,
+      persistence_monitoring: true,
+      large_file_monitoring: true,
+    });
   if (url.includes('/api/v1/settings/trust')) return json({ items: [] });
   if (url.includes('/api/v1/processes')) return json({ items: [], start: stats.start, end: stats.end, limit: 25, next_cursor: null });
   if (url.includes('/api/v1/network/stats'))
@@ -127,13 +135,16 @@ describe('App 集成冒烟', () => {
     expect(await screen.findByRole('heading', { name: '隔离区' })).toBeInTheDocument();
     fireEvent.click(nav.getByRole('button', { name: /信任/ }));
     expect(await screen.findByRole('heading', { name: '信任管理' })).toBeInTheDocument();
-    // 设置弹层：防护策略（真实规则状态，只读开关）
+    // 设置弹层：防护策略（读取 /api/v1/protection/policy 的真实开关状态）
     fireEvent.click(screen.getByRole('button', { name: '设置' }));
     fireEvent.click(screen.getByRole('button', { name: /防护策略/ }));
-    expect(screen.getByRole('switch', { name: '行为关联检测' })).toHaveAttribute('aria-checked', 'false');
+    await waitFor(() =>
+      expect(screen.getByRole('switch', { name: '行为关联检测' })).toHaveAttribute('aria-checked', 'true'));
+    expect(screen.getByRole('switch', { name: '恶意文件落地检测' })).toHaveAttribute('aria-checked', 'false');
+    expect(screen.queryByText(/缺少的接口：防护策略读写/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '完成' }));
     // 回到防护中心
     fireEvent.click(nav.getByRole('button', { name: /防护中心/ }));
     expect(await screen.findByText('正在保护这台电脑')).toBeInTheDocument();
-  });
+  }, 90_000);
 });

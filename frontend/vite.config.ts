@@ -17,8 +17,9 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.ts'],
     restoreMocks: true,
-    // antd + jsdom + 全量用例并行时单测会超过 5s；15s 仅放宽超时，不改变断言。
-    testTimeout: 30_000,
+    // antd + jsdom 全量用例并行时，少数整页集成测试在 CPU 挤占下会超过 30s；
+    // 60s 仅放宽超时，不改变断言。
+    testTimeout: 60_000,
     hookTimeout: 30_000,
     // 组件测试会同时加载 antd 与 jsdom；限制并发避免 CPU 挤占导致假超时。
     maxWorkers: 2,

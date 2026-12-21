@@ -22,6 +22,8 @@ import {
   decodeTrustList,
 } from './decoders';
 import { fetchBackendStatus } from './backendStatus';
+import { decodeProtectionPolicy, PROTECTION_POLICY_PATH } from './protection';
+import { fetchServiceDiagnostics } from './serviceDiagnostics';
 import { linkedEventQuery, riskEventEvidencePath } from '../features/detection/query';
 import { eventDetailPath } from '../features/events/query';
 import { rawEventDetailPath as networkRawEventPath } from '../features/network/query';
@@ -142,6 +144,28 @@ export function useBackendStatusQuery(enabled: boolean) {
     enabled,
     staleTime: 10_000,
     retry: false,
+  });
+}
+
+/**
+ * 桌面端服务诊断（服务状态 / 8787 端口 / 360·火绒冲突）。
+ * 与 useBackendStatusQuery 同语义：非 Tauri 或 IPC 失败返回降级结果，不触发重试风暴。
+ */
+export function useServiceDiagnosticsQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.diagnostics.service(),
+    queryFn: fetchServiceDiagnostics,
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
+/** 防护策略读取：15s 轮询便于托盘暂停/恢复后同步；失败后停止轮询等待手动重试。 */
+export function useProtectionPolicyQuery(enabled = true) {
+  return useApiQuery(queryKeys.protection.policy(), PROTECTION_POLICY_PATH, decodeProtectionPolicy, {
+    refetchInterval: 15_000,
+    enabled,
   });
 }
 

@@ -164,6 +164,37 @@ export async function apiPost<T>(path: string, body: unknown, signal?: AbortSign
   return payload as T;
 }
 
+/** 通用 PUT：JSON 请求体 + Bearer 令牌，响应同样走 ApiError 归一化。 */
+export async function apiPut<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const token = await resolveToken();
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const response = await throttledFetch(`${API_BASE}${path}`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify(body ?? {}),
+    signal,
+  });
+  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      typeof payload.code === 'string' ? payload.code : 'E_HTTP',
+      typeof payload.message === 'string' ? payload.message : `HTTP ${response.status}`,
+      requestIdOf(response),
+    );
+  }
+
+  return payload as T;
+}
+
 /** 通用 DELETE：查询串由调用方构造，响应仍走 ApiError 归一化。 */
 export async function apiDelete<T>(path: string): Promise<T> {
   const token = await resolveToken();

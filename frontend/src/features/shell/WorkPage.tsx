@@ -157,7 +157,10 @@ export default function WorkPage({ view, kind, onKind, focus, reviews, onInvesti
       });
   }, [isAlert, kind, search, riskQuery.data, eventsQuery.data, reviews.value, ruleName]);
 
-  const focused = rows.find((row) => row.key === focusKey) ?? rows[0] ?? null;
+  // 托盘告警事件只携带 event_id，允许按原始事件 ID 回退匹配对应告警行。
+  const focused = rows.find(
+    (row) => row.key === focusKey || (focusKey !== null && row.risk?.event_id === focusKey),
+  ) ?? rows[0] ?? null;
 
   // 选中项详情：提醒 → 风险详情+关联；活动 → 原始事件详情。
   const riskRow = focused?.risk ?? null;

@@ -12,8 +12,10 @@ import ThreatBoardPage from '../features/threatboard/ThreatBoardPage';
 import SmartSecurity from '../features/smart/SmartSecurity';
 import type { CapacityMetrics, RiskEventSummary } from '../types/api';
 import { decodeTheme, ProductTheme, useLocalPreference } from './presentation';
-import { useDetectionRulesQuery, useHealthQuery, useMonitoringMetricsQuery, useRiskEventListQuery } from '../services/queries';
+import { useHealthQuery, useMonitoringMetricsQuery, useRiskEventListQuery } from '../services/queries';
 import BackendStatusAlert from '../features/diagnostics/BackendStatusAlert';
+import ServiceHealthChecks from '../features/diagnostics/ServiceHealthChecks';
+import ProtectModal from '../features/settings/ProtectModal';
 import { useRuntimeStore } from '../store/runtimeStore';
 import { formatBytes, formatPercent, formatRate } from '../lib/format';
 
@@ -139,6 +141,45 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  // 桌面端托盘通知点击：切换到「安全提醒」并聚焦对应告警（仅 Tauri 运行时）。
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<{ event_id?: unknown }>('aegirn://open-alert', (event) => {
+          const eventId = event?.payload?.event_id;
+          if (typeof eventId !== 'string' || !eventId.trim()) return;
+          setView(1);
+          setKind(-1);
+          setFocus(eventId);
+        }),
+      )
+      .then((stop) => {
+        if (disposed) {
+          try {
+            stop();
+          } catch {
+            /* ignore */
+          }
+        } else {
+          unlisten = stop;
+        }
+      })
+      .catch(() => {
+        /* 非桌面端或事件接口不可用时忽略 */
+      });
+    return () => {
+      disposed = true;
+      try {
+        unlisten?.();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, []);
+
   const healthData = health.data ?? null;
   const serviceLabel = health.isPending ? '正在检查服务'
     : health.error ? '服务离线'
@@ -191,6 +232,7 @@ export default function App() {
           </div>
         </header>
         <main id="main-content">
+          {online === false && <BackendStatusAlert />}
           {view === 0 && (
             <HomePage
               reviews={reviews.value}
@@ -248,7 +290,7 @@ export default function App() {
         <AegirnModal title="设置" onClose={() => setModal(null)}>
           <button type="button" className="menuBtn" onClick={() => setModal('protect')}>
             <Icon name="tune" size={20} color="#c1fa71" />
-            <span className="grow">防护策略<small>检测与采集运行状态（切换接口未提供）</small></span>
+            <span className="grow">防护策略<small>检测与采集防护开关</small></span>
             <Icon name="right" size={16} color="#939aa4" />
           </button>
           <button type="button" className="menuBtn" onClick={() => setModal('health')}>
@@ -291,6 +333,7 @@ export default function App() {
           {kv('本地 API', '127.0.0.1:8787 · 令牌鉴权')}
           {kv('资源占用', 'CPU / 内存：接口未提供')}
           <p>缺少的接口：主机名与进程资源占用查询。</p>
+          <ServiceHealthChecks />
           <div className="actions">
             <Btn variant="lime" icon="check" onClick={() => setModal(null)}>完成</Btn>
           </div>
@@ -326,61 +369,7 @@ export default function App() {
         </AegirnModal>
       )}
 
-      {online === false && <BackendStatusAlert />}
       <NoticeBar />
     </ProductTheme>
-  );
-}
-
-/** 防护策略弹层：四类防护的真实运行状态（检测规则启用状态 + 采集器健康）；后端未提供开关接口，因此为只读展示。 */
-function ProtectModal({ onClose }: { onClose: () => void }) {
-  const notice = useNotice((s) => s.show);
-  const health = useHealthQuery(60_000);
-  const rulesQuery = useDetectionRulesQuery();
-  const rules = rulesQuery.data ?? [];
-  const enabledOf = (prefix: string) => {
-    const matched = rules.filter((rule) => rule.id.startsWith(prefix));
-    if (matched.length === 0) return null;
-    return matched.every((rule) => rule.enabled);
-  };
-  const collector = health.data?.modules.find((module) => module.name === 'collector-windows');
-  const rows = [
-    {
-      icon: 'pulse', label: '行为关联检测', desc: '关联进程、文件与网络证据，合并重复告警',
-      on: rules.length === 0 ? null : rules.some((rule) => rule.enabled),
-    },
-    { icon: 'file', label: '恶意文件落地检测', desc: '异步 SHA-256 本地黑名单核验', on: enabledOf('detect.malicious_file_drop') ?? enabledOf('detect.suspicious_file_drop') },
-    { icon: 'layers', label: '持久化监测', desc: '注册表 Run / RunOnce、启动目录、计划任务', on: enabledOf('detect.persistence') },
-    {
-      icon: 'net', label: '大文件写入与外发监测', desc: '聚合进程写入与外发流量，达到阈值时提醒',
-      on: collector ? collector.status === 'healthy' : null,
-    },
-  ];
-  return (
-    <AegirnModal title="防护策略" onClose={onClose}>
-      {rows.map((row) => (
-        <div className="wide" key={row.label}>
-          <Icon name={row.icon} size={20} color={row.on === false ? '#848890' : '#c1fa71'} />
-          <div className="grow">
-            <h3>{row.label}</h3>
-            <p>{row.desc}{row.on === null ? ' · 状态未知' : ''}</p>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-label={row.label}
-            aria-checked={row.on === true}
-            aria-disabled="true"
-            className={`switch${row.on === true ? ' on' : ''}`}
-            title="后端未提供策略切换接口，当前为只读状态"
-            onClick={() => notice('缺少策略切换接口：该开关由服务端配置管理')}
-          />
-        </div>
-      ))}
-      <p>缺少的接口：防护策略读写（GET /api/v1/detection/rules 仅返回规则元数据，无启用状态切换）。</p>
-      <div className="actions">
-        <Btn variant="lime" icon="check" onClick={onClose}>完成</Btn>
-      </div>
-    </AegirnModal>
   );
 }

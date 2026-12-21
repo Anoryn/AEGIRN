@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useBackendStatusQuery } from '../../services/queries';
 import type { BackendState } from '../../services/backendStatus';
 import { useRuntimeStore } from '../../store/runtimeStore';
+import ServiceHealthChecks from './ServiceHealthChecks';
 
 const STATE_META: Record<BackendState, { label: string; color: string }> = {
   running: { label: '运行中', color: 'green' },
@@ -67,13 +68,14 @@ export default function BackendStatusAlert() {
         icon={<DisconnectOutlined />}
         message="本机服务离线"
         description={
-          <Space direction="vertical" size={4}>
+          <Space direction="vertical" size={8} style={{ width: '100%' }}>
             <Typography.Text>
               {diagnostics?.reason ?? '桌面端诊断不可用。'}
             </Typography.Text>
             <Typography.Text type="secondary">
               请确认 Windows 服务 AegirnService 已启动（管理员执行 net start AegirnService），并检查 API 令牌配置。
             </Typography.Text>
+            <ServiceHealthChecks />
           </Space>
         }
         action={retry}
@@ -112,24 +114,27 @@ export default function BackendStatusAlert() {
           </Space>
         }
         description={
-          <Descriptions size="small" column={1} bordered data-testid="backend-status-detail">
-            <Descriptions.Item label="state">
-              <Typography.Text code>{status.state}</Typography.Text>
-            </Descriptions.Item>
-            <Descriptions.Item label="端口">
-              <Typography.Text code>127.0.0.1:{status.port}</Typography.Text>
-            </Descriptions.Item>
-            <Descriptions.Item label="last_error">
-              {status.last_error ?? <Typography.Text type="secondary">无</Typography.Text>}
-            </Descriptions.Item>
-            <Descriptions.Item label="exit_code">
-              {status.exit_code === null ? (
-                <Typography.Text type="secondary">未知（桌面端不托管服务进程）</Typography.Text>
-              ) : (
-                <Typography.Text code>{status.exit_code}</Typography.Text>
-              )}
-            </Descriptions.Item>
-          </Descriptions>
+          <Space direction="vertical" size={8} style={{ width: '100%' }}>
+            <Descriptions size="small" column={1} bordered data-testid="backend-status-detail">
+              <Descriptions.Item label="state">
+                <Typography.Text code>{status.state}</Typography.Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="端口">
+                <Typography.Text code>127.0.0.1:{status.port}</Typography.Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="last_error">
+                {status.last_error ?? <Typography.Text type="secondary">无</Typography.Text>}
+              </Descriptions.Item>
+              <Descriptions.Item label="exit_code">
+                {status.exit_code === null ? (
+                  <Typography.Text type="secondary">未知（桌面端不托管服务进程）</Typography.Text>
+                ) : (
+                  <Typography.Text code>{status.exit_code}</Typography.Text>
+                )}
+              </Descriptions.Item>
+            </Descriptions>
+            <ServiceHealthChecks />
+          </Space>
         }
         action={retry}
         style={{ marginBottom: 16 }}
