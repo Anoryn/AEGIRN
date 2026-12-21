@@ -6,9 +6,10 @@
     "token_env": "AEGIRN_API_TOKEN"
   },
   "database": {
+    "backend": "sqlite",
+    "migrate_on_start": true,
     "sqlite_path": "var/aegirn.db",
-    "busy_timeout_ms": 5000,
-    "migrate_on_start": true
+    "busy_timeout_ms": 5000
   },
   "collection": {
     "queue_capacity": 100000,
@@ -49,7 +50,6 @@
     "path_cache_ttl_sec": 300,
     "resolve_process_instance": true,
     "shutdown_timeout_ms": 5000,
-    "persist_open_summary_only": true,
     "excluded_paths": [
       "c:\\windows\\system32\\",
       "c:\\windows\\syswow64\\",
@@ -68,7 +68,8 @@
       "\\program files\\windowsapps\\",
       "c:\\programdata\\microsoft\\windows defender\\",
       "\\$recycle.bin\\"
-    ]
+    ],
+    "persist_open_summary_only": true
   },
   "network_collector": {
     "enabled": true,
@@ -139,7 +140,6 @@
   "maintenance": {
     "enabled": true,
     "interval_sec": 300,
-    "capacity_interval_sec": 30,
     "delete_batch_size": 500,
     "max_batches_per_cycle": 200,
     "event_retention_days": 1,
@@ -151,7 +151,17 @@
     "log_max_total_bytes": 52428800,
     "db_capacity_bytes": 2147483648,
     "db_warning_pct": 80,
-    "max_consecutive_failures": 3
+    "max_consecutive_failures": 3,
+    "disk_free_floor_bytes": 5368709120,
+    "binlog_budget_bytes": 12884901888,
+    "binlog_protect_bytes": 0,
+    "cleanup_time_budget_ms": 120000,
+    "capacity_interval_sec": 30,
+    "db_pressure_pct": 85,
+    "db_strict_pct": 95,
+    "db_critical_reserve_pct": 5,
+    "auto_cleanup_on_pressure": false,
+    "suppress_low_value_on_pressure": false
   },
   "llm": {
     "enabled": true,
@@ -163,5 +173,12 @@
     "num_ctx": 8192,
     "model_path": null,
     "model_sha256": null
+  },
+  "protection": {
+    "paused": false,
+    "behavior_correlation": true,
+    "malicious_file_drop": true,
+    "persistence_monitoring": true,
+    "large_file_monitoring": true
   }
 }
