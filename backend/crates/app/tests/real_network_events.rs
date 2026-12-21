@@ -42,6 +42,34 @@ fn recorded_port_matches(recorded: u16, expected: u16) -> bool {
     recorded == expected || recorded == expected.rotate_left(8)
 }
 
+/// 校验 `payload.collector.conn_id` 是真实连接标识。
+///
+/// 当前实现下该字段优先为稳定连接 ID，格式为 `<epoch:x>-<connid>[-<generation>]`
+/// （见 `network_collector.rs::stable_conn_id`，如 `18f331ae9bc3a4d8-0`）；
+/// 未进入连接归并表时回退为内核 connid 的十进制字符串。两种形态都接受，
+/// 但都必须是真实数值构成，排除空串/占位符/伪造文本。
+fn is_real_conn_id(id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    // 回退形态：纯十进制内核 connid。
+    if id.parse::<u64>().is_ok() {
+        return true;
+    }
+    // 稳定形态：<epoch 十六进制>-<connid 十进制>[-<generation 十进制>]。
+    let parts: Vec<&str> = id.split('-').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return false;
+    }
+    if u64::from_str_radix(parts[0], 16).is_err() || parts[1].parse::<u64>().is_err() {
+        return false;
+    }
+    parts
+        .get(2)
+        .map(|g| g.parse::<u32>().is_ok())
+        .unwrap_or(true)
+}
+
 /// 建立三次**共享同一五元组**的本机 TCP 回环连接，返回（监听端口, 固定源端口）。
 ///
 /// 前两轮用 `SO_LINGER=0`（RST）关闭，避免 TIME_WAIT 让同一四元组无法复用；
@@ -392,13 +420,14 @@ async fn real_network_connections_reach_wal_sqlite_with_distinct_event_ids() {
         assert_eq!(row.payload.pid, Some(pid), "PID 必须是真实发起进程: {row:?}");
     }
 
-    // connid 必须被采集并落到载荷元数据里（本机回环实测 connid=0，也是真实值）。
+    // connid 必须被采集并落到载荷元数据里。该字段现为稳定连接 ID
+    // （`<epoch:x>-<connid>[-<generation>]`），未归并时回退为内核 connid 十进制串。
     let collector_meta = closed[0].payload.collector.as_ref().expect("采集器元数据");
     assert_eq!(collector_meta.provider, "Microsoft-Windows-Kernel-Network");
     let conn_id = collector_meta.conn_id.as_deref().expect("connid 必须存在");
     assert!(
-        conn_id.parse::<u64>().is_ok(),
-        "connid 必须是真实数值: {conn_id}"
+        is_real_conn_id(conn_id),
+        "connid 必须是真实连接标识（稳定 ID 或内核 connid）: {conn_id}"
     );
 
     // 关闭 SEND/RECV 时不得声称知道连接字节数，必须显式标记缺失。
@@ -719,9 +748,9 @@ async fn real_network_connect_events_are_decoded_when_send_recv_enabled() {
         );
         assert!(
             payload.collector.as_ref().is_some_and(|meta| {
-                meta.conn_id.as_deref().is_some_and(|id| id.parse::<u64>().is_ok())
+                meta.conn_id.as_deref().is_some_and(is_real_conn_id)
             }),
-            "connid 必须真实存在: {payload:?}"
+            "connid 必须是真实连接标识（稳定 ID 或内核 connid）: {payload:?}"
         );
     }
     eprintln!(
