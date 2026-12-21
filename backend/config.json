@@ -144,7 +144,7 @@
     "max_batches_per_cycle": 200,
     "event_retention_days": 1,
     "event_retention_hours": 1,
-    "protected_retention_days": 1,
+    "protected_retention_days": 90,
     "process_retention_days": 1,
     "stat_retention_days": 1,
     "log_retention_days": 1,

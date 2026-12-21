@@ -686,7 +686,13 @@ pub struct CycleReport {
     pub evidence_index_complete: bool,
     /// 对账发现的证据不一致/历史缺失条目总数（0 表示未发现）。
     pub evidence_integrity_issues: u64,
-    /// 因证据对账发现结构性不一致而阻止了本轮危险删除（事件/证据 GC）。
+    /// 本轮对账发现的非 legacy 缺失源事件（不同 evidence_id 数）。
+    pub missing_source_events: u64,
+    /// 本轮对账发现的告警版本/内容哈希不一致条数。
+    pub alert_version_mismatches: u64,
+    /// 本轮对账发现的载荷引用与引用束不一致条数。
+    pub alert_payload_ref_mismatches: u64,
+    /// 因引用保护所依赖的结构性不一致而阻止了本轮危险删除（事件/证据 GC）。
     pub evidence_deletes_blocked: bool,
     pub errors: Vec<String>,
 }
@@ -854,6 +860,9 @@ async fn run_cycle_inner(
         .await
         {
             Ok(integrity) => {
+                report.missing_source_events = integrity.missing_source_events;
+                report.alert_version_mismatches = integrity.alert_version_mismatches;
+                report.alert_payload_ref_mismatches = integrity.alert_payload_ref_mismatches;
                 report.evidence_integrity_issues = integrity.corrupt_bundles
                     + integrity.dangling_ref_pins
                     + integrity.orphan_index_map
@@ -2249,9 +2258,10 @@ mod tests {
         db.close().await;
     }
 
-    /// 源事件缺失属于结构性异常：阻止 Retention 删除与证据 GC。
+    /// 存在“源事件缺失”这一无关缺口时：未被引用的普通事件仍可被清理，
+    /// 缺失源事件的告警本身保留；不再全局停删。
     #[tokio::test]
-    async fn retention_blocks_deletion_when_referenced_source_event_is_missing() {
+    async fn unreferenced_ordinary_deleted_when_unrelated_missing_source_gap_exists() {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::test_support::connect_sqlite(&dir.path().join("missing-source.db")).await;
         let old = Utc::now() - TimeDelta::hours(48);
@@ -2265,6 +2275,7 @@ mod tests {
             "rule_version": "1.0.0",
             "source_event_ids": [uuid::Uuid::new_v4().to_string()]
         });
+        let alert_id = alert.event_id.to_string();
         crate::BatchWriter::new(Default::default())
             .unwrap()
             .write_batch(&db, &[ordinary, alert])
@@ -2277,15 +2288,86 @@ mod tests {
             ..Default::default()
         };
         let report = run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
-        assert!(report.evidence_deletes_blocked);
-        assert!(report.errors.iter().any(|error| error.contains("missing_source_events=1")), "{:?}", report.errors);
-        assert_eq!(report.ordinary_events_deleted, 0);
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+        assert!(!report.evidence_deletes_blocked, "数据缺口不应全局阻断: {:?}", report.errors);
+        assert_eq!(report.missing_source_events, 1, "缺口仍需如实报告");
+        assert!(!report.errors.iter().any(|error| error.contains("blocked deletions")), "{:?}", report.errors);
+        assert_eq!(report.ordinary_events_deleted, 1, "未被引用的普通事件应被删除");
+        let pool = db.sqlite_pool().unwrap();
+        let ordinary_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
             .bind(&ordinary_id)
-            .fetch_one(db.sqlite_pool().unwrap())
+            .fetch_one(pool)
             .await
             .unwrap();
-        assert_eq!(count, 1, "ordinary deletion must be blocked while source evidence is missing");
+        assert_eq!(ordinary_count, 0, "unreferenced ordinary event must be deleted");
+        let alert_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(&alert_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(alert_count, 1, "alert itself must be kept (90-day protected retention)");
+        db.close().await;
+    }
+
+    /// 存在无关缺口时，被存续告警引用的证据事件仍按引用保留，未被引用的普通事件可删除。
+    #[tokio::test]
+    async fn referenced_evidence_retained_while_unreferenced_ordinary_deleted_with_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("referenced-keep.db")).await;
+        let old = Utc::now() - TimeDelta::hours(48);
+        let mut evidence = mk(EventType::File, Severity::Low);
+        evidence.event_time = old;
+        let evidence_id = evidence.event_id.to_string();
+        let mut unreferenced = mk(EventType::File, Severity::Low);
+        unreferenced.event_time = old;
+        let unreferenced_id = unreferenced.event_id.to_string();
+        let mut alert = mk(EventType::Alert, Severity::High);
+        alert.event_time = old;
+        alert.payload = serde_json::json!({
+            "rule_id": "keep-ref",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence_id]
+        });
+        let alert_id = alert.event_id.to_string();
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[evidence, unreferenced, alert])
+            .await
+            .unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        // 人为制造无关缺口：版本状态不一致（非结构性）。
+        sqlx::query("UPDATE alert_version_state SET accepted_version = 7 WHERE alert_id = ?")
+            .bind(&alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            event_retention_days: 1,
+            ..Default::default()
+        };
+        let report = run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
+        assert!(!report.evidence_deletes_blocked, "{:?}", report.errors);
+        assert_eq!(report.alert_version_mismatches, 1, "无关缺口需如实报告");
+        assert_eq!(report.ordinary_events_deleted, 1, "仅未被引用的普通事件被删除");
+        let evidence_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(&evidence_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(evidence_count, 1, "referenced evidence must be retained");
+        let unreferenced_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(&unreferenced_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(unreferenced_count, 0, "unreferenced ordinary event must be deleted");
+        let alert_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(&alert_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(alert_count, 1, "live alert must be retained");
         db.close().await;
     }
 

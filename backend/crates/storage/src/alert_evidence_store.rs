@@ -406,8 +406,9 @@ pub async fn gc_unreferenced_pins(
 /// 证据字典/引用/反向索引/状态/分配器的对账报告。
 ///
 /// 只读检查，不做任何静默修正或删除；调用方（Retention/运维）据 `blocks_deletion()`
-/// 决定是否暂停危险删除。有界扫描截断时未扫描部分无法证明引用完整，
-/// `blocks_deletion()` 同样返回 true。
+/// 决定是否暂停危险删除。只有“引用保护所依赖的结构本身损坏”才全局阻断；
+/// 源事件缺失、版本/载荷引用不一致等数据缺口只如实报告，普通事件按引用逐条保留
+/// （`delete_one_batch` 的 SQL 谓词保护被告警引用的证据），不再因无关缺口停删全部。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct EvidenceReconcileReport {
     pub map_rows: u64,
@@ -465,21 +466,31 @@ pub struct EvidenceReconcileReport {
 }
 
 impl EvidenceReconcileReport {
-    /// 是否存在结构性不一致：此时必须阻止证据/事件清理与 GC，
-    /// 而不是静默修正或继续删除。
-    ///
-    /// 有界扫描被截断（`scan_truncated` / `alert_scan_truncated`）时，无法证明
-    /// 未扫描部分没有遗漏告警证据引用，同样必须阻断删除，避免误删证据引用。
+    /// 是否存在**结构性不一致**：引用保护所依赖的字典/引用束/反向索引/分配器结构
+    /// 本身损坏时，必须全局阻止删除以免按引用保护失效；其余数据缺口（源事件缺失、
+    /// 版本/哈希不一致、载荷引用缺失、扫描截断等）只影响报告与 legacy 归属，
+    /// 不再全局阻断——清理路径由 `delete_one_batch` 的 SQL 谓词按引用逐条保留。
     pub fn blocks_deletion(&self) -> bool {
-        self.scan_truncated
-            || self.alert_scan_truncated
-            || self.corrupt_bundles > 0
+        self.corrupt_bundles > 0
             || self.dangling_ref_pins > 0
             || self.orphan_index_map > 0
             || self.orphan_index_alert > 0
             || self.index_not_in_bundle > 0
             || self.missing_reverse_index > 0
             || self.bundle_without_alert > 0
+            || self.allocator_missing > 0
+            || self.allocator_below_used > 0
+    }
+
+    /// 是否存在任何需要人工关注的发现（含不阻断删除的数据缺口与历史缺失登记）。
+    pub fn has_findings(&self) -> bool {
+        self.blocks_deletion()
+            || self.scan_truncated
+            || self.alert_scan_truncated
+            || self.missing_pin_states > 0
+            || self.orphan_pin_states > 0
+            || self.state_count_mismatches > 0
+            || self.unrecoverable_missing > 0
             || self.missing_source_events > 0
             || self.alert_missing_version_state > 0
             || self.version_state_without_alert > 0
@@ -488,19 +499,6 @@ impl EvidenceReconcileReport {
             || self.bundle_alert_time_mismatches > 0
             || self.alerts_missing_evidence_bundle > 0
             || self.alert_payload_ref_mismatches > 0
-            || self.allocator_missing > 0
-            || self.allocator_below_used > 0
-    }
-
-    /// 是否存在任何需要人工关注的发现（含可重算的计数不一致与历史缺失登记）。
-    pub fn has_findings(&self) -> bool {
-        self.blocks_deletion()
-            || self.missing_pin_states > 0
-            || self.orphan_pin_states > 0
-            || self.state_count_mismatches > 0
-            || self.unrecoverable_missing > 0
-            || self.scan_truncated
-            || self.alert_scan_truncated
     }
 }
 
@@ -790,19 +788,31 @@ mod tests {
     use chrono::Utc;
 
     #[test]
-    fn bounded_scan_truncation_blocks_deletion() {
+    fn bounded_scan_truncation_is_reported_but_not_global_block() {
         assert!(
             !EvidenceReconcileReport::default().blocks_deletion(),
             "默认报告不阻断删除"
         );
 
+        // 扫描截断只是“对账范围不完整”的报告项；按引用保护由 DELETE SQL 独立保证，
+        // 不再因此全局停删普通事件。
         let mut report = EvidenceReconcileReport::default();
         report.scan_truncated = true;
-        assert!(report.blocks_deletion(), "引用束扫描截断必须阻断删除");
+        assert!(!report.blocks_deletion(), "引用束扫描截断不全局阻断");
+        assert!(report.has_findings(), "截断仍需人工关注");
 
         let mut report = EvidenceReconcileReport::default();
         report.alert_scan_truncated = true;
-        assert!(report.blocks_deletion(), "告警快照扫描截断必须阻断删除");
+        assert!(!report.blocks_deletion(), "告警快照扫描截断不全局阻断");
+        assert!(report.has_findings());
+
+        // 结构性损坏仍阻断全局删除。
+        let mut report = EvidenceReconcileReport::default();
+        report.corrupt_bundles = 1;
+        assert!(report.blocks_deletion());
+        let mut report = EvidenceReconcileReport::default();
+        report.missing_reverse_index = 1;
+        assert!(report.blocks_deletion());
     }
 
     #[tokio::test]
@@ -1288,7 +1298,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_detects_missing_source_events_and_blocks_deletion() {
+    async fn reconcile_detects_missing_source_events_without_global_block() {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::test_support::connect_sqlite(&dir.path().join("missing-source.db")).await;
         let writer = crate::BatchWriter::new(Default::default()).unwrap();
@@ -1300,7 +1310,10 @@ mod tests {
 
         let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
         assert_eq!(report.missing_source_events, 1, "missing source event must be detected: {report:?}");
-        assert!(report.blocks_deletion(), "missing referenced source event must block deletion");
+        assert!(
+            !report.blocks_deletion(),
+            "源事件缺失是数据缺口，不再全局阻断普通事件清理（按引用保留仍生效）"
+        );
         assert!(report.has_findings());
         db.close().await;
     }
@@ -1329,7 +1342,8 @@ mod tests {
             .unwrap();
         let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
         assert_eq!(report.alert_version_mismatches, 1, "{report:?}");
-        assert!(report.blocks_deletion());
+        assert!(!report.blocks_deletion(), "版本哈希不一致不全局阻断普通事件清理");
+        assert!(report.has_findings());
 
         // 恢复版本后，对存活告警写入墓碑也必须被判为结构性异常。
         sqlx::query("UPDATE alert_version_state SET accepted_version = 1000000 WHERE alert_id = ?")
@@ -1340,7 +1354,8 @@ mod tests {
         crate::alert_version::tombstone_alert(&db, &alert_id).await.unwrap();
         let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
         assert_eq!(report.tombstone_with_live_alert, 1, "{report:?}");
-        assert!(report.blocks_deletion());
+        assert!(!report.blocks_deletion(), "墓碑异常作为数据缺口报告，不全局阻断");
+        assert!(report.has_findings());
         db.close().await;
     }
 
@@ -1365,6 +1380,7 @@ mod tests {
             .unwrap();
         let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
         assert_eq!(report.alert_payload_ref_mismatches, 1, "{report:?}");
+        // 清空引用束但反向索引仍在 → 属于结构性不一致（index_not_in_bundle），仍阻断。
         assert!(report.blocks_deletion());
 
         // 引用束整行缺失：告警载荷有引用但无证据快照。
@@ -1375,7 +1391,9 @@ mod tests {
             .unwrap();
         let report = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
         assert_eq!(report.alerts_missing_evidence_bundle, 1, "{report:?}");
-        assert!(report.blocks_deletion());
+        // 外键级联删除了反向索引，只剩“缺引用束”数据缺口 → 报告但不全局阻断。
+        assert!(!report.blocks_deletion());
+        assert!(report.has_findings());
         db.close().await;
     }
 
