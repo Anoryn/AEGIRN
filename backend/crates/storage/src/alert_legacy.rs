@@ -34,7 +34,9 @@ pub struct LegacyMarkReport {
 ///
 /// 仅写入独立 legacy 表；不会修改或删除任何告警/证据/引用。
 pub async fn classify_legacy_orphans(pool: &SqlitePool) -> Result<LegacyMarkReport, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    // 读后需要写入 legacy 表：必须用 BEGIN IMMEDIATE 预先取得写锁，
+    // 否则并发写入提交后升级事务会立即 SQLITE_BUSY_SNAPSHOT（code 517）。
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
     // 源事件已不存在的字典条目（pin_id）。LEFT JOIN 命中 security_event 主键索引。
     let missing_pin_rows: Vec<i64> = sqlx::query_scalar(

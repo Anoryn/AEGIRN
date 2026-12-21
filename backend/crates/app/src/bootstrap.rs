@@ -234,6 +234,23 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                 "alert version content_hash repair failed; will retry next startup"
             ),
         }
+        // 启动停写窗口内先做一次历史孤儿 legacy 分类（幂等；Retention 周期也会再兜底）。
+        match aegirn_storage::alert_legacy::classify_legacy_orphans(pool).await {
+            Ok(mark) => {
+                if mark.newly_marked > 0 || mark.total_legacy > 0 {
+                    info!(
+                        newly_marked = mark.newly_marked,
+                        total_legacy = mark.total_legacy,
+                        orphans_detected = mark.orphans_detected,
+                        "historical orphan alerts legacy classification finished"
+                    );
+                }
+            }
+            Err(error) => warn!(
+                %error,
+                "startup legacy classification failed; retention cycle will retry"
+            ),
+        }
     }
     let database = Some(db);
 

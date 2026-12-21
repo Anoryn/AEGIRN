@@ -1452,15 +1452,35 @@ async fn delete_batches(
         let batch_limit = params
             .delete_batch_size
             .min((*row_budget).min(u64::from(u32::MAX)) as u32);
-        let deleted = delete_one_batch(
-            db,
-            table,
-            filter_sql,
-            cutoff,
-            batch_limit,
-            exemptions,
-        )
-        .await?;
+        // 单批在写入高峰下可能短时遇到 SQLITE_BUSY（(code: 5) database is locked）：
+        // 仅对锁冲突做有界退避重试（最多 4 次），其它错误立即返回。
+        let mut deleted_opt = None;
+        let mut last_busy: Option<String> = None;
+        for attempt in 0..4u64 {
+            match delete_one_batch(db, table, filter_sql, cutoff, batch_limit, exemptions).await {
+                Ok(deleted) => {
+                    deleted_opt = Some(deleted);
+                    break;
+                }
+                Err(error)
+                    if attempt < 3
+                        && (error.contains("database is locked")
+                            || error.contains("code: 5")
+                            || error.contains("SQLITE_BUSY")) =>
+                {
+                    last_busy = Some(error);
+                    tokio::time::sleep(Duration::from_millis(150 * (attempt + 1))).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let deleted = match deleted_opt {
+            Some(deleted) => deleted,
+            None => {
+                return Err(last_busy
+                    .unwrap_or_else(|| "delete batch failed after lock retries".to_string()))
+            }
+        };
         total += deleted;
         *row_budget = row_budget.saturating_sub(deleted);
         if deleted < u64::from(batch_limit) {
@@ -1522,9 +1542,16 @@ async fn delete_one_batch(
                WHERE evidence_id = security_event.event_id)",
         );
     }
-    if !exemptions.is_empty() {
-        let placeholders = vec!["?"; exemptions.len()].join(",");
-        filters.push_str(&format!(" AND event_id NOT IN ({placeholders})"));
+    // 内存固定集合的豁免列表可能有数千条：用单个 JSON 参数 + json_each 子查询，
+    // 避免拼接数千个 `?` 占位符导致每条 DELETE 的 SQL 规划/比对都极慢。
+    let exemptions_json: Option<String> = if exemptions.is_empty() {
+        None
+    } else {
+        let ids: Vec<String> = exemptions.iter().map(Uuid::to_string).collect();
+        Some(serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string()))
+    };
+    if exemptions_json.is_some() {
+        filters.push_str(" AND event_id NOT IN (SELECT value FROM json_each(?))");
     }
 
     let mut tx = pool
@@ -1542,8 +1569,8 @@ async fn delete_one_batch(
         let mut victims = sqlx::query_as::<_, (String, String, serde_json::Value)>(&victim_sql)
             .bind(cutoff)
             .bind(&safety_cutoff);
-        for id in exemptions {
-            victims = victims.bind(id.to_string());
+        if let Some(json) = exemptions_json.as_deref() {
+            victims = victims.bind(json);
         }
         let victims = victims
             .bind(i64::from(limit))
@@ -1569,8 +1596,8 @@ async fn delete_one_batch(
     if table == "security_event" {
         query = query.bind(&safety_cutoff);
     }
-    for id in exemptions {
-        query = query.bind(id.to_string());
+    if let Some(json) = exemptions_json.as_deref() {
+        query = query.bind(json);
     }
     let result = query
         .bind(i64::from(limit))
