@@ -133,8 +133,8 @@ function waitForQuerySlot(delay: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** 通用 POST：JSON 请求体 + Bearer 令牌，响应同样走 ApiError 归一化。 */
-export async function apiPost<T>(path: string, body: unknown): Promise<T> {
+/** 通用 POST：JSON 请求体 + Bearer 令牌，响应同样走 ApiError 归一化。signal 可选，用于中止长耗时分析。 */
+export async function apiPost<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const token = await resolveToken();
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -148,6 +148,7 @@ export async function apiPost<T>(path: string, body: unknown): Promise<T> {
     method: 'POST',
     headers,
     body: JSON.stringify(body ?? {}),
+    signal,
   });
   const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
 

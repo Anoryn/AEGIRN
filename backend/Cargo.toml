@@ -18,6 +18,7 @@ members = [
     "crates/plugin-runtime",
     "crates/audit",
     "crates/diagnostics",
+    "crates/llm",
 ]
 
 [workspace.package]
@@ -46,6 +47,7 @@ aegirn-storage = { path = "crates/storage" }
 aegirn-plugin-runtime = { path = "crates/plugin-runtime" }
 aegirn-audit = { path = "crates/audit" }
 aegirn-diagnostics = { path = "crates/diagnostics" }
+aegirn-llm = { path = "crates/llm" }
 
 # 外部依赖
 tokio = { version = "1", features = ["full"] }

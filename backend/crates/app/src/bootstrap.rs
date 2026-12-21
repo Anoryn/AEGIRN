@@ -221,6 +221,9 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     info!(device_id = %device_id, "device identity resolved");
 
     let (monitor, monitoring) = RuntimeMonitor::start(&config, &paths, database.clone()).await?;
+
+    // 本地 LLM 研判客户端：enabled=false 时不构造（UI 保持"服务未接入"）；
+    // 构造/校验失败一律降级为未接入，绝不影响采集与 API 主链路。
     let mut state = AppState::new(
         verifier,
         health.clone(),
@@ -229,6 +232,34 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
         Duration::from_millis(config.server.request_timeout_ms),
     )
     .with_data_root(paths.data_root.clone());
+
+    if config.llm.enabled {
+        match aegirn_llm::LlmClient::from_config(&config.llm) {
+            Ok(client) => {
+                // 完整性校验失败时降级为未接入，不加载投毒模型。
+                match aegirn_llm::LlmClient::verify_model_hash(&config.llm) {
+                    Ok(true) => {
+                        info!(model = %config.llm.model, "local LLM client configured");
+                        state = state.with_llm(
+                            client,
+                            Duration::from_secs(config.llm.timeout_secs),
+                        );
+                    }
+                    Ok(false) => {
+                        warn!("llm model hash mismatch or not configured; LLM stays disconnected");
+                    }
+                    Err(error) => {
+                        warn!(code = error.code(), "llm model hash check failed; LLM stays disconnected");
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(code = error.code(), "llm client init failed; LLM stays disconnected");
+            }
+        }
+    } else {
+        info!("llm disabled by config; LLM stays disconnected");
+    }
     // 手动 Retention 入口：无论自动调度是否启用，运维都可以显式触发
     // （POST /api/v1/maintenance/retention/run）；每次最多 3 轮、每轮最多
     // 100,000 行的硬限制由 storage 层与本入口共同保证。

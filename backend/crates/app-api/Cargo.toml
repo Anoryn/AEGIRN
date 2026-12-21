@@ -17,6 +17,7 @@ aegirn-event-model.workspace = true
 aegirn-event-pipeline.workspace = true
 aegirn-detection.workspace = true
 aegirn-correlation.workspace = true
+aegirn-llm.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tower.workspace = true

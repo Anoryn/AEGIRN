@@ -1,7 +1,17 @@
-import { useState } from 'react';
-import { Alert, Button, Form, Input, Tabs, Tag } from 'antd';
+import { useEffect, useRef, useState } from 'react';
+import { Alert, Button, Descriptions, Form, Input, Space, Tabs, Tag, Typography } from 'antd';
 import { HistoryOutlined, UserOutlined } from '@ant-design/icons';
-import { PageHeading, PanelState, useLocalPreference } from '../../app/presentation';
+import { PageHeading, PanelState, requestFailure, useLocalPreference } from '../../app/presentation';
+import { ApiError, apiGetSignal } from '../../services/http';
+import { decodeRiskEventPage } from '../../services/decoders';
+import { buildRiskEventQuery } from '../detection/query';
+import {
+  analyzeLlm,
+  fetchLlmStatus,
+  LLM_REVIEW_FLAG_META,
+  LLM_RISK_LEVEL_META,
+} from '../../services/llm';
+import type { LlmAnalyzeResponse, LlmStatus } from '../../types/api';
 
 const blank = { environment: '', focus: '', notes: '' };
 type Profile = typeof blank;
@@ -15,10 +25,92 @@ function decodeProfile(value: unknown): Profile {
   };
 }
 
+function describeAnalysisError(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    if (cause.code === 'E_LLM_UNAVAILABLE') return '研判服务暂不可用，请稍后重试。';
+    if (cause.code === 'E_LLM_INVALID_OUTPUT') return '模型输出未通过校验，本次结果已丢弃。';
+  }
+  return requestFailure(cause).detail;
+}
+
+function TextList({ title, items, empty }: { title: string; items: string[]; empty: string }) {
+  return (
+    <div>
+      <strong>{title}</strong>
+      {items.length > 0
+        ? <ul>{items.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul>
+        : <p className="muted">{empty}</p>}
+    </div>
+  );
+}
+
 export default function SmartSecurity({ openAlerts }: { openAlerts: () => void }) {
   const [view, setView] = useState('profile');
   const [saved, setSaved] = useState(false);
   const profile = useLocalPreference('aegirn.security-profile', blank, decodeProfile);
+
+  const [status, setStatus] = useState<LlmStatus | null>(null);
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [result, setResult] = useState<LlmAnalyzeResponse | null>(null);
+  const [analyzedAlert, setAnalyzedAlert] = useState<string | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const analyzeAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let mounted = true;
+    fetchLlmStatus(controller.signal)
+      .then((next) => { if (mounted) setStatus(next); })
+      .catch(() => { if (mounted) setStatus(null); })
+      .finally(() => { if (mounted) setStatusLoading(false); });
+    return () => { mounted = false; controller.abort(); };
+  }, []);
+
+  useEffect(() => () => analyzeAbort.current?.abort(), []);
+
+  async function runAnalysis() {
+    if (analyzing) return;
+    const controller = new AbortController();
+    analyzeAbort.current = controller;
+    setAnalyzing(true);
+    setResult(null);
+    setAnalyzedAlert(null);
+    setError(null);
+    try {
+      const page = decodeRiskEventPage(
+        await apiGetSignal<unknown>(buildRiskEventQuery({ limit: 1 }), controller.signal),
+      );
+      const alert = page.items[0];
+      if (!alert || typeof alert.event_id !== 'string' || !alert.event_id) {
+        throw new Error('最近告警响应不完整，无法发起研判。');
+      }
+      const noteParts: string[] = [];
+      if (profile.value.environment) noteParts.push(`常用环境：${profile.value.environment}`);
+      if (profile.value.focus) noteParts.push(`重点关注：${profile.value.focus}`);
+      if (profile.value.notes) noteParts.push(`备注：${profile.value.notes}`);
+      const response = await analyzeLlm({
+        alert_id: alert.event_id,
+        evidence: [{
+          event_id: alert.event_id,
+          event_type: 'risk_event',
+          summary: `风险等级：${alert.risk_level ?? '未知'}；规则：${alert.rule_id ?? '未知'}；命中原因：${alert.reason || '未提供'}。`,
+          identity: alert.process_instance_id ?? null,
+        }],
+        profile_note: noteParts.length ? noteParts.join('；') : null,
+      }, controller.signal);
+      setAnalyzedAlert(alert.event_id);
+      setResult(response);
+    } catch (cause) {
+      if (cause instanceof Error && cause.name === 'AbortError') return;
+      setError(describeAnalysisError(cause));
+    } finally {
+      if (analyzeAbort.current === controller) {
+        analyzeAbort.current = null;
+        setAnalyzing(false);
+      }
+    }
+  }
 
   return (
     <section className="page-shell">
@@ -42,10 +134,82 @@ export default function SmartSecurity({ openAlerts }: { openAlerts: () => void }
         </section>
       ) : (
         <section className="surface preference-panel">
-          <header className="section-header"><h2 className="section-title"><HistoryOutlined /> AI 分析历史</h2><Tag>服务未接入</Tag></header>
-          <p className="muted">当前没有可用的 AI 模型、分析结论或分析历史。已检测到的异常可在安全提醒中查看。</p>
-          <PanelState empty="暂无分析记录" />
-          <Button onClick={openAlerts}>查看安全提醒</Button>
+          <Alert type="info" showIcon message="AI 研判仅供参考，不会自动执行任何处置动作。" />
+          {status?.available ? (
+            <>
+              <header className="section-header" style={{ marginTop: 16 }}>
+                <h2 className="section-title"><HistoryOutlined /> AI 分析历史</h2>
+                <Space>
+                  <Tag color="green">推理服务在线</Tag>
+                  <Tag>{status.enabled ? '配置已启用' : '配置未启用'}</Tag>
+                </Space>
+              </header>
+              <p className="muted">已接入本地推理服务。点击按钮将取最近一条安全告警生成研判结论。</p>
+              <Descriptions size="small" column={1} bordered>
+                <Descriptions.Item label="模型 ID">
+                  <Typography.Text code>{status.model || '—'}</Typography.Text>
+                </Descriptions.Item>
+                <Descriptions.Item label="端点主机">{status.endpoint_host || '—'}</Descriptions.Item>
+                <Descriptions.Item label="可用状态">{status.detail || '推理服务在线'}</Descriptions.Item>
+              </Descriptions>
+              <Button type="primary" loading={analyzing} onClick={runAnalysis}>分析最近告警</Button>
+              {analyzedAlert && (
+                <p className="muted">已分析告警：<Typography.Text code>{analyzedAlert}</Typography.Text></p>
+              )}
+              {error && <Alert type="error" showIcon message="研判失败" description={error} />}
+              {result ? (
+                <div className="llm-result" style={{ marginTop: 16 }}>
+                  <header className="section-header">
+                    <h3 className="section-title">研判结果</h3>
+                    <Space>
+                      <Tag color={LLM_RISK_LEVEL_META[result.verdict.risk_level].color}>
+                        {LLM_RISK_LEVEL_META[result.verdict.risk_level].label}
+                      </Tag>
+                      <Tag color="blue">置信度 {(result.verdict.confidence * 100).toFixed(1)}%</Tag>
+                    </Space>
+                  </header>
+                  <Descriptions size="small" column={1} bordered>
+                    <Descriptions.Item label="分析告警">{result.alert_id}</Descriptions.Item>
+                    <Descriptions.Item label="模型">{result.model}</Descriptions.Item>
+                    <Descriptions.Item label="耗时">{result.duration_ms} ms</Descriptions.Item>
+                    <Descriptions.Item label="关联编号">{result.request_id}</Descriptions.Item>
+                  </Descriptions>
+                  {result.needs_review && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      message="需人工复核"
+                      description={
+                        <div>
+                          <p>本次研判存在复核标记，请勿直接采信：</p>
+                          {result.review_flags.length > 0
+                            ? <ul>{result.review_flags.map((flag) => (
+                              <li key={flag}>{LLM_REVIEW_FLAG_META[flag]}</li>
+                            ))}</ul>
+                            : <p className="muted">未提供具体复核标记，请人工核对结论。</p>}
+                        </div>
+                      }
+                    />
+                  )}
+                  <TextList title="判定理由" items={result.verdict.reasons} empty="模型未提供判定理由。" />
+                  <TextList title="建议动作（仅供参考）" items={result.verdict.suggested_actions} empty="模型未提供建议动作。" />
+                  <TextList title="证据引用（event_id）" items={result.verdict.evidence_refs} empty="本次研判未引用证据。" />
+                </div>
+              ) : <PanelState empty="暂无分析记录" />}
+            </>
+          ) : (
+            <>
+              <header className="section-header" style={{ marginTop: 16 }}>
+                <h2 className="section-title"><HistoryOutlined /> AI 分析历史</h2>
+                <Tag>{statusLoading ? '检测中' : '服务未接入'}</Tag>
+              </header>
+              <p className="muted">{statusLoading
+                ? '正在检测本地推理服务…'
+                : '当前没有可用的 AI 模型、分析结论或分析历史。已检测到的异常可在安全提醒中查看。'}</p>
+              <PanelState empty="暂无分析记录" />
+              <Button onClick={openAlerts}>查看安全提醒</Button>
+            </>
+          )}
         </section>
       )}
     </section>

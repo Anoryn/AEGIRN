@@ -33,6 +33,8 @@ pub struct AppConfig {
     /// 数据保留清理与 MySQL 容量治理配置（阶段 3 / 存储治理）。
     /// 缺省即为默认值，旧配置文件无需迁移。
     pub maintenance: MaintenanceConfig,
+    /// 本地 LLM 研判配置（本机自用）。缺省即为默认值，旧配置无需迁移。
+    pub llm: LlmConfig,
 }
 
 impl Default for AppConfig {
@@ -51,6 +53,7 @@ impl Default for AppConfig {
             registry_collector: RegistryCollectorConfig::default(),
             isolation: IsolationConfig::default(),
             maintenance: MaintenanceConfig::default(),
+            llm: LlmConfig::default(),
         }
     }
 }
@@ -71,6 +74,7 @@ impl AppConfig {
         self.registry_collector.validate()?;
         self.isolation.validate()?;
         self.maintenance.validate()?;
+        self.llm.validate()?;
         Ok(())
     }
 }
@@ -367,6 +371,103 @@ impl ServerConfig {
         if self.token_env.trim().is_empty() {
             return Err(AEGIRNError::Config(
                 "server.token_env must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 本地 LLM 研判配置（本机自用场景，默认启用）。
+///
+/// 安全约束：
+/// - `endpoint` 强制 loopback，禁止 `0.0.0.0` 与任意公网地址；
+/// - `enabled=false` 时路由保持"服务未接入"，不尝试连接推理服务；
+/// - `model` 只应为已确认的安全模型 ID（本机为 gemma-4-12b-it），
+///   配置校验不强制枚举（便于替换），但运维须确保不误填 Uncensored 模型。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmConfig {
+    pub enabled: bool,
+    /// OpenAI 兼容端点根地址，例如 http://127.0.0.1:9931/v1。
+    pub endpoint: String,
+    /// /v1/models 返回的实际 model id。
+    pub model: String,
+    /// 单次推理超时（秒）。
+    pub timeout_secs: u64,
+    /// 最大并发推理数（本地单模型建议 1）。
+    pub max_concurrency: usize,
+    /// 有界等待队列容量；满时直接返回"忙"，不无限排队。
+    pub max_queue: usize,
+    /// 上下文长度（默认 8192，文本研判足够）。
+    pub num_ctx: usize,
+    /// 可选：主权重 GGUF 路径与 SHA-256，用于加载前完整性校验。
+    pub model_path: Option<String>,
+    pub model_sha256: Option<String>,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            endpoint: "http://127.0.0.1:9931/v1".to_string(),
+            model: "google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0".to_string(),
+            // 实测 gemma-4-12b-it 推理链约 34s 产出 JSON，60s 留有余量；
+            // 分析为独立路由，不占用全局 10s 预算。
+            timeout_secs: 60,
+            max_concurrency: 1,
+            max_queue: 8,
+            num_ctx: 8192,
+            model_path: None,
+            model_sha256: None,
+        }
+    }
+}
+
+impl LlmConfig {
+    pub fn validate(&self) -> AEGIRNResult<()> {
+        // 强制 loopback：与 ServerConfig::validate 同款约束。
+        let host = self
+            .endpoint
+            .strip_prefix("http://")
+            .or_else(|| self.endpoint.strip_prefix("https://"))
+            .map(|rest| rest.split('/').next().unwrap_or(""))
+            .map(|hostport| {
+                hostport
+                    .rsplit_once('@')
+                    .map(|(_, h)| h)
+                    .unwrap_or(hostport)
+            })
+            .map(|hostport| {
+                if hostport.starts_with('[') {
+                    hostport.split(']').next().unwrap_or(hostport).trim_start_matches('[')
+                } else {
+                    hostport.split(':').next().unwrap_or(hostport)
+                }
+            })
+            .unwrap_or("");
+        if !matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1") {
+            return Err(AEGIRNError::Config(
+                "llm.endpoint must be loopback-only (127.0.0.1/localhost/::1)".to_string(),
+            ));
+        }
+        if self.model.trim().is_empty() {
+            return Err(AEGIRNError::Config("llm.model must not be empty".to_string()));
+        }
+        // 明确拒绝 Uncensored 模型 ID，防止误用无安全对齐版本。
+        if self.model.to_ascii_lowercase().contains("uncensored") {
+            return Err(AEGIRNError::Config(
+                "llm.model must not be an uncensored model".to_string(),
+            ));
+        }
+        if self.timeout_secs < 1 {
+            return Err(AEGIRNError::Config("llm.timeout_secs must be >= 1".to_string()));
+        }
+        if self.max_concurrency == 0 {
+            return Err(AEGIRNError::Config("llm.max_concurrency must be >= 1".to_string()));
+        }
+        if self.num_ctx == 0 || self.num_ctx > 32768 {
+            return Err(AEGIRNError::Config(
+                "llm.num_ctx must be within 1..=32768".to_string(),
             ));
         }
         Ok(())

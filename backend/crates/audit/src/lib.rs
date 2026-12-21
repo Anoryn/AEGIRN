@@ -132,6 +132,31 @@ pub async fn record_unknown(
     .await
 }
 
+/// 写入带结构化摘要的 result 审计（供 LLM 等只需摘要、不记原文的模块使用）。
+///
+/// `detail` 必须由调用方保证只含摘要字段（模型版本、耗时、结果分类），
+/// 不得包含原始 prompt、证据明细或任何凭据。
+pub async fn record_result_detail(
+    pool: &SqlitePool,
+    request_id: &str,
+    action: &str,
+    target: &str,
+    outcome: &str,
+    detail: &Value,
+) -> AEGIRNResult<()> {
+    insert_phase(
+        pool,
+        request_id,
+        AuditPhase::Result,
+        action,
+        target,
+        "administrator",
+        Some(outcome),
+        detail,
+    )
+    .await
+}
+
 /// 读取某请求的审计记录（测试/诊断用）。
 pub async fn records_for_request(
     pool: &SqlitePool,

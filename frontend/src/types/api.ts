@@ -686,3 +686,64 @@ export interface CorrelationUnifiedTimeline {
   gaps: CorrelationGap[];
   generated_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// 本地 LLM 研判（/api/v1/llm/status、/api/v1/llm/analyze）
+// ---------------------------------------------------------------------------
+
+/** GET /api/v1/llm/status 的推理服务状态。 */
+export interface LlmStatus {
+  enabled: boolean;
+  configured: boolean;
+  model: string;
+  endpoint_host: string;
+  available: boolean;
+  detail: string;
+}
+
+/** POST /api/v1/llm/analyze 的单条证据，字段与后端 EvidenceInput 一致。 */
+export interface LlmEvidenceInput {
+  event_id: string;
+  event_type: string;
+  summary: string;
+  process_path?: string | null;
+  command_line?: string | null;
+  identity?: string | null;
+  domain?: string | null;
+}
+
+/** POST /api/v1/llm/analyze 请求体。 */
+export interface LlmAnalyzeRequest {
+  alert_id: string;
+  evidence: LlmEvidenceInput[];
+  profile_note?: string | null;
+}
+
+/** 模型裁决的风险等级，仅四值，与后端 RiskLevel 一致。 */
+export type LlmRiskLevel = 'high' | 'medium' | 'low' | 'info';
+
+/** 复核标记，与后端 ReviewFlag 的 snake_case 序列化一致。 */
+export type LlmReviewFlag =
+  | 'low_confidence'
+  | 'fabricated_evidence_ref'
+  | 'contradictory'
+  | 'suspected_injection';
+
+export interface LlmVerdict {
+  risk_level: LlmRiskLevel;
+  reasons: string[];
+  suggested_actions: string[];
+  /** 0.0 ~ 1.0。 */
+  confidence: number;
+  evidence_refs: string[];
+}
+
+export interface LlmAnalyzeResponse {
+  request_id: string;
+  alert_id: string;
+  verdict: LlmVerdict;
+  needs_review: boolean;
+  review_flags: LlmReviewFlag[];
+  model: string;
+  duration_ms: number;
+}

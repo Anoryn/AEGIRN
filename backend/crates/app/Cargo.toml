@@ -16,6 +16,7 @@ aegirn-app-core.workspace = true
 aegirn-app-api.workspace = true
 aegirn-auth.workspace = true
 aegirn-config.workspace = true
+aegirn-llm.workspace = true
 aegirn-diagnostics.workspace = true
 aegirn-storage.workspace = true
 aegirn-event-pipeline.workspace = true

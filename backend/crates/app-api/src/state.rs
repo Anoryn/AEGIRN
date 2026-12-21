@@ -8,6 +8,7 @@ use aegirn_app_common::{AEGIRNError, AEGIRNResult};
 use aegirn_auth::{Role, TokenVerifier};
 use aegirn_config::ServerConfig;
 use aegirn_diagnostics::HealthAggregator;
+use aegirn_llm::LlmClient;
 use aegirn_storage::Database;
 
 use crate::monitoring::MonitoringReceiver;
@@ -29,6 +30,10 @@ pub struct AppState {
     pub data_root: Option<PathBuf>,
     /// 手动 Retention 触发控制（bootstrap 注入；None 时手动入口不可用）。
     pub manual_retention: Option<Arc<crate::maintenance::ManualRetentionControl>>,
+    /// 本地 LLM 研判客户端（None = 服务未接入，优雅降级）。
+    pub llm: Option<Arc<LlmClient>>,
+    /// LLM 路由独立超时（优先于全局 request_timeout）。
+    pub llm_timeout: Duration,
 }
 
 impl AppState {
@@ -51,6 +56,8 @@ impl AppState {
             monitoring: None,
             data_root: None,
             manual_retention: None,
+            llm: None,
+            llm_timeout: Duration::from_secs(60),
         }
     }
 
@@ -72,6 +79,13 @@ impl AppState {
     /// 绑定数据根目录（仅服务启动时调用一次）。
     pub fn with_data_root(mut self, root: PathBuf) -> Self {
         self.data_root = Some(root);
+        self
+    }
+
+    /// 绑定本地 LLM 客户端与独立超时（仅服务启动时调用一次）。
+    pub fn with_llm(mut self, client: LlmClient, timeout: Duration) -> Self {
+        self.llm = Some(Arc::new(client));
+        self.llm_timeout = timeout;
         self
     }
 

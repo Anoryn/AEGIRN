@@ -40,6 +40,10 @@ pub(crate) enum ErrorCode {
     Io,
     QueryTimeout,
     MonitorUnavailable,
+    /// LLM 服务未接入、超时或推理不可用（本机自用，优雅降级）。
+    LlmUnavailable,
+    /// LLM 输出未通过 JSON schema 强校验，整条丢弃。
+    LlmInvalidOutput,
     RequestTimeout,
     Internal,
 }
@@ -58,6 +62,8 @@ impl ErrorCode {
             Self::Io => "E_IO",
             Self::QueryTimeout => "E_QUERY_TIMEOUT",
             Self::MonitorUnavailable => "E_MONITOR_UNAVAILABLE",
+            Self::LlmUnavailable => "E_LLM_UNAVAILABLE",
+            Self::LlmInvalidOutput => "E_LLM_INVALID_OUTPUT",
             Self::RequestTimeout => "E_REQUEST_TIMEOUT",
             Self::Internal => "E_INTERNAL",
         }
@@ -69,9 +75,9 @@ impl ErrorCode {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::InvalidInput => StatusCode::BAD_REQUEST,
             Self::EventNotFound => StatusCode::NOT_FOUND,
-            Self::Database | Self::QueryBusy | Self::MonitorUnavailable | Self::Io => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::Database | Self::QueryBusy | Self::MonitorUnavailable | Self::Io
+            | Self::LlmUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::LlmInvalidOutput => StatusCode::BAD_GATEWAY,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict => StatusCode::CONFLICT,
             Self::QueryTimeout => StatusCode::GATEWAY_TIMEOUT,
@@ -127,6 +133,8 @@ mod tests {
             (ErrorCode::Io, 503, "E_IO"),
             (ErrorCode::QueryTimeout, 504, "E_QUERY_TIMEOUT"),
             (ErrorCode::MonitorUnavailable, 503, "E_MONITOR_UNAVAILABLE"),
+            (ErrorCode::LlmUnavailable, 503, "E_LLM_UNAVAILABLE"),
+            (ErrorCode::LlmInvalidOutput, 502, "E_LLM_INVALID_OUTPUT"),
             (ErrorCode::RequestTimeout, 408, "E_REQUEST_TIMEOUT"),
             (ErrorCode::Internal, 500, "E_INTERNAL"),
         ];

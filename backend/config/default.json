@@ -115,5 +115,16 @@
     "db_capacity_bytes": 1610612736,
     "db_warning_pct": 80,
     "max_consecutive_failures": 3
+  },
+  "llm": {
+    "enabled": true,
+    "endpoint": "http://127.0.0.1:9931/v1",
+    "model": "google/gemma-4-12B-it-qat-q4_0-gguf:Q4_0",
+    "timeout_secs": 60,
+    "max_concurrency": 1,
+    "max_queue": 8,
+    "num_ctx": 8192,
+    "model_path": null,
+    "model_sha256": null
   }
 }

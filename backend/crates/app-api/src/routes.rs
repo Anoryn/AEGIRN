@@ -96,6 +96,9 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ("GET", p) if p.starts_with("/api/v1/correlation") => {
             Some(Permission::ReadCorrelation)
         }
+        // 本地 LLM 研判（本机自用）：只读状态 + 分析（分析仅产出线索，不驱动处置）。
+        ("GET", "/api/v1/llm/status") => Some(Permission::ReadAlerts),
+        ("POST", "/api/v1/llm/analyze") => Some(Permission::ReadAlerts),
         _ => None,
     }
 }
@@ -210,6 +213,22 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             authenticate,
         ));
+
+    // LLM 研判为高延迟推理，单独挂 60s 超时层，不占用全局 10s 预算。
+    // 仍需经过同一认证中间件，权限映射见 required_permission（默认拒绝）。
+    let llm_routes = Router::new()
+        .route("/api/v1/llm/analyze", post(crate::llm::analyze))
+        .route("/api/v1/llm/status", get(crate::llm::status))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.llm_timeout,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            authenticate,
+        ));
+
+    let protected = protected.merge(llm_routes);
 
     // 开发环境保留 Vite 开发服务器 origin；生产环境仅放行 Tauri 专属 origin，
     // 阻止本机任意网页（含残留的 1420 端口页面）跨域调用本机管理 API。
@@ -836,5 +855,23 @@ mod tests {
             Some(Permission::ReadHealth)
         );
         assert_eq!(required_permission(&Method::DELETE, "/api/v1/events"), None);
+    }
+
+    #[test]
+    fn llm_routes_are_explicitly_allowed_and_write_still_default_deny() {
+        // LLM 只读状态与分析为显式放行（ReadAlerts），默认拒绝仍生效。
+        assert_eq!(
+            required_permission(&Method::GET, "/api/v1/llm/status"),
+            Some(Permission::ReadAlerts)
+        );
+        assert_eq!(
+            required_permission(&Method::POST, "/api/v1/llm/analyze"),
+            Some(Permission::ReadAlerts)
+        );
+        // 未登记的同前缀写路径仍必须拒绝。
+        assert_eq!(
+            required_permission(&Method::DELETE, "/api/v1/llm/analyze"),
+            None
+        );
     }
 }
