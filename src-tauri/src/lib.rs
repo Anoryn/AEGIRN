@@ -12,9 +12,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use backend_manager::{BackendManager, BackendState, BackendStatus, OFFLINE_MESSAGE};
-use tauri::{Manager, State, Webview};
+use tauri::{Manager, State, Webview, WindowEvent};
 
+mod api_client;
 mod backend_manager;
+mod diagnostics;
+mod monitor;
+mod tray;
 
 /// 受信任的调用来源：主窗口 WebView 且页面 origin 属于 Tauri 专属 scheme。
 ///
@@ -69,6 +73,27 @@ fn get_backend_status(manager: State<'_, Arc<BackendManager>>) -> BackendStatus 
     manager.status()
 }
 
+/// 服务健康自检：SCM 服务状态、8787 端口、360/火绒冲突进程。
+#[tauri::command]
+async fn get_service_diagnostics() -> diagnostics::ServiceDiagnostics {
+    tauri::async_runtime::spawn_blocking(diagnostics::collect_diagnostics)
+        .await
+        .unwrap_or_else(|_| diagnostics::unknown_diagnostics())
+}
+
+/// 一键重启服务：仅在当前用户具备服务控制权限时成功；权限不足返回操作提示。
+#[tauri::command]
+async fn restart_backend_service() -> diagnostics::RestartServiceResult {
+    tauri::async_runtime::spawn_blocking(diagnostics::restart_service)
+        .await
+        .unwrap_or_else(|_| diagnostics::RestartServiceResult {
+            ok: false,
+            needs_admin: false,
+            state: "unknown".to_string(),
+            message: "重启服务任务执行失败".to_string(),
+        })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 桌面单实例保护（命名互斥体）。
@@ -91,11 +116,23 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .manage(manager)
-        .invoke_handler(tauri::generate_handler![get_api_token, get_backend_status])
+        .manage(tray::TrayRuntime::new())
+        .invoke_handler(tauri::generate_handler![
+            get_api_token,
+            get_backend_status,
+            get_service_diagnostics,
+            restart_backend_service
+        ])
         .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("AEGIRN 安全中枢");
             }
+            // 系统托盘：三态图标 + 菜单（打开主窗口 / 暂停恢复防护 / 退出）。
+            if let Err(error) = tray::setup_tray(app) {
+                eprintln!("[aegirn] failed to create system tray: {error}");
+            }
+            // 后台轮询：托盘状态与 health/online 同步；Critical/High 新告警弹通知。
+            monitor::spawn_monitors(app.handle().clone());
             // 启动诊断：不阻塞窗口创建。服务由 SCM 管理，连不上时前端会显示
             // "后台服务未启动，请检查服务状态"，这里只把结果写入桌面端日志。
             std::thread::spawn(move || {
@@ -118,6 +155,18 @@ pub fn run() {
                 }
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // 关闭窗口最小化到托盘：后台服务由 SCM 独立运行，UI 隐藏不停止采集；
+            // 真正退出仅由托盘“退出”菜单触发（置位 QUITTING 后 app.exit）。
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    if tray::should_minimize_to_tray() {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
         })
         .build(tauri::generate_context!())
         .expect("error while building AEGIRN desktop console");

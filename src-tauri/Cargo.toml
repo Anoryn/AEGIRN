@@ -10,8 +10,11 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Windows 通知：WinRT Toast（支持点击激活回调，用于定位告警）。
+tauri-winrt-notification = "0.8"
 # 单实例互斥体、消息框、机器级环境变量读取（令牌）。
 # 后端由 Windows 服务管理器启动，桌面端不再需要 Job Object / 进程管理 API。
 windows-sys = { version = "0.101", features = [
@@ -19,11 +22,10 @@ windows-sys = { version = "0.101", features = [
     "Win32_Security",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_Services",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-serde_json = "1"
 
 # Keep desktop Release artifacts compact without stripping diagnostic symbols.
 [profile.release]
