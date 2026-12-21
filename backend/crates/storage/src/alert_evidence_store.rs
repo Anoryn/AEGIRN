@@ -438,7 +438,12 @@ pub struct EvidenceReconcileReport {
     /// 引用 blob 长度非法/无法解码的条数。
     pub corrupt_bundles: u64,
     /// 告警引用束中的证据 ID 在 `security_event` 中找不到对应源事件（按去重后的证据 ID 计数）。
+    /// 仅统计**未打 legacy 标记**的告警；legacy 孤儿单独计入 `legacy_missing_events`。
     pub missing_source_events: u64,
+    /// 已打 legacy 标记且引用束含缺失源事件的告警数（信息性，不阻断删除）。
+    pub legacy_orphan_alerts: u64,
+    /// legacy 告警引用束中缺失的不同 evidence_id 数（信息性，不阻断删除）。
+    pub legacy_missing_events: u64,
     /// 扫描的告警快照数量（受 `max_bundles` 限制）。
     pub alert_snapshots_scanned: u64,
     /// 告警快照扫描被上限截断。
@@ -512,51 +517,43 @@ pub async fn reconcile_evidence_integrity(
     max_bundles: usize,
 ) -> Result<EvidenceReconcileReport, sqlx::Error> {
     let mut report = EvidenceReconcileReport::default();
-    let count = |sql: &'static str| async move {
-        let value: i64 = sqlx::query_scalar(sql).fetch_one(pool).await?;
-        Ok::<u64, sqlx::Error>(value.max(0) as u64)
-    };
+    // 单一只读事务：字典/引用束/告警/状态必须在同一快照上对账，
+    // 避免并发写入的新 pin/新告警造成假阳性（如 alert_payload_ref_mismatches）。
+    let mut tx = pool.begin().await?;
+    macro_rules! count {
+        ($sql:expr) => {{
+            let value: i64 = sqlx::query_scalar($sql).fetch_one(&mut *tx).await?;
+            value.max(0) as u64
+        }};
+    }
 
-    report.map_rows = count("SELECT COUNT(*) FROM evidence_id_map").await?;
-    report.ref_bundles = count("SELECT COUNT(*) FROM alert_evidence_ref_v2").await?;
-    report.index_rows = count("SELECT COUNT(*) FROM alert_evidence_index").await?;
-    report.missing_pin_states = count(
-        "SELECT COUNT(*) FROM evidence_id_map m \
-         LEFT JOIN evidence_pin_state s ON s.pin_id = m.pin_id WHERE s.pin_id IS NULL",
-    )
-    .await?;
-    report.orphan_pin_states = count(
-        "SELECT COUNT(*) FROM evidence_pin_state s \
-         LEFT JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.pin_id IS NULL",
-    )
-    .await?;
-    report.state_count_mismatches = count(
-        "SELECT COUNT(*) FROM evidence_pin_state s \
+    report.map_rows = count!("SELECT COUNT(*) FROM evidence_id_map");
+    report.ref_bundles = count!("SELECT COUNT(*) FROM alert_evidence_ref_v2");
+    report.index_rows = count!("SELECT COUNT(*) FROM alert_evidence_index");
+    report.missing_pin_states = count!("SELECT COUNT(*) FROM evidence_id_map m \
+         LEFT JOIN evidence_pin_state s ON s.pin_id = m.pin_id WHERE s.pin_id IS NULL");
+    report.orphan_pin_states = count!("SELECT COUNT(*) FROM evidence_pin_state s \
+         LEFT JOIN evidence_id_map m ON m.pin_id = s.pin_id WHERE m.pin_id IS NULL");
+    report.state_count_mismatches = count!("SELECT COUNT(*) FROM evidence_pin_state s \
          WHERE s.ref_count != (SELECT COUNT(*) FROM alert_evidence_index i WHERE i.pin_id = s.pin_id) \
             OR (s.ref_count > 0 AND s.zero_since IS NOT NULL) \
-            OR (s.ref_count = 0 AND s.zero_since IS NULL)",
-    )
-    .await?;
-    report.orphan_index_map = count(
-        "SELECT COUNT(*) FROM alert_evidence_index i \
-         LEFT JOIN evidence_id_map m ON m.pin_id = i.pin_id WHERE m.pin_id IS NULL",
-    )
-    .await?;
-    report.orphan_index_alert = count(
-        "SELECT COUNT(*) FROM alert_evidence_index i \
-         LEFT JOIN alert_evidence_ref_v2 r ON r.alert_id = i.alert_id WHERE r.alert_id IS NULL",
-    )
-    .await?;
-    report.bundle_without_alert = count(
-        "SELECT COUNT(*) FROM alert_evidence_ref_v2 r \
-         LEFT JOIN security_event e ON e.event_id = r.alert_id WHERE e.event_id IS NULL",
-    )
-    .await?;
-    report.unrecoverable_missing = count("SELECT COUNT(*) FROM alert_evidence_missing").await?;
+            OR (s.ref_count = 0 AND s.zero_since IS NULL)");
+    report.orphan_index_map = count!("SELECT COUNT(*) FROM alert_evidence_index i \
+         LEFT JOIN evidence_id_map m ON m.pin_id = i.pin_id WHERE m.pin_id IS NULL");
+    // 先取索引中的不同 alert_id 与引用束集合做差集，再只对缺失告警统计索引行，
+    // 避免 1.2M+ 索引行逐行探测引用束主键（实测慢查询数十秒到分钟级）。
+    report.orphan_index_alert = count!("SELECT COUNT(*) FROM alert_evidence_index i \
+         WHERE i.alert_id IN ( \
+           SELECT alert_id FROM alert_evidence_index \
+           EXCEPT SELECT alert_id FROM alert_evidence_ref_v2 \
+         )");
+    report.bundle_without_alert = count!("SELECT COUNT(*) FROM alert_evidence_ref_v2 r \
+         LEFT JOIN security_event e ON e.event_id = r.alert_id WHERE e.event_id IS NULL");
+    report.unrecoverable_missing = count!("SELECT COUNT(*) FROM alert_evidence_missing");
 
     let map_rows: Vec<(i64, String)> =
         sqlx::query_as("SELECT pin_id, evidence_id FROM evidence_id_map")
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?;
     let mut map_set: HashSet<u32> = HashSet::with_capacity(map_rows.len());
     let mut pin_to_evidence: HashMap<u32, String> = HashMap::with_capacity(map_rows.len());
@@ -570,7 +567,7 @@ pub async fn reconcile_evidence_integrity(
     let allocator: Option<(i64, i64, i64)> = sqlx::query_as(
         "SELECT next_pin_id, high_water_pin_id, exhausted FROM evidence_pin_allocator WHERE singleton = 1",
     )
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     match allocator {
         None => report.allocator_missing = 1,
@@ -589,7 +586,7 @@ pub async fn reconcile_evidence_integrity(
         "SELECT alert_id, evidence_ids FROM alert_evidence_ref_v2 ORDER BY alert_id LIMIT ?",
     )
     .bind(limit)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
     report.scanned_bundles = bundles.len() as u64;
     report.scan_truncated = report.ref_bundles > report.scanned_bundles;
@@ -620,7 +617,7 @@ pub async fn reconcile_evidence_integrity(
         for (alert_id, _) in chunk {
             query = query.bind(alert_id.as_str());
         }
-        let rows = query.fetch_all(pool).await?;
+        let rows = query.fetch_all(&mut *tx).await?;
         let mut indexed: HashMap<String, HashSet<u32>> = HashMap::new();
         for (alert_id, pin_id) in rows {
             if let Ok(pin) = u32::try_from(pin_id) {
@@ -652,53 +649,61 @@ pub async fn reconcile_evidence_integrity(
     for pins in bundle_pins.values() {
         referenced_pins.extend(pins.iter().copied());
     }
-    let evidence_ids: HashSet<String> = referenced_pins
-        .iter()
-        .filter_map(|pin| pin_to_evidence.get(pin).cloned())
-        .collect();
-    let evidence_ids: Vec<String> = evidence_ids.into_iter().collect();
-    let mut existing_evidence: HashSet<String> = HashSet::with_capacity(evidence_ids.len());
-    for chunk in evidence_ids.chunks(400) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let sql = format!(
-            "SELECT event_id FROM security_event WHERE event_id IN ({placeholders})"
-        );
-        let mut query = sqlx::query_as::<_, (String,)>(&sql);
-        for id in chunk {
-            query = query.bind(id.as_str());
+    let missing_ev_ids: HashSet<String> = sqlx::query_scalar(
+        "SELECT m.evidence_id FROM evidence_id_map m \
+         LEFT JOIN security_event e ON e.event_id = m.evidence_id \
+         WHERE e.event_id IS NULL",
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    let legacy_alerts: HashSet<String> =
+        sqlx::query_scalar("SELECT alert_id FROM alert_evidence_legacy")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    // 按引用束所属告警区分：非 legacy 缺口计入 missing_source_events（需关注/可修复），
+    // 已确认不可恢复并打 legacy 标记的计入 legacy_orphan_alerts / legacy_missing_events。
+    let mut non_legacy_missing: HashSet<String> = HashSet::new();
+    let mut legacy_missing: HashSet<String> = HashSet::new();
+    let mut legacy_orphan_alerts = 0u64;
+    for (alert_id, pins) in &bundle_pins {
+        let missing_in_bundle: Vec<String> = pins
+            .iter()
+            .filter_map(|pin| pin_to_evidence.get(pin))
+            .filter(|evidence_id| missing_ev_ids.contains(*evidence_id))
+            .cloned()
+            .collect();
+        if missing_in_bundle.is_empty() {
+            continue;
         }
-        for (event_id,) in query.fetch_all(pool).await? {
-            existing_evidence.insert(event_id);
+        if legacy_alerts.contains(alert_id) {
+            legacy_orphan_alerts += 1;
+            legacy_missing.extend(missing_in_bundle);
+        } else {
+            non_legacy_missing.extend(missing_in_bundle);
         }
     }
-    report.missing_source_events = evidence_ids
-        .iter()
-        .filter(|id| !existing_evidence.contains(*id))
-        .count() as u64;
+    report.missing_source_events = non_legacy_missing.len() as u64;
+    report.legacy_orphan_alerts = legacy_orphan_alerts;
+    report.legacy_missing_events = legacy_missing.len() as u64;
 
     // 告警版本 / 证据快照与源实体一致性。
-    report.version_state_without_alert = count(
-        "SELECT COUNT(*) FROM alert_version_state s \
+    report.version_state_without_alert = count!("SELECT COUNT(*) FROM alert_version_state s \
          LEFT JOIN security_event e ON e.event_id = s.alert_id AND e.event_type = 'alert' \
-         WHERE e.event_id IS NULL AND s.tombstone = 0",
-    )
-    .await?;
-    report.tombstone_with_live_alert = count(
-        "SELECT COUNT(*) FROM alert_version_state s \
+         WHERE e.event_id IS NULL AND s.tombstone = 0");
+    report.tombstone_with_live_alert = count!("SELECT COUNT(*) FROM alert_version_state s \
          JOIN security_event e ON e.event_id = s.alert_id AND e.event_type = 'alert' \
-         WHERE s.tombstone = 1",
-    )
-    .await?;
-    report.bundle_alert_time_mismatches = count(
-        "SELECT COUNT(*) FROM alert_evidence_ref_v2 r \
+         WHERE s.tombstone = 1");
+    report.bundle_alert_time_mismatches = count!("SELECT COUNT(*) FROM alert_evidence_ref_v2 r \
          WHERE EXISTS (SELECT 1 FROM security_event e WHERE e.event_id = r.alert_id AND e.event_type = 'alert') \
            AND NOT EXISTS (SELECT 1 FROM security_event e \
                            WHERE e.event_id = r.alert_id AND e.event_type = 'alert' \
-                             AND e.event_time = r.alert_time)",
-    )
-    .await?;
+                             AND e.event_time = r.alert_time)");
 
-    let total_alerts = count("SELECT COUNT(*) FROM security_event WHERE event_type = 'alert'").await?;
+    let total_alerts = count!("SELECT COUNT(*) FROM security_event WHERE event_type = 'alert'");
     let alerts: Vec<(String, DateTime<Utc>, i8, Value, Option<i64>, Option<String>)> =
         sqlx::query_as(
             "SELECT e.event_id, e.event_time, e.severity, e.payload, \
@@ -708,7 +713,7 @@ pub async fn reconcile_evidence_integrity(
              WHERE e.event_type = 'alert' ORDER BY e.event_id LIMIT ?",
         )
         .bind(limit)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
     report.alert_snapshots_scanned = alerts.len() as u64;
     report.alert_scan_truncated = total_alerts > report.alert_snapshots_scanned;
@@ -724,7 +729,7 @@ pub async fn reconcile_evidence_integrity(
         for (alert_id, _, _, _, _, _) in chunk {
             query = query.bind(alert_id.as_str());
         }
-        let rows = query.fetch_all(pool).await?;
+        let rows = query.fetch_all(&mut *tx).await?;
         let mut found: HashMap<String, Vec<u8>> = rows.into_iter().collect();
         for (alert_id, _, _, _, _, _) in chunk {
             alert_bundles.insert(alert_id.clone(), found.remove(alert_id));
@@ -777,6 +782,7 @@ pub async fn reconcile_evidence_integrity(
         }
     }
 
+    tx.commit().await?;
     Ok(report)
 }
 

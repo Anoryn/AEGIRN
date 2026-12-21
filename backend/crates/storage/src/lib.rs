@@ -5,6 +5,7 @@
 
 pub mod alert_evidence;
 pub mod alert_evidence_store;
+pub mod alert_legacy;
 pub mod alert_version;
 pub mod batch_writer;
 pub mod database;

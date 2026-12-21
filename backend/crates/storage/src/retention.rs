@@ -688,6 +688,12 @@ pub struct CycleReport {
     pub evidence_integrity_issues: u64,
     /// 本轮对账发现的非 legacy 缺失源事件（不同 evidence_id 数）。
     pub missing_source_events: u64,
+    /// 本轮对账发现的 legacy 孤儿告警数（信息性，不阻断删除）。
+    pub legacy_orphan_alerts: u64,
+    /// 本轮对账发现的 legacy 告警缺失 evidence_id 数（信息性，不阻断删除）。
+    pub legacy_missing_events: u64,
+    /// 本轮 retention 前新登记为 legacy 的告警数。
+    pub legacy_newly_marked: u64,
     /// 本轮对账发现的告警版本/内容哈希不一致条数。
     pub alert_version_mismatches: u64,
     /// 本轮对账发现的载荷引用与引用束不一致条数。
@@ -847,11 +853,35 @@ async fn run_cycle_inner(
             .push(format!("alert evidence index status check failed: {error}")),
     }
 
+    // 1b-2) 历史孤儿告警分类（幂等、只写独立 legacy 标记表，不改告警内容/引用）：
+    // 必须在证据完整性对账之前执行，使对账能够把不可恢复的缺失与新的缺口区分开。
+    if report.evidence_index_complete {
+        if let Some(pool) = db.sqlite_pool() {
+            match crate::alert_legacy::classify_legacy_orphans(pool).await {
+                Ok(mark) => {
+                    report.legacy_newly_marked = mark.newly_marked;
+                    if mark.newly_marked > 0 {
+                        warn!(
+                            newly_marked = mark.newly_marked,
+                            total_legacy = mark.total_legacy,
+                            orphans_detected = mark.orphans_detected,
+                            "historical orphan alerts marked as legacy (source events missing and unrecoverable)"
+                        );
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "legacy classification failed; retention continues without new markers");
+                }
+            }
+        }
+    }
+
     // 1c) 证据对账与引用计数刷新。
     // 先做只读结构对账：发现缺失引用/孤儿/反向索引不一致时阻止本轮危险删除，
     // 绝不静默修正或丢弃证据；计数不一致与历史缺失如实计入报告。
     let mut evidence_consistent = true;
     let mut pin_state_ok = true;
+    let mut needs_pin_reconcile = false;
     if let Some(pool) = db.sqlite_pool() {
         match crate::alert_evidence_store::reconcile_evidence_integrity(
             pool,
@@ -861,8 +891,13 @@ async fn run_cycle_inner(
         {
             Ok(integrity) => {
                 report.missing_source_events = integrity.missing_source_events;
+                report.legacy_orphan_alerts = integrity.legacy_orphan_alerts;
+                report.legacy_missing_events = integrity.legacy_missing_events;
                 report.alert_version_mismatches = integrity.alert_version_mismatches;
                 report.alert_payload_ref_mismatches = integrity.alert_payload_ref_mismatches;
+                needs_pin_reconcile = integrity.missing_pin_states > 0
+                    || integrity.orphan_pin_states > 0
+                    || integrity.state_count_mismatches > 0;
                 report.evidence_integrity_issues = integrity.corrupt_bundles
                     + integrity.dangling_ref_pins
                     + integrity.orphan_index_map
@@ -917,13 +952,16 @@ async fn run_cycle_inner(
                     .push(format!("evidence integrity reconciliation failed: {error}"));
             }
         }
-        // 结构性异常时不静默修正派生计数；只有证据一致性成立时才刷新零引用状态。
+        // 结构性异常时不静默修正派生计数；只有证据一致性成立且确实存在计数漂移时才
+        // 重算全部 pin_state（对账已证明一致时跳过，避免每轮对 9 万+ 行做无谓更新）。
         if evidence_consistent {
-            if let Err(error) = crate::alert_evidence_store::reconcile_pin_states(pool).await {
-                pin_state_ok = false;
-                report
-                    .errors
-                    .push(format!("evidence pin state reconcile failed: {error}"));
+            if needs_pin_reconcile {
+                if let Err(error) = crate::alert_evidence_store::reconcile_pin_states(pool).await {
+                    pin_state_ok = false;
+                    report
+                        .errors
+                        .push(format!("evidence pin state reconcile failed: {error}"));
+                }
             }
         } else {
             pin_state_ok = false;
@@ -2289,7 +2327,11 @@ mod tests {
         };
         let report = run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
         assert!(!report.evidence_deletes_blocked, "数据缺口不应全局阻断: {:?}", report.errors);
-        assert_eq!(report.missing_source_events, 1, "缺口仍需如实报告");
+        // 源事件缺失的告警在本轮被分类为 legacy：不再计入非 legacy 缺口，单独报告。
+        assert_eq!(report.legacy_newly_marked, 1);
+        assert_eq!(report.missing_source_events, 0, "legacy 缺失不计入非 legacy 缺口");
+        assert_eq!(report.legacy_orphan_alerts, 1, "legacy 孤儿缺口仍需如实报告");
+        assert_eq!(report.legacy_missing_events, 1);
         assert!(!report.errors.iter().any(|error| error.contains("blocked deletions")), "{:?}", report.errors);
         assert_eq!(report.ordinary_events_deleted, 1, "未被引用的普通事件应被删除");
         let pool = db.sqlite_pool().unwrap();
@@ -2305,6 +2347,125 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(alert_count, 1, "alert itself must be kept (90-day protected retention)");
+        db.close().await;
+    }
+
+    /// legacy 标记的孤儿告警不再阻止普通事件 retention，告警本身保留（未到 90 天）。
+    #[tokio::test]
+    async fn legacy_orphan_alert_is_marked_kept_and_does_not_block_ordinary_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("legacy-ok.db")).await;
+        let old = Utc::now() - TimeDelta::hours(48);
+        let mut ordinary = mk(EventType::File, Severity::Low);
+        ordinary.event_time = old;
+        let ordinary_id = ordinary.event_id.to_string();
+        let mut alert = mk(EventType::Alert, Severity::High);
+        alert.event_time = old;
+        alert.payload = serde_json::json!({
+            "rule_id": "legacy-orphan",
+            "rule_version": "1.0.0",
+            "source_event_ids": [uuid::Uuid::new_v4().to_string()]
+        });
+        let alert_id = alert.event_id.to_string();
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[ordinary, alert])
+            .await
+            .unwrap();
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            event_retention_days: 1,
+            protected_retention_days: 90,
+            ..Default::default()
+        };
+        let report = run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
+        assert_eq!(report.legacy_newly_marked, 1, "orphan alert must be marked legacy: {:?}", report.errors);
+        assert_eq!(report.missing_source_events, 0, "legacy gap must not count as actionable missing");
+        assert_eq!(report.legacy_orphan_alerts, 1);
+        assert_eq!(report.legacy_missing_events, 1);
+        assert!(!report.evidence_deletes_blocked, "{:?}", report.errors);
+        assert_eq!(report.ordinary_events_deleted, 1, "legacy alert must not block ordinary retention");
+        let pool = db.sqlite_pool().unwrap();
+        let ordinary_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(&ordinary_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(ordinary_count, 0);
+        let alert_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(&alert_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(alert_count, 1, "legacy alert must be kept within 90-day retention");
+        let legacy_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alert_evidence_legacy WHERE alert_id = ?")
+            .bind(&alert_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(legacy_count, 1);
+        db.close().await;
+    }
+
+    /// legacy 告警本身仍按 90 天 retention 到期删除（不提前删、不过期后永久保留）。
+    #[tokio::test]
+    async fn legacy_alert_expires_with_protected_retention_90d() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("legacy-expire.db")).await;
+        let old_100d = Utc::now() - TimeDelta::days(100);
+        let recent_10d = Utc::now() - TimeDelta::days(10);
+        let make_alert = |at: DateTime<Utc>| {
+            let mut alert = mk(EventType::Alert, Severity::High);
+            alert.event_time = at;
+            alert.payload = serde_json::json!({
+                "rule_id": "legacy-expire",
+                "rule_version": "1.0.0",
+                "source_event_ids": [uuid::Uuid::new_v4().to_string()]
+            });
+            alert
+        };
+        let expired = make_alert(old_100d);
+        let kept = make_alert(recent_10d);
+        let expired_id = expired.event_id.to_string();
+        let kept_id = kept.event_id.to_string();
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[expired, kept])
+            .await
+            .unwrap();
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            event_retention_days: 1,
+            protected_retention_days: 90,
+            ..Default::default()
+        };
+        let report = run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
+        assert_eq!(report.legacy_newly_marked, 2, "both orphan alerts marked legacy: {:?}", report.errors);
+        assert_eq!(report.protected_events_deleted, 1, "only the >90-day legacy alert expires");
+        let pool = db.sqlite_pool().unwrap();
+        let after = crate::alert_evidence_store::reconcile_evidence_integrity(pool, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(after.legacy_orphan_alerts, 1, "only the kept legacy alert remains: {after:?}");
+        let expired_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(&expired_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(expired_count, 0, "legacy alert past 90 days must expire via protected retention");
+        let kept_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+            .bind(&kept_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(kept_count, 1, "legacy alert within 90 days must be retained");
+        let legacy_rows: Vec<String> = sqlx::query_scalar("SELECT alert_id FROM alert_evidence_legacy")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert_eq!(legacy_rows, vec![kept_id], "expired alert legacy marker must be cleaned with the alert");
         db.close().await;
     }
 

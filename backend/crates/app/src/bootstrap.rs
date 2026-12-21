@@ -218,6 +218,23 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
             "alert evidence startup backfill failed; retention cleanup remains gated"
         ),
     }
+    // 修复 0008 回填缺陷（content_hash 硬编码 severity=0）造成的版本哈希不一致；
+    // 只修符合回填缺陷特征的行，其它不一致保留并计数，幂等可重复执行。
+    if let Some(pool) = db.sqlite_pool() {
+        match aegirn_storage::alert_evidence::repair_backfill_content_hashes(pool).await {
+            Ok(report) if report.repaired > 0 || report.unresolved > 0 => info!(
+                scanned = report.scanned,
+                repaired = report.repaired,
+                unresolved = report.unresolved,
+                "alert version content_hash repair finished"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!(
+                %error,
+                "alert version content_hash repair failed; will retry next startup"
+            ),
+        }
+    }
     let database = Some(db);
 
     let device_id = load_or_create_device_id(&paths.data_root)?;

@@ -284,6 +284,12 @@ pub(crate) async fn tombstone_alert_tx(
             result.rows_affected()
         )));
     }
+    // 告警被删除/过期时同步清理 legacy 标记行，避免遗留孤儿标记。
+    sqlx::query("DELETE FROM alert_evidence_legacy WHERE alert_id = ?")
+        .bind(alert_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AEGIRNError::Database(format!("legacy marker cleanup failed: {e}")))?;
     Ok(())
 }
 

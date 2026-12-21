@@ -93,9 +93,9 @@ async fn backfill_one_batch(
     cursor: Option<(DateTime<Utc>, String)>,
 ) -> AEGIRNResult<(usize, BackfillReport, Option<(DateTime<Utc>, String)>)> {
     let mut tx = db.begin_immediate_sqlite().await?;
-    let rows: Vec<(String, DateTime<Utc>, Value)> = match &cursor {
+    let rows: Vec<(String, DateTime<Utc>, i8, Value)> = match &cursor {
         Some((time, id)) => sqlx::query_as(
-            "SELECT event_id, event_time, payload FROM security_event \
+            "SELECT event_id, event_time, severity, payload FROM security_event \
              WHERE event_type = 'alert' \
                AND (event_time > ? OR (event_time = ? AND event_id > ?)) \
              ORDER BY event_time, event_id LIMIT ?",
@@ -108,7 +108,7 @@ async fn backfill_one_batch(
         .await
         .map_err(|e| AEGIRNError::Database(format!("alert backfill scan failed: {e}")))?,
         None => sqlx::query_as(
-            "SELECT event_id, event_time, payload FROM security_event \
+            "SELECT event_id, event_time, severity, payload FROM security_event \
              WHERE event_type = 'alert' \
              ORDER BY event_time, event_id LIMIT ?",
         )
@@ -126,6 +126,8 @@ async fn backfill_one_batch(
     struct Prepared {
         alert_id: String,
         alert_time: DateTime<Utc>,
+        /// 告警事件真实严重度：内容哈希必须与实际存储行一致（曾因硬编码 0 造成 3,360 条误报）。
+        severity: i8,
         payload: Value,
         evidence_ids: Vec<String>,
         declared: usize,
@@ -133,7 +135,7 @@ async fn backfill_one_batch(
         invalid_refs: bool,
     }
     let mut prepared: Vec<Prepared> = Vec::with_capacity(rows.len());
-    for (alert_id, alert_time, payload) in &rows {
+    for (alert_id, alert_time, severity, payload) in &rows {
         last_cursor = Some((*alert_time, alert_id.clone()));
         let evidence_ids = normalize_refs(payload);
         let declared = payload
@@ -151,6 +153,7 @@ async fn backfill_one_batch(
         prepared.push(Prepared {
             alert_id: alert_id.clone(),
             alert_time: *alert_time,
+            severity: *severity,
             payload: payload.clone(),
             evidence_ids,
             declared,
@@ -233,6 +236,7 @@ async fn backfill_one_batch(
     struct Plan {
         alert_id: String,
         alert_time: DateTime<Utc>,
+        severity: i8,
         evidence_ids: Vec<String>,
         payload: Value,
         old_list: Vec<u32>,
@@ -312,6 +316,7 @@ async fn backfill_one_batch(
         plans.push(Plan {
             alert_id: item.alert_id,
             alert_time: item.alert_time,
+            severity: item.severity,
             evidence_ids: item.evidence_ids,
             payload: item.payload,
             old_list,
@@ -395,7 +400,7 @@ async fn backfill_one_batch(
         expected_counts.insert(plan.alert_id.clone(), expected);
 
         let version = derive_version(&plan.payload);
-        let hash = content_hash_parts(plan.alert_time, 0, &plan.payload);
+        let hash = content_hash_parts(plan.alert_time, plan.severity, &plan.payload);
         sqlx::query(
             "INSERT OR IGNORE INTO alert_version_state \
              (alert_id, accepted_version, content_hash, tombstone, updated_at) \
@@ -595,10 +600,67 @@ async fn read_report(db: &Database) -> AEGIRNResult<BackfillReport> {
     })
 }
 
+/// 历史回填内容哈希修复报告。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RepairReport {
+    /// 扫描的告警/版本状态行数。
+    pub scanned: u64,
+    /// 已按真实 severity 重算并修复 `content_hash` 的条数。
+    pub repaired: u64,
+    /// 不符合回填缺陷特征、无法确定性修复而保留原样的条数。
+    pub unresolved: u64,
+}
+
+/// 修复 0008 回填缺陷（`content_hash` 使用 severity=0）造成的版本哈希不一致。
+///
+/// 仅当“存储 hash == 使用 severity=0 重算的 hash”且 `accepted_version == derive_version(payload)`
+/// 时才用真实 severity 重算并更新；其它任何不一致都不擅自修改（计入 unresolved）。
+/// 幂等：已修复的行再次运行直接匹配跳过。
+pub async fn repair_backfill_content_hashes(
+    pool: &sqlx::SqlitePool,
+) -> Result<RepairReport, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let rows: Vec<(String, DateTime<Utc>, i8, Value, i64, String)> = sqlx::query_as(
+        "SELECT e.event_id, e.event_time, e.severity, e.payload, \
+                s.accepted_version, s.content_hash \
+         FROM security_event e \
+         JOIN alert_version_state s ON s.alert_id = e.event_id \
+         WHERE e.event_type = 'alert' AND s.tombstone = 0",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut report = RepairReport::default();
+    for (alert_id, event_time, severity, payload, accepted_version, stored_hash) in rows {
+        report.scanned += 1;
+        let recomputed = content_hash_parts(event_time, severity, &payload);
+        let derived_version = derive_version(&payload);
+        if stored_hash == recomputed {
+            if accepted_version != derived_version {
+                // 版本号不一致不属于回填哈希缺陷，保留原样并如实计入 unresolved。
+                report.unresolved += 1;
+            }
+            continue;
+        }
+        let zero_hash = content_hash_parts(event_time, 0, &payload);
+        if stored_hash == zero_hash && accepted_version == derived_version {
+            sqlx::query("UPDATE alert_version_state SET content_hash = ? WHERE alert_id = ?")
+                .bind(&recomputed)
+                .bind(&alert_id)
+                .execute(&mut *tx)
+                .await?;
+            report.repaired += 1;
+        } else {
+            report.unresolved += 1;
+        }
+    }
+    tx.commit().await?;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alert_evidence_store::alert_evidence_ids;
+    use crate::alert_evidence_store::{alert_evidence_ids, reconcile_evidence_integrity};
     use aegirn_app_common::DeviceId;
     use chrono::TimeDelta;
 
@@ -684,6 +746,108 @@ mod tests {
         let missing_before = report.missing_count;
         let again = backfill(&db).await.unwrap();
         assert_eq!(again.missing_count, missing_before);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn backfill_version_hash_uses_real_alert_severity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("backfill_sev.db")).await;
+        let now = Utc::now() - TimeDelta::minutes(5);
+        let evidence = uuid::Uuid::new_v4().to_string();
+        insert_event(&db, &evidence, "file", serde_json::json!({"path": "C:\\x"}), now).await;
+        let alert_id = uuid::Uuid::new_v4().to_string();
+        let payload = serde_json::json!({
+            "rule_id": "r",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence]
+        });
+        // insert_event 固定写入 severity=1；若回填仍按 0 计算则哈希必然不一致。
+        insert_event(&db, &alert_id, "alert", payload.clone(), now).await;
+        sqlx::query(
+            "UPDATE alert_evidence_backfill_state SET complete = 0, total_alerts = 1, \
+             alerts_scanned = 0, references_inserted = 0, references_existing = 0, \
+             missing_count = 0, last_event_time = NULL, last_event_id = NULL WHERE singleton = 1",
+        )
+        .execute(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        backfill(&db).await.unwrap();
+        let stored: String =
+            sqlx::query_scalar("SELECT content_hash FROM alert_version_state WHERE alert_id = ?")
+                .bind(&alert_id)
+                .fetch_one(db.sqlite_pool().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(
+            stored,
+            crate::alert_version::content_hash_parts(now, 1, &payload),
+            "backfill must hash with the real alert severity"
+        );
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn repair_fixes_backfill_severity_zero_hash_only_for_repairable_rows() {
+        use aegirn_event_model::{EventType, Severity, UnifiedEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("repair.db")).await;
+        let writer = crate::BatchWriter::new(Default::default()).unwrap();
+        let source = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::File,
+            Utc::now(),
+            "repair-test",
+            Severity::Low,
+            serde_json::json!({}),
+        );
+        let evidence = source.event_id.to_string();
+        let alert = UnifiedEvent::new(
+            DeviceId::new(),
+            EventType::Alert,
+            Utc::now(),
+            "repair-test",
+            Severity::High,
+            serde_json::json!({
+                "rule_id": "repair",
+                "rule_version": "1.0.0",
+                "source_event_ids": [evidence]
+            }),
+        );
+        let alert_id = alert.event_id.to_string();
+        let alert_time = alert.event_time;
+        let payload = alert.payload.clone();
+        writer.write_batch(&db, &[source, alert]).await.unwrap();
+        let pool = db.sqlite_pool().unwrap();
+
+        // 模拟 0008 回填缺陷：content_hash 用 severity=0 计算。
+        let bad_hash = crate::alert_version::content_hash_parts(alert_time, 0, &payload);
+        sqlx::query("UPDATE alert_version_state SET content_hash = ? WHERE alert_id = ?")
+            .bind(&bad_hash)
+            .bind(&alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let before = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert_eq!(before.alert_version_mismatches, 1, "{before:?}");
+
+        let report = repair_backfill_content_hashes(pool).await.unwrap();
+        assert_eq!(report.repaired, 1, "{report:?}");
+        assert_eq!(report.unresolved, 0, "{report:?}");
+        let after = reconcile_evidence_integrity(pool, usize::MAX).await.unwrap();
+        assert_eq!(after.alert_version_mismatches, 0, "{after:?}");
+        let again = repair_backfill_content_hashes(pool).await.unwrap();
+        assert_eq!(again.repaired, 0, "repair must be idempotent");
+
+        // 非回填缺陷（accepted_version 被篡改）：不擅自修改，计入 unresolved。
+        sqlx::query("UPDATE alert_version_state SET accepted_version = 7 WHERE alert_id = ?")
+            .bind(&alert_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let unresolved = repair_backfill_content_hashes(pool).await.unwrap();
+        assert_eq!(unresolved.repaired, 0);
+        assert_eq!(unresolved.unresolved, 1, "{unresolved:?}");
         db.close().await;
     }
 
