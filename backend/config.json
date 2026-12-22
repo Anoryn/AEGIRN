@@ -9,7 +9,7 @@
     "backend": "sqlite",
     "migrate_on_start": true,
     "sqlite_path": "var/aegirn.db",
-    "busy_timeout_ms": 5000
+    "busy_timeout_ms": 10000
   },
   "collection": {
     "queue_capacity": 100000,
@@ -161,7 +161,9 @@
     "db_strict_pct": 95,
     "db_critical_reserve_pct": 5,
     "auto_cleanup_on_pressure": false,
-    "suppress_low_value_on_pressure": false
+    "suppress_low_value_on_pressure": false,
+    "reconcile_interval_rounds": 10,
+    "evidence_gc_interval_rounds": 5
   },
   "llm": {
     "enabled": true,

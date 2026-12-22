@@ -641,6 +641,12 @@ pub struct RetentionParams {
     pub cleanup_time_budget_ms: u64,
     /// 单周期删除总行数硬预算（跨所有清理目标）。超出即结束本轮。
     pub max_rows_per_cycle: u64,
+    /// 证据完整性对账（含 legacy 分类与 pin_state 重算）的最小轮次间隔。
+    /// 1 = 每轮执行（库层缺省，兼容旧行为与测试）；生产配置默认降频。
+    /// 上次对账发现不一致时忽略该间隔，每轮复查以便持续阻断并尽快恢复。
+    pub reconcile_interval_rounds: u32,
+    /// 证据字典 GC 的最小轮次间隔。1 = 每轮执行（库层缺省）。
+    pub evidence_gc_interval_rounds: u32,
 }
 
 impl Default for RetentionParams {
@@ -657,6 +663,8 @@ impl Default for RetentionParams {
             disk_free_floor_bytes: DEFAULT_DISK_FREE_FLOOR_BYTES,
             cleanup_time_budget_ms: DEFAULT_CLEANUP_TIME_BUDGET_MS,
             max_rows_per_cycle: MAX_ROWS_PER_CYCLE,
+            reconcile_interval_rounds: 1,
+            evidence_gc_interval_rounds: 1,
         }
     }
 }
@@ -700,10 +708,54 @@ pub struct CycleReport {
     pub alert_payload_ref_mismatches: u64,
     /// 因引用保护所依赖的结构性不一致而阻止了本轮危险删除（事件/证据 GC）。
     pub evidence_deletes_blocked: bool,
+    /// 本轮是否实际执行了证据完整性对账（含 legacy 分类与 pin_state 重算）。
+    pub evidence_reconcile_performed: bool,
+    /// 本轮是否实际执行了证据字典 GC。
+    pub evidence_gc_performed: bool,
     pub errors: Vec<String>,
 }
 
+/// 对账/GC 降频门控状态。
+///
+/// 每轮 Retention 在内存中调用一次 [`FailureCounters::note_round`] 计数。
+/// 门控按轮次间隔放行：
+/// - 距离上次实际执行的轮次达到间隔才再次执行；
+/// - 上一轮发现不一致/失败时强制每轮复查（`last_unhealthy`），持续阻断危险删除并尽快恢复；
+/// - 首次调用必定执行（`last_*_round = 0`），保证启动后的第一轮完成全量对账。
+#[derive(Debug, Clone, Copy)]
+struct ThrottleGate {
+    last_round: u64,
+    last_unhealthy: bool,
+}
+
+impl Default for ThrottleGate {
+    fn default() -> Self {
+        Self {
+            last_round: 0,
+            last_unhealthy: false,
+        }
+    }
+}
+
+impl ThrottleGate {
+    /// 判定本轮是否执行：`interval <= 1`、首次、或上一轮不健康（强制复查）时放行。
+    fn due(&self, round: u64, interval: u32) -> bool {
+        let interval = u64::from(interval.max(1));
+        if self.last_round == 0 || self.last_unhealthy {
+            return true;
+        }
+        round.saturating_sub(self.last_round) >= interval
+    }
+
+    fn mark(&mut self, round: u64, healthy: bool) {
+        self.last_round = round;
+        self.last_unhealthy = !healthy;
+    }
+}
+
 /// 各清理目标的连续失败计数（超过上限后本会话内暂停该目标，避免无限重试）。
+///
+/// 另记录对账/GC 降频所需的轮次计数与门控状态（仅内存，不落库）。
 #[derive(Debug, Default)]
 pub struct FailureCounters {
     ordinary: u32,
@@ -711,6 +763,12 @@ pub struct FailureCounters {
     process: u32,
     stat: u32,
     capacity: u32,
+    /// 已执行的 Retention 轮次（从 1 开始）。
+    round: u64,
+    /// 证据完整性对账（含 legacy 分类）降频门控。
+    reconcile_gate: ThrottleGate,
+    /// 证据字典 GC 降频门控。
+    evidence_gc_gate: ThrottleGate,
 }
 
 /// 执行一轮保留清理 + 容量刷新。幂等，可安全重复调用。
@@ -853,9 +911,16 @@ async fn run_cycle_inner(
             .push(format!("alert evidence index status check failed: {error}")),
     }
 
+    // 每轮开始时推进轮次计数（供对账/GC 降频门控判断）。
+    failures.round = failures.round.saturating_add(1);
+    let round = failures.round;
+    // 间隔 0 按 1 处理（每轮执行），避免关闭对账而失去危险删除的阻断防线。
+    let reconcile_due = failures.reconcile_gate.due(round, params.reconcile_interval_rounds);
+
     // 1b-2) 历史孤儿告警分类（幂等、只写独立 legacy 标记表，不改告警内容/引用）：
     // 必须在证据完整性对账之前执行，使对账能够把不可恢复的缺失与新的缺口区分开。
-    if report.evidence_index_complete {
+    // 与完整性对账共享同一降频门控（两者都是全表级扫描，须成对执行）。
+    if reconcile_due && report.evidence_index_complete {
         if let Some(pool) = db.sqlite_pool() {
             match crate::alert_legacy::classify_legacy_orphans(pool).await {
                 Ok(mark) => {
@@ -876,99 +941,108 @@ async fn run_cycle_inner(
         }
     }
 
-    // 1c) 证据对账与引用计数刷新。
+    // 1c) 证据对账与引用计数刷新（按 `reconcile_interval_rounds` 降频）。
     // 先做只读结构对账：发现缺失引用/孤儿/反向索引不一致时阻止本轮危险删除，
     // 绝不静默修正或丢弃证据；计数不一致与历史缺失如实计入报告。
     let mut evidence_consistent = true;
     let mut pin_state_ok = true;
     let mut needs_pin_reconcile = false;
-    if let Some(pool) = db.sqlite_pool() {
-        match crate::alert_evidence_store::reconcile_evidence_integrity(
-            pool,
-            EVIDENCE_INTEGRITY_SCAN_LIMIT,
-        )
-        .await
-        {
-            Ok(integrity) => {
-                report.missing_source_events = integrity.missing_source_events;
-                report.legacy_orphan_alerts = integrity.legacy_orphan_alerts;
-                report.legacy_missing_events = integrity.legacy_missing_events;
-                report.alert_version_mismatches = integrity.alert_version_mismatches;
-                report.alert_payload_ref_mismatches = integrity.alert_payload_ref_mismatches;
-                needs_pin_reconcile = integrity.missing_pin_states > 0
-                    || integrity.orphan_pin_states > 0
-                    || integrity.state_count_mismatches > 0;
-                report.evidence_integrity_issues = integrity.corrupt_bundles
-                    + integrity.dangling_ref_pins
-                    + integrity.orphan_index_map
-                    + integrity.orphan_index_alert
-                    + integrity.index_not_in_bundle
-                    + integrity.missing_reverse_index
-                    + integrity.bundle_without_alert
-                    + integrity.missing_source_events
-                    + integrity.alert_missing_version_state
-                    + integrity.version_state_without_alert
-                    + integrity.tombstone_with_live_alert
-                    + integrity.alert_version_mismatches
-                    + integrity.bundle_alert_time_mismatches
-                    + integrity.alerts_missing_evidence_bundle
-                    + integrity.alert_payload_ref_mismatches
-                    + integrity.allocator_missing
-                    + integrity.allocator_below_used
-                    + integrity.missing_pin_states
-                    + integrity.orphan_pin_states
-                    + integrity.state_count_mismatches
-                    + integrity.unrecoverable_missing;
-                if integrity.blocks_deletion() {
+    if reconcile_due {
+        report.evidence_reconcile_performed = true;
+        if let Some(pool) = db.sqlite_pool() {
+            match crate::alert_evidence_store::reconcile_evidence_integrity(
+                pool,
+                EVIDENCE_INTEGRITY_SCAN_LIMIT,
+            )
+            .await
+            {
+                Ok(integrity) => {
+                    report.missing_source_events = integrity.missing_source_events;
+                    report.legacy_orphan_alerts = integrity.legacy_orphan_alerts;
+                    report.legacy_missing_events = integrity.legacy_missing_events;
+                    report.alert_version_mismatches = integrity.alert_version_mismatches;
+                    report.alert_payload_ref_mismatches = integrity.alert_payload_ref_mismatches;
+                    needs_pin_reconcile = integrity.missing_pin_states > 0
+                        || integrity.orphan_pin_states > 0
+                        || integrity.state_count_mismatches > 0;
+                    report.evidence_integrity_issues = integrity.corrupt_bundles
+                        + integrity.dangling_ref_pins
+                        + integrity.orphan_index_map
+                        + integrity.orphan_index_alert
+                        + integrity.index_not_in_bundle
+                        + integrity.missing_reverse_index
+                        + integrity.bundle_without_alert
+                        + integrity.missing_source_events
+                        + integrity.alert_missing_version_state
+                        + integrity.version_state_without_alert
+                        + integrity.tombstone_with_live_alert
+                        + integrity.alert_version_mismatches
+                        + integrity.bundle_alert_time_mismatches
+                        + integrity.alerts_missing_evidence_bundle
+                        + integrity.alert_payload_ref_mismatches
+                        + integrity.allocator_missing
+                        + integrity.allocator_below_used
+                        + integrity.missing_pin_states
+                        + integrity.orphan_pin_states
+                        + integrity.state_count_mismatches
+                        + integrity.unrecoverable_missing;
+                    if integrity.blocks_deletion() {
+                        evidence_consistent = false;
+                        report.evidence_deletes_blocked = true;
+                        report.errors.push(format!(
+                            "evidence integrity check blocked deletions: dangling_ref_pins={} orphan_index_map={} orphan_index_alert={} index_not_in_bundle={} missing_reverse_index={} bundle_without_alert={} corrupt_bundles={} missing_source_events={} alert_missing_version_state={} version_state_without_alert={} tombstone_with_live_alert={} alert_version_mismatches={} bundle_alert_time_mismatches={} alerts_missing_evidence_bundle={} alert_payload_ref_mismatches={} allocator_issue={}/{}",
+                            integrity.dangling_ref_pins,
+                            integrity.orphan_index_map,
+                            integrity.orphan_index_alert,
+                            integrity.index_not_in_bundle,
+                            integrity.missing_reverse_index,
+                            integrity.bundle_without_alert,
+                            integrity.corrupt_bundles,
+                            integrity.missing_source_events,
+                            integrity.alert_missing_version_state,
+                            integrity.version_state_without_alert,
+                            integrity.tombstone_with_live_alert,
+                            integrity.alert_version_mismatches,
+                            integrity.bundle_alert_time_mismatches,
+                            integrity.alerts_missing_evidence_bundle,
+                            integrity.alert_payload_ref_mismatches,
+                            integrity.allocator_missing,
+                            integrity.allocator_below_used
+                        ));
+                    }
+                }
+                Err(error) => {
                     evidence_consistent = false;
                     report.evidence_deletes_blocked = true;
-                    report.errors.push(format!(
-                        "evidence integrity check blocked deletions: dangling_ref_pins={} orphan_index_map={} orphan_index_alert={} index_not_in_bundle={} missing_reverse_index={} bundle_without_alert={} corrupt_bundles={} missing_source_events={} alert_missing_version_state={} version_state_without_alert={} tombstone_with_live_alert={} alert_version_mismatches={} bundle_alert_time_mismatches={} alerts_missing_evidence_bundle={} alert_payload_ref_mismatches={} allocator_issue={}/{}",
-                        integrity.dangling_ref_pins,
-                        integrity.orphan_index_map,
-                        integrity.orphan_index_alert,
-                        integrity.index_not_in_bundle,
-                        integrity.missing_reverse_index,
-                        integrity.bundle_without_alert,
-                        integrity.corrupt_bundles,
-                        integrity.missing_source_events,
-                        integrity.alert_missing_version_state,
-                        integrity.version_state_without_alert,
-                        integrity.tombstone_with_live_alert,
-                        integrity.alert_version_mismatches,
-                        integrity.bundle_alert_time_mismatches,
-                        integrity.alerts_missing_evidence_bundle,
-                        integrity.alert_payload_ref_mismatches,
-                        integrity.allocator_missing,
-                        integrity.allocator_below_used
-                    ));
-                }
-            }
-            Err(error) => {
-                evidence_consistent = false;
-                report.evidence_deletes_blocked = true;
-                report
-                    .errors
-                    .push(format!("evidence integrity reconciliation failed: {error}"));
-            }
-        }
-        // 结构性异常时不静默修正派生计数；只有证据一致性成立且确实存在计数漂移时才
-        // 重算全部 pin_state（对账已证明一致时跳过，避免每轮对 9 万+ 行做无谓更新）。
-        if evidence_consistent {
-            if needs_pin_reconcile {
-                if let Err(error) = crate::alert_evidence_store::reconcile_pin_states(pool).await {
-                    pin_state_ok = false;
                     report
                         .errors
-                        .push(format!("evidence pin state reconcile failed: {error}"));
+                        .push(format!("evidence integrity reconciliation failed: {error}"));
                 }
             }
+            // 结构性异常时不静默修正派生计数；只有证据一致性成立且确实存在计数漂移时才
+            // 重算全部 pin_state（对账已证明一致时跳过，避免每轮对 9 万+ 行做无谓更新）。
+            if evidence_consistent {
+                if needs_pin_reconcile {
+                    if let Err(error) =
+                        crate::alert_evidence_store::reconcile_pin_states(pool).await
+                    {
+                        pin_state_ok = false;
+                        report
+                            .errors
+                            .push(format!("evidence pin state reconcile failed: {error}"));
+                    }
+                }
+            } else {
+                pin_state_ok = false;
+            }
         } else {
+            evidence_consistent = false;
             pin_state_ok = false;
         }
-    } else {
-        evidence_consistent = false;
-        pin_state_ok = false;
+        // 健康判定：结构一致（阻断条件未触发）且无错误；计数漂移可由 pin_state 重算恢复，
+        // 下一轮无需强制复查（它与结构损坏不同，不会让删除越过引用保护）。
+        let healthy = evidence_consistent && pin_state_ok && report.errors.is_empty();
+        failures.reconcile_gate.mark(round, healthy);
     }
     let delete_safe = pin_state_ok && evidence_consistent;
 
@@ -1097,7 +1171,14 @@ async fn run_cycle_inner(
     }
 
     // 6) 证据字典回收：零引用且已过安全窗（默认 24h）的条目随 Retention 一起清理。
-    if pin_state_ok && evidence_consistent && allow_evidence_gc {
+    // 按 `evidence_gc_interval_rounds` 降频；仅在上次对账健康且本轮未出现阻断时执行。
+    if pin_state_ok
+        && evidence_consistent
+        && allow_evidence_gc
+        && failures.evidence_gc_gate.due(round, params.evidence_gc_interval_rounds)
+    {
+        report.evidence_gc_performed = true;
+        let mut gc_ok = true;
         if let Some(pool) = db.sqlite_pool() {
             let grace_cutoff = now
                 - TimeDelta::seconds(
@@ -1108,11 +1189,15 @@ async fn run_cycle_inner(
                     info!(removed, "evidence dictionary entries reclaimed after safety window");
                 }
                 Ok(_) => {}
-                Err(error) => report
-                    .errors
-                    .push(format!("evidence dictionary GC failed: {error}")),
+                Err(error) => {
+                    gc_ok = false;
+                    report
+                        .errors
+                        .push(format!("evidence dictionary GC failed: {error}"));
+                }
             }
         }
+        failures.evidence_gc_gate.mark(round, gc_ok);
     }
 
     // 增量 vacuum 不再以「本轮删过行」为前提：上一轮 DELETE 遗留的 freelist 只有真正
@@ -1452,11 +1537,10 @@ async fn delete_batches(
         let batch_limit = params
             .delete_batch_size
             .min((*row_budget).min(u64::from(u32::MAX)) as u32);
-        // 单批在写入高峰下可能短时遇到 SQLITE_BUSY（(code: 5) database is locked）：
-        // 仅对锁冲突做有界退避重试（最多 4 次），其它错误立即返回。
-        let mut deleted_opt = None;
-        let mut last_busy: Option<String> = None;
-        for attempt in 0..4u64 {
+    // 删除批次的锁冲突判定与退避（含 jitter，避免与写入方/其他任务同步撞锁）。
+    let mut deleted_opt = None;
+    let mut last_busy: Option<String> = None;
+    for attempt in 0..4u64 {
             match delete_one_batch(db, table, filter_sql, cutoff, batch_limit, exemptions).await {
                 Ok(deleted) => {
                     deleted_opt = Some(deleted);
@@ -1464,16 +1548,21 @@ async fn delete_batches(
                 }
                 Err(error)
                     if attempt < 3
-                        && (error.contains("database is locked")
+                        && (aegirn_app_common::error::is_lock_conflict_text(&error)
+                            || error.contains("database is locked")
                             || error.contains("code: 5")
                             || error.contains("SQLITE_BUSY")) =>
                 {
                     last_busy = Some(error);
-                    tokio::time::sleep(Duration::from_millis(150 * (attempt + 1))).await;
+                    let backoff = crate::batch_writer::backoff_with_jitter(
+                        150 * (attempt + 1),
+                        (attempt + 1) as u32,
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff)).await;
                 }
                 Err(error) => return Err(error),
             }
-        }
+    }
         let deleted = match deleted_opt {
             Some(deleted) => deleted,
             None => {
@@ -1558,21 +1647,33 @@ async fn delete_one_batch(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| e.to_string())?;
-    let mut deleted_alerts = false;
-    if table == "security_event" {
-        // 先在同一事务内取出将被删除的告警行，写删除墓碑（旧版本重放不得复活）。
-        let victim_sql = format!(
-            "SELECT event_id, event_type, payload FROM security_event WHERE rowid IN (\
-               SELECT rowid FROM security_event WHERE {filters} \
-               ORDER BY {time_col}, rowid LIMIT ?)"
-        );
-        let mut victims = sqlx::query_as::<_, (String, String, serde_json::Value)>(&victim_sql)
-            .bind(cutoff)
-            .bind(&safety_cutoff);
-        if let Some(json) = exemptions_json.as_deref() {
-            victims = victims.bind(json);
+
+    // 删除批次的统一谓词（在 DELETE 语句内一次性完成候选定位与删除）：
+    // 证据保护的最终防线：pin_state 缺失视为受保护，且无论 pin_state 计数如何，
+    // 反向索引存在引用即保护（防止计数漂移导致误删）。
+    // 不再先 SELECT victim 再重复执行同一谓词 DELETE：
+    // `DELETE ... WHERE rowid IN (SELECT ...) RETURNING ...` 只评估一次谓词，
+    // 并在同一语句内取回被删行（告警墓碑所需字段），把单批扫描成本从 2× 降到 1×，
+    // 同时保留 ORDER BY 的公平顺序。
+    let sql = format!(
+        "DELETE FROM {table} WHERE rowid IN (\
+           SELECT rowid FROM {table} WHERE {filters} \
+           ORDER BY {time_col}, rowid LIMIT ?)\
+         RETURNING {}",
+        match table {
+            "security_event" => "event_id, event_type, payload",
+            _ => "1",
         }
-        let victims = victims
+    );
+    let mut deleted_alerts = false;
+    let deleted: u64 = if table == "security_event" {
+        let mut query =
+            sqlx::query_as::<_, (String, String, serde_json::Value)>(&sql).bind(cutoff);
+        query = query.bind(&safety_cutoff);
+        if let Some(json) = exemptions_json.as_deref() {
+            query = query.bind(json);
+        }
+        let victims = query
             .bind(i64::from(limit))
             .fetch_all(&mut *tx)
             .await
@@ -1585,32 +1686,26 @@ async fn delete_one_batch(
                 deleted_alerts = true;
             }
         }
-    }
-
-    let sql = format!(
-        "DELETE FROM {table} WHERE rowid IN (\
-           SELECT rowid FROM {table} WHERE {filters} \
-           ORDER BY {time_col}, rowid LIMIT ?)"
-    );
-    let mut query = sqlx::query(&sql).bind(cutoff);
-    if table == "security_event" {
-        query = query.bind(&safety_cutoff);
-    }
-    if let Some(json) = exemptions_json.as_deref() {
-        query = query.bind(json);
-    }
-    let result = query
-        .bind(i64::from(limit))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        victims.len() as u64
+    } else {
+        let mut query = sqlx::query(&sql).bind(cutoff);
+        if let Some(json) = exemptions_json.as_deref() {
+            query = query.bind(json);
+        }
+        let result = query
+            .bind(i64::from(limit))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        result.rows_affected()
+    };
     if deleted_alerts {
         crate::alert_evidence_store::reconcile_pin_states_tx(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
     }
     tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(result.rows_affected())
+    Ok(deleted)
 }
 
 #[cfg(test)]
@@ -3301,6 +3396,272 @@ mod tests {
         .await;
         assert!(report2.errors.is_empty(), "{:?}", report2.errors);
         assert_eq!(report2.processes_deleted, 1);
+        db.close().await;
+    }
+
+    // ------------------------------------------------------------------
+    // 降频门控与 DELETE 单谓词物化测试
+    // ------------------------------------------------------------------
+
+    /// 门控纯逻辑：按轮次间隔放行；不健康强制每轮复查；首次必执行。
+    #[test]
+    fn throttle_gate_respects_interval_and_forced_recheck() {
+        let mut gate = ThrottleGate::default();
+        // 首次（last_round=0）放行，即使间隔很大。
+        assert!(gate.due(1, 10));
+        gate.mark(1, true);
+        assert!(!gate.due(2, 10), "healthy round 2 must be skipped");
+        assert!(!gate.due(10, 10), "round 10 is 9 rounds after round 1");
+        assert!(gate.due(11, 10), "round 11 reaches the 10-round interval");
+
+        // 不健康强制复查：即使间隔未到也执行。
+        gate.mark(11, false);
+        assert!(gate.due(12, 10), "unhealthy gate must force a recheck every round");
+        gate.mark(12, true);
+        assert!(!gate.due(13, 10));
+
+        // 间隔 1 / 0 都按每轮执行处理。
+        let mut every = ThrottleGate::default();
+        every.mark(1, true);
+        assert!(every.due(2, 1));
+        assert!(every.due(2, 0));
+    }
+
+    /// 降频：`reconcile_interval_rounds=3` 时仅第 1、4 轮执行对账（含 legacy 分类），
+    /// 中间轮仍可正常清理过期普通事件；GC 同理按间隔执行。
+    #[tokio::test]
+    async fn reconcile_and_gc_are_throttled_by_round_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("throttle.db")).await;
+        let old = Utc::now() - TimeDelta::hours(48);
+        let mut events = Vec::new();
+        for _ in 0..6 {
+            let mut event = mk(EventType::File, Severity::Low);
+            event.event_time = old;
+            events.push(event);
+        }
+        // 孤儿告警（缺源事件）用于证明 legacy 分类随对账轮次一起执行。
+        let mut orphan = mk(EventType::Alert, Severity::High);
+        orphan.event_time = old;
+        orphan.payload = serde_json::json!({
+            "rule_id": "throttle-orphan",
+            "rule_version": "1.0.0",
+            "source_event_ids": [uuid::Uuid::new_v4().to_string()]
+        });
+        events.push(orphan);
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &events)
+            .await
+            .unwrap();
+
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            delete_batch_size: 2,
+            max_batches_per_cycle: 10,
+            reconcile_interval_rounds: 3,
+            evidence_gc_interval_rounds: 3,
+            ..Default::default()
+        };
+        let mut failures = FailureCounters::default();
+
+        // 第 1 轮：首次对账，legacy 分类执行，孤儿被标记，普通事件全部删完。
+        let first = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert!(first.evidence_reconcile_performed, "first round must reconcile");
+        assert!(first.evidence_gc_performed, "first round must run evidence GC");
+        assert_eq!(first.legacy_newly_marked, 1, "legacy classification runs with reconcile");
+        assert_eq!(first.ordinary_events_deleted, 6, "all expired ordinary events removed in round 1");
+
+        // 补充 4 条新的过期普通事件，用于证明对账/GC 被跳过的轮次仍能正常删除。
+        let mut more = Vec::new();
+        for _ in 0..4 {
+            let mut event = mk(EventType::File, Severity::Low);
+            event.event_time = old;
+            more.push(event);
+        }
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &more)
+            .await
+            .unwrap();
+
+        // 第 2、3 轮：跳过对账与 GC，但仍能删除过期普通事件。
+        let second = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert!(!second.evidence_reconcile_performed, "round 2 must skip reconcile");
+        assert!(!second.evidence_gc_performed, "round 2 must skip evidence GC");
+        assert_eq!(second.ordinary_events_deleted, 4, "deletion continues while reconcile is throttled");
+        let third = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(third.errors.is_empty(), "{:?}", third.errors);
+        assert!(!third.evidence_reconcile_performed);
+        assert!(!third.evidence_gc_performed);
+        assert_eq!(third.ordinary_events_deleted, 0);
+
+        // 第 4 轮：到达间隔，重新执行对账与 GC。
+        let fourth = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(fourth.errors.is_empty(), "{:?}", fourth.errors);
+        assert!(fourth.evidence_reconcile_performed, "round 4 must reconcile again");
+        assert!(fourth.evidence_gc_performed, "round 4 must run evidence GC again");
+        assert_eq!(fourth.legacy_newly_marked, 0, "legacy marking is idempotent");
+
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM security_event WHERE event_type = 'file'",
+        )
+        .fetch_one(db.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "all expired ordinary events removed across throttled rounds");
+        db.close().await;
+    }
+
+    /// 降频不得削弱安全语义：对账轮次发现结构性不一致后，后续未到间隔的轮次
+    /// 仍被强制复查并持续阻断删除；修复后第一轮即恢复删除。
+    #[tokio::test]
+    async fn throttled_reconcile_forces_recheck_while_unhealthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("throttle-unsafe.db")).await;
+        let old = Utc::now() - TimeDelta::hours(48);
+        let mut evidence = mk(EventType::File, Severity::Low);
+        evidence.event_time = old;
+        let evidence_id = evidence.event_id.to_string();
+        let mut ordinary = mk(EventType::File, Severity::Low);
+        ordinary.event_time = old;
+        let mut alert = mk(EventType::Alert, Severity::High);
+        alert.event_time = old;
+        alert.payload = serde_json::json!({
+            "rule_id": "throttle-unsafe",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence_id]
+        });
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[evidence, ordinary, alert])
+            .await
+            .unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        // 破坏反向索引 → 结构性阻断。
+        sqlx::query("DELETE FROM alert_evidence_index")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            reconcile_interval_rounds: 100,
+            evidence_gc_interval_rounds: 100,
+            ..Default::default()
+        };
+        let mut failures = FailureCounters::default();
+        let first = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(first.evidence_deletes_blocked);
+        assert_eq!(first.ordinary_events_deleted, 0);
+
+        // 第 2 轮本应被 100 轮间隔跳过，但上次不健康 → 强制复查并继续阻断。
+        let second = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(second.evidence_reconcile_performed, "unhealthy gate forces reconcile");
+        assert!(second.evidence_deletes_blocked);
+        assert_eq!(second.ordinary_events_deleted, 0, "deletion stays blocked while inconsistent");
+
+        // 修复反向索引（按字典重新插入缺失的反向索引行），随后下一轮必须立即解除阻断。
+        let alert_id: String = sqlx::query_scalar(
+            "SELECT alert_id FROM alert_evidence_ref_v2 LIMIT 1",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT OR IGNORE INTO alert_evidence_index (pin_id, alert_id) \
+             SELECT m.pin_id, ? FROM evidence_id_map m WHERE m.evidence_id = ?",
+        )
+        .bind(&alert_id)
+        .bind(&evidence_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let third = run_cycle(&db, &guard, &params, &mut failures, None, None, Ok(0)).await;
+        assert!(third.evidence_reconcile_performed, "still unhealthy on entry → recheck");
+        assert!(!third.evidence_deletes_blocked, "repaired index unblocks deletion: {:?}", third.errors);
+        assert_eq!(third.ordinary_events_deleted, 1);
+        db.close().await;
+    }
+
+    /// DELETE 单谓词物化（RETURNING）保持引用保护语义：
+    /// 被告警引用的证据仍保留，未被引用的普通事件被删除，且告警墓碑正确写入。
+    #[tokio::test]
+    async fn single_statement_delete_preserves_evidence_protection_and_alert_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::test_support::connect_sqlite(&dir.path().join("delete-returning.db")).await;
+        let old = Utc::now() - TimeDelta::hours(48);
+        let mut evidence = mk(EventType::File, Severity::Low);
+        evidence.event_time = old;
+        let evidence_id = evidence.event_id.to_string();
+        let mut ordinary = mk(EventType::File, Severity::Low);
+        ordinary.event_time = old;
+        let ordinary_id = ordinary.event_id.to_string();
+        let mut alert = mk(EventType::Alert, Severity::High);
+        // 告警置于受保护数据 90 天保留期之外（100 天前），使其进入受保护删除路径。
+        // 注意：写入后再 UPDATE event_time 会被 alert_evidence_ref_v2 的复合外键
+        // (alert_id, alert_time) REFERENCES security_event(event_id, event_time) 拦截，
+        // 因此必须在写入前设置。
+        alert.event_time = Utc::now() - TimeDelta::days(100);
+        alert.payload = serde_json::json!({
+            "rule_id": "delete-returning",
+            "rule_version": "1.0.0",
+            "source_event_ids": [evidence_id]
+        });
+        let alert_id = alert.event_id.to_string();
+        crate::BatchWriter::new(Default::default())
+            .unwrap()
+            .write_batch(&db, &[evidence, ordinary, alert])
+            .await
+            .unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        // 告警版本状态的时间基线不参与校验逻辑；直接跑一轮清理。
+        let guard = CapacityGuard::new(0, 80);
+        let params = RetentionParams {
+            event_retention_hours: Some(1),
+            protected_retention_days: 90,
+            delete_batch_size: 10,
+            max_batches_per_cycle: 10,
+            ..Default::default()
+        };
+        let report = run_cycle(&db, &guard, &params, &mut FailureCounters::default(), None, None, Ok(0)).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!report.evidence_deletes_blocked);
+        assert_eq!(report.ordinary_events_deleted, 1, "only unreferenced ordinary event deleted");
+        assert_eq!(report.protected_events_deleted, 1, "expired alert deleted");
+        let ordinary_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                .bind(&ordinary_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(ordinary_left, 0);
+        let evidence_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                .bind(&evidence_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(evidence_left, 1, "alert-referenced evidence must survive");
+        let alert_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM security_event WHERE event_id = ?")
+                .bind(&alert_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(alert_left, 0, "expired alert deleted");
+        let tombstone: i64 = sqlx::query_scalar(
+            "SELECT tombstone FROM alert_version_state WHERE alert_id = ?",
+        )
+        .bind(&alert_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(tombstone, 1, "deleted alert must leave a tombstone");
         db.close().await;
     }
 }

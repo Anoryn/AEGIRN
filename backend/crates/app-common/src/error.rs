@@ -59,9 +59,86 @@ impl AEGIRNError {
     }
 
     /// 是否属于可重试错误。
+    ///
+    /// 只有**瞬态**数据库错误（SQLITE_BUSY / SQLITE_LOCKED、事务启动/提交时的短时竞争、
+    /// 超时、IO）才可重试；真正的数据库错误（约束冲突、语法/模式错误、只读、磁盘满、
+    /// 损坏、触发器 RAISE、库连接已关闭等）立即失败，不再无意义地重试 3 次拖慢写入。
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Database(_) | Self::Timeout | Self::Io(_))
+        match self {
+            Self::Timeout | Self::Io(_) => true,
+            Self::Database(message) => is_transient_database_error(message),
+            _ => false,
+        }
     }
+
+    /// 锁冲突（SQLITE_BUSY / SQLITE_LOCKED / database is locked）专用判定。
+    ///
+    /// 删除重试等只对锁冲突退避的场景使用，避免把其它瞬态错误误判为锁竞争。
+    pub fn is_lock_conflict(&self) -> bool {
+        match self {
+            Self::Database(message) => is_lock_conflict_text(message),
+            _ => false,
+        }
+    }
+}
+
+/// SQLite 瞬态错误文本判定（供 `is_retryable` 与外部调用方共用）。
+///
+/// 同时识别 SQLite 扩展错误码的 `(code: N)` 形式与 sqlx 的固定前缀文本；
+/// 判定只看错误文本，不区分错误来源。注意 `SQLITE_BUSY` 的不同扩展码
+/// （5、261、517、773）都属于可重试竞争。
+pub fn is_transient_database_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if is_lock_conflict_text(message) {
+        return true;
+    }
+    // 磁盘满/磁盘 IO 错误与悲观锁一样，等空间/等观测窗口恢复后可以重试。
+    lower.contains("database or disk is full")
+        || lower.contains("sqlite_full")
+        || lower.contains("code: 13")
+        || lower.contains("disk i/o error")
+        || lower.contains("sqlite_ioerr")
+        || lower.contains("database table is locked")
+        // 连接池瞬时状态：只有超时等竞争型状态可重试。
+        // `attempted to acquire a connection on a closed pool`（sqlx PoolClosed）是确定性
+        // 生命周期终态（数据库已关闭、服务停用/迁移中），不是锁竞争，重试 3 次无意义，
+        // 必须快速失败；`pool closed` 文本仅作为其它实现的兼容匹配，不再被 sqlx 的真实
+        // 文本命中。
+        || lower.contains("pool timed out")
+        || lower.contains("pooltimedout")
+}
+
+/// 连接池已关闭（sqlx `PoolClosed` / `PoolTimedOut` 的文本形式）——确定性生命周期错误，不可重试。
+pub fn is_pool_closed_text(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("closed pool")
+        || lower.contains("pool closed")
+        || lower.contains("poolclosed")
+}
+
+/// 锁冲突文本判定：SQLITE_BUSY(5) / SQLITE_LOCKED(6) 及其扩展码，或 sqlx 文本。
+pub fn is_lock_conflict_text(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("sqlite_busy")
+        || lower.contains("sqlite_locked")
+        || lower.contains("database schema is locked")
+    {
+        return true;
+    }
+    // sqlx 的 Database 错误文本形如 "... (code: 5)" / "(code: 517)"。
+    // 5=SQLITE_BUSY, 6=SQLITE_LOCKED, 261=SQLITE_BUSY_RECOVERY, 262=SQLITE_LOCKED_SHAREDCACHE,
+    // 517=SQLITE_BUSY_SNAPSHOT, 518=SQLITE_LOCKED_VTAB, 773=SQLITE_BUSY_TIMEOUT。
+    const BUSY_CODES: [&str; 6] = [
+        "(code: 5)",
+        "(code: 6)",
+        "(code: 261)",
+        "(code: 262)",
+        "(code: 517)",
+        "(code: 773)",
+    ];
+    BUSY_CODES.iter().any(|code| lower.contains(code))
 }
 
 pub type AEGIRNResult<T> = Result<T, AEGIRNError>;
@@ -224,10 +301,41 @@ mod tests {
 
     #[test]
     fn retryable_classification() {
-        assert!(AEGIRNError::Database("down".into()).is_retryable());
+        // 瞬态/锁冲突：可重试。
+        assert!(AEGIRNError::Database("database is locked".into()).is_retryable());
+        assert!(AEGIRNError::Database("error returned from database: (code: 5) database is locked".into()).is_retryable());
+        assert!(AEGIRNError::Database("error returned from database: (code: 517) database is locked".into()).is_retryable());
+        assert!(AEGIRNError::Database("database or disk is full".into()).is_retryable());
         assert!(AEGIRNError::Timeout.is_retryable());
+        // 确定性数据库错误：不可重试（避免无意义重试 3 次）。
+        assert!(!AEGIRNError::Database("forced drop_record failure".into()).is_retryable());
+        assert!(!AEGIRNError::Database("batch insert failed: UNIQUE constraint failed".into()).is_retryable());
+        assert!(!AEGIRNError::Database("no such table: x".into()).is_retryable());
+        assert!(!AEGIRNError::Database("attempt to write a readonly database".into()).is_retryable());
         assert!(!AEGIRNError::Auth("bad token".into()).is_retryable());
         assert!(!AEGIRNError::InvalidInput("bad".into()).is_retryable());
+        // 已关闭连接池是确定的生命周期终态（服务停用/关闭后的写竞争），重试无意义。
+        assert!(!AEGIRNError::Database(
+            "begin immediate sqlite transaction failed: error communicating with database: attempted to acquire a connection on a closed pool".into()
+        )
+        .is_retryable());
+        // 连接池获取超时属于竞争型瞬态，仍可重试。
+        assert!(AEGIRNError::Database(
+            "begin immediate sqlite transaction failed: pool timed out while waiting for an open connection".into()
+        )
+        .is_retryable());
+    }
+
+    #[test]
+    fn lock_conflict_classification_is_scoped() {
+        assert!(AEGIRNError::Database("database is locked".into()).is_lock_conflict());
+        assert!(AEGIRNError::Database("(code: 5) database is locked".into()).is_lock_conflict());
+        assert!(AEGIRNError::Database("(code: 517)".into()).is_lock_conflict());
+        assert!(AEGIRNError::Database("SQLITE_BUSY".into()).is_lock_conflict());
+        // 非锁冲突的瞬态错误可重试，但不是锁冲突。
+        assert!(!AEGIRNError::Database("database or disk is full".into()).is_lock_conflict());
+        assert!(!AEGIRNError::Timeout.is_lock_conflict());
+        assert!(!AEGIRNError::Database("forced failure".into()).is_lock_conflict());
     }
 
     #[test]

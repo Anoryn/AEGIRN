@@ -169,6 +169,18 @@ pub struct MaintenanceConfig {
     /// 默认 `false`。检测、关联与内存实时侧不受影响——只影响持久化层是否落库；
     /// 高严重度（>= High）、非聚合首报告警与普通事件不受该削减影响。
     pub suppress_low_value_on_pressure: bool,
+    /// 证据完整性对账（含 legacy 孤儿分类与 pin_state 重算）的最小轮次间隔。
+    ///
+    /// 对账是全表级只读扫描（当前库 45 万事件 + 13 万证据字典规模下单轮可达数十秒），
+    /// 无需每轮执行：默认每 10 轮执行一次（按 300s 周期约 50 分钟一次），
+    /// 上一轮对账不健康时自动忽略间隔、每轮复查（持续阻断危险删除并尽快恢复）。
+    /// `1` = 每轮执行（兼容旧行为）。校验范围 1..=1000。
+    pub reconcile_interval_rounds: u32,
+    /// 证据字典 GC（零引用且过安全窗的字典条目回收）的最小轮次间隔。
+    ///
+    /// 当前库全部 13 万字典条目 `ref_count>0`，每轮 GC 都是空跑；
+    /// 默认每 5 轮执行一次，失败后下一轮自动复查。`1` = 每轮执行。校验范围 1..=1000。
+    pub evidence_gc_interval_rounds: u32,
 }
 
 impl Default for MaintenanceConfig {
@@ -214,6 +226,10 @@ impl Default for MaintenanceConfig {
             // 默认关闭激进行为：缺省部署不产生新的自动删除或持久化削减。
             auto_cleanup_on_pressure: false,
             suppress_low_value_on_pressure: false,
+            // 对账/GC 降频缺省：每 10 轮对账一次、每 5 轮字典 GC 一次；
+            // 上一轮不健康时门控忽略间隔强制复查，不牺牲引用保护语义。
+            reconcile_interval_rounds: 10,
+            evidence_gc_interval_rounds: 5,
         }
     }
 }
@@ -273,6 +289,16 @@ impl MaintenanceConfig {
         if self.db_critical_reserve_pct > 50 {
             return Err(AEGIRNError::Config(
                 "maintenance.db_critical_reserve_pct must be in 0..=50".to_string(),
+            ));
+        }
+        if self.reconcile_interval_rounds == 0 || self.reconcile_interval_rounds > 1000 {
+            return Err(AEGIRNError::Config(
+                "maintenance.reconcile_interval_rounds must be in 1..=1000".to_string(),
+            ));
+        }
+        if self.evidence_gc_interval_rounds == 0 || self.evidence_gc_interval_rounds > 1000 {
+            return Err(AEGIRNError::Config(
+                "maintenance.evidence_gc_interval_rounds must be in 1..=1000".to_string(),
             ));
         }
         Ok(())
@@ -521,6 +547,10 @@ pub struct DatabaseConfig {
     /// SQLite 数据库文件位置（相对路径基于 data_root）。
     pub sqlite_path: String,
     /// SQLite busy_timeout（毫秒）。
+    ///
+    /// 写锁竞争（批量写入、Retention 删批、checkpoint）在 WAL 下可能持续数秒；
+    /// 5s 在 2000 行/批的删除事务与高写入并发时会导致 `database is locked` 整轮失败，
+    /// 默认提高到 10s 以吸收一次完整删批事务的持锁时间，同时仍在请求超时（10s）量级内。
     pub busy_timeout_ms: u64,
 }
 
@@ -530,7 +560,7 @@ impl Default for DatabaseConfig {
             backend: DatabaseBackend::Sqlite,
             migrate_on_start: true,
             sqlite_path: "var/aegirn.db".to_string(),
-            busy_timeout_ms: 5_000,
+            busy_timeout_ms: 10_000,
         }
     }
 }
@@ -819,5 +849,42 @@ mod tests {
         bad.maintenance.db_strict_pct = 0;
         bad.maintenance.db_critical_reserve_pct = 0;
         bad.validate().unwrap();
+    }
+
+    /// 维护降频参数默认值、兼容旧配置与越界拒绝；数据库 busy_timeout 默认提升到 10s。
+    #[test]
+    fn maintenance_throttle_and_busy_timeout_defaults() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.maintenance.reconcile_interval_rounds, 10);
+        assert_eq!(cfg.maintenance.evidence_gc_interval_rounds, 5);
+        assert_eq!(cfg.database.busy_timeout_ms, 10_000);
+        cfg.validate().unwrap();
+
+        // 旧配置缺字段：按默认加载，busy_timeout_ms 仅在显式给出时才使用旧值。
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"maintenance":{"reconcile_interval_rounds":1},"database":{"busy_timeout_ms":5000}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.maintenance.reconcile_interval_rounds, 1, "1 = 每轮，合法");
+        assert_eq!(legacy.maintenance.evidence_gc_interval_rounds, 5);
+        assert_eq!(legacy.database.busy_timeout_ms, 5000);
+        legacy.validate().unwrap();
+
+        // 越界拒绝。
+        let mut bad = AppConfig::default();
+        bad.maintenance.reconcile_interval_rounds = 0;
+        assert_eq!(bad.validate().unwrap_err().code(), "E_CONFIG");
+        bad.maintenance.reconcile_interval_rounds = 1001;
+        assert_eq!(bad.validate().unwrap_err().code(), "E_CONFIG");
+        bad.maintenance.reconcile_interval_rounds = 10;
+        bad.maintenance.evidence_gc_interval_rounds = 0;
+        assert_eq!(bad.validate().unwrap_err().code(), "E_CONFIG");
+        bad.maintenance.evidence_gc_interval_rounds = 1001;
+        assert_eq!(bad.validate().unwrap_err().code(), "E_CONFIG");
+        bad.maintenance.evidence_gc_interval_rounds = 5;
+        bad.database.busy_timeout_ms = 60_001;
+        assert_eq!(bad.validate().unwrap_err().code(), "E_CONFIG");
+        bad.database.busy_timeout_ms = 99;
+        assert_eq!(bad.validate().unwrap_err().code(), "E_CONFIG");
     }
 }

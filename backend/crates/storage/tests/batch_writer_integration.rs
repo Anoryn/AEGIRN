@@ -71,7 +71,9 @@ async fn batch_insert_is_idempotent() {
     let metrics = writer.metrics();
     assert_eq!(metrics.batches_failed, 1);
     assert_eq!(metrics.event_persist_failed, 2);
-    assert_eq!(metrics.event_retry, 3);
+    // 连接池关闭（sqlx PoolClosed）是确定性生命周期终态，不是锁竞争/瞬态错误：
+    // 重试分类修复后应快速失败，不再空转 3 次重试。
+    assert_eq!(metrics.event_retry, 0);
     assert_eq!(metrics.event_persisted, 2);
     assert_eq!(metrics.write_latency.unwrap().count, 3);
 }

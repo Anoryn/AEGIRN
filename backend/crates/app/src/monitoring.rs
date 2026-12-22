@@ -763,8 +763,8 @@ pub(crate) fn other_storage_bytes(paths: &ResolvedPaths) -> Result<u64, String> 
     Ok(total)
 }
 
-/// 由维护配置映射清理参数（周期清理与加压边沿清理共用同一口径）。
-fn retention_params_from(config: &MaintenanceConfig) -> RetentionParams {
+/// 由维护配置映射清理参数（周期清理、加压边沿清理与人工触发共用同一口径）。
+pub(crate) fn retention_params_from(config: &MaintenanceConfig) -> RetentionParams {
     RetentionParams {
         delete_batch_size: config.delete_batch_size,
         max_batches_per_cycle: config.max_batches_per_cycle,
@@ -778,6 +778,8 @@ fn retention_params_from(config: &MaintenanceConfig) -> RetentionParams {
         cleanup_time_budget_ms: config.cleanup_time_budget_ms,
         // 周期总行数硬预算：任何配置组合下单周期删除不超过 100,000 行。
         max_rows_per_cycle: aegirn_storage::MAX_ROWS_PER_CYCLE,
+        reconcile_interval_rounds: config.reconcile_interval_rounds,
+        evidence_gc_interval_rounds: config.evidence_gc_interval_rounds,
     }
 }
 

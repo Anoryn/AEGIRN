@@ -7,7 +7,7 @@
   },
   "database": {
     "sqlite_path": "var/aegirn.db",
-    "busy_timeout_ms": 5000,
+    "busy_timeout_ms": 10000,
     "migrate_on_start": true
   },
   "collection": {
@@ -114,7 +114,9 @@
     "log_max_total_bytes": 52428800,
     "db_capacity_bytes": 1610612736,
     "db_warning_pct": 80,
-    "max_consecutive_failures": 3
+    "max_consecutive_failures": 3,
+    "reconcile_interval_rounds": 10,
+    "evidence_gc_interval_rounds": 5
   },
   "llm": {
     "enabled": true,

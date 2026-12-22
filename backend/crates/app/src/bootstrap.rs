@@ -304,19 +304,8 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     // （POST /api/v1/maintenance/retention/run）；每次最多 3 轮、每轮最多
     // 100,000 行的硬限制由 storage 层与本入口共同保证。
     if let Some(db) = monitor.database() {
-        let retention_params = aegirn_storage::RetentionParams {
-            delete_batch_size: config.maintenance.delete_batch_size,
-            max_batches_per_cycle: config.maintenance.max_batches_per_cycle,
-            event_retention_days: config.maintenance.event_retention_days,
-            event_retention_hours: config.maintenance.event_retention_hours,
-            protected_retention_days: config.maintenance.protected_retention_days,
-            process_retention_days: config.maintenance.process_retention_days,
-            stat_retention_days: config.maintenance.stat_retention_days,
-            max_consecutive_failures: config.maintenance.max_consecutive_failures,
-            disk_free_floor_bytes: config.maintenance.disk_free_floor_bytes,
-            cleanup_time_budget_ms: config.maintenance.cleanup_time_budget_ms,
-            max_rows_per_cycle: aegirn_storage::MAX_ROWS_PER_CYCLE,
-        };
+        // 与自动调度共用同一参数映射，避免两处构造漂移。
+        let retention_params = crate::monitoring::retention_params_from(&config.maintenance);
         let probe_paths = paths.clone();
         let other_storage_probe: aegirn_app_api::maintenance::OtherStorageProbe = Arc::new(move || {
             crate::monitoring::other_storage_bytes(&probe_paths)

@@ -25,6 +25,33 @@ use crate::evidence_pins::EvidencePinSet;
 use crate::repositories::ProcessRepository;
 use crate::retention::CapacityGuard;
 
+/// 为指数退避加入抖动（jitter），避免多个写线程 / 并发任务在同一时刻同时醒来再次撞锁。
+///
+/// `attempt` 从 1 开始；无状态随机源（纳秒时间 + 进程内计数 + 线程 id 混合）足以打散
+/// 同一毫秒内的重试尖峰，不引入新依赖。抖动范围 [0, backoff/2]，退避不会低于基础值，
+/// 不会高于 1.5 倍，保持最坏等待有界。
+pub(crate) fn backoff_with_jitter(backoff_ms: u64, attempt: u32) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(0);
+    if backoff_ms == 0 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut mixed = nanos
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(attempt).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    // splitmix64 收尾，避免时间低位的规律性。
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^= mixed >> 31;
+    let span = (backoff_ms / 2).max(1);
+    backoff_ms.saturating_add(mixed % span)
+}
+
 /// 批量写入配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -729,7 +756,10 @@ impl BatchWriter {
                         return Err(err);
                     }
                     attempt += 1;
-                    let backoff = self.config.retry_base_ms * (1u64 << (attempt - 1));
+                    let backoff = crate::batch_writer::backoff_with_jitter(
+                        self.config.retry_base_ms * (1u64 << (attempt - 1)),
+                        attempt,
+                    );
                     warn!(
                         attempt = attempt,
                         backoff_ms = backoff,
@@ -956,6 +986,34 @@ fn validate_event_columns(events: &[UnifiedEvent]) -> AEGIRNResult<()> {
 mod tests {
     use super::*;
     use crate::retention::CapacityState;
+
+    #[test]
+    fn backoff_jitter_stays_within_bounded_window() {
+        // 0 不放大抖动，直接返回 0。
+        assert_eq!(backoff_with_jitter(0, 1), 0);
+        for base in [1u64, 2, 100, 400, 1_600, 5_000] {
+            let upper = base + (base / 2).max(1);
+            for attempt in 1..=4 {
+                let value = backoff_with_jitter(base, attempt);
+                assert!(
+                    value >= base && value <= upper,
+                    "base={base} attempt={attempt} value={value} upper={upper}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backoff_jitter_spreads_retries_within_the_same_millisecond() {
+        let base = 400u64;
+        let samples: std::collections::HashSet<u64> =
+            (0..32).map(|_| backoff_with_jitter(base, 1)).collect();
+        assert!(
+            samples.len() > 1,
+            "抖动应让同一毫秒内的并发重试分散，实际样本={samples:?}"
+        );
+        assert!(samples.iter().all(|v| (base..=base + base / 2).contains(v)));
+    }
 
     #[tokio::test]
     async fn committed_identifier_columns_match_the_event() {
