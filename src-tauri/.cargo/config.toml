@@ -1,7 +1,7 @@
 # AEGIRN 统一路径策略（桌面壳工作区）
 #
 # - target 目录通过 src-tauri/target 的 NTFS junction 指向
-#   D:\AEGIRN Security-cargo-cache-<hash>\src-tauri-target（见 scripts/README-cargo.md）。
+#   E:\Anoryn\AEGIRN Security-cargo-cache-<hash>\src-tauri-target（见 scripts/README-cargo.md）。
 # - 临时目录固定到 D 盘，避免 rustc/链接器写 C 盘 TEMP。
 [env]
 TMP = { value = "D:/AEGIRN/data/temp", force = true }

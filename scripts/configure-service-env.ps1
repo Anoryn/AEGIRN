@@ -36,7 +36,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 # the folder rename; no hardcoded product-name directory is involved.
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $ConfigPath = Join-Path $RepoRoot 'backend\config.json'
-$DataDir = 'D:\AEGIRN\data\runtime'
+$DataDir = 'E:\Anoryn\AEGIRN\data\runtime'
 
 if (-not (Test-Path -LiteralPath $ConfigPath)) {
     Write-Error "Config file not found: $ConfigPath"

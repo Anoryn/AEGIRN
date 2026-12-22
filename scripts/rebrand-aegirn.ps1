@@ -14,7 +14,7 @@
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\rebrand-aegirn.ps1
-    powershell -ExecutionPolicy Bypass -File .\scripts\rebrand-aegirn.ps1 -Root D:\AEGIRN
+    powershell -ExecutionPolicy Bypass -File .\scripts\rebrand-aegirn.ps1 -Root E:\Anoryn\AEGIRN
 #>
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot)
