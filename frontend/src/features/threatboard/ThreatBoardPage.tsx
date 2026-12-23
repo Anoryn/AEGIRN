@@ -232,7 +232,7 @@ export default function ThreatBoardPage() {
                     <button
                       type="button"
                       onClick={() => setSelection({ kind: 'alert', alert })}
-                      data-testid="board-timeline-item"
+                     
                     >
                       <Tag color={level.color}>{level.label}</Tag>
                       <strong>{alert.rule_id}</strong>

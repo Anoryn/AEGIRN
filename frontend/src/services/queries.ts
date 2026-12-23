@@ -12,7 +12,6 @@ import {
   decodeProcessDetail,
   decodeRiskEventDetail,
   decodeMonitoringSnapshot,
-  decodePipelineStatus,
   decodeProcessPage,
   decodeQuarantineList,
   decodeRiskEventEvidence,
@@ -68,13 +67,6 @@ export function useHealthQuery(refetchInterval: number | false = 60_000) {
 export function useMonitoringMetricsQuery(refetchInterval: number | false = 5_000) {
   const path = '/api/v1/pipeline/metrics';
   return useApiQuery(queryKeys.monitoring.metrics(path), path, decodeMonitoringSnapshot, {
-    refetchInterval,
-  });
-}
-
-export function usePipelineStatusQuery(refetchInterval: number | false = 5_000) {
-  const path = '/api/v1/pipeline/status';
-  return useApiQuery(queryKeys.monitoring.status(path), path, decodePipelineStatus, {
     refetchInterval,
   });
 }

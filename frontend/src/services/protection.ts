@@ -1,5 +1,5 @@
 import type { ProtectionPolicy } from '../types/api';
-import { apiGet, apiPut } from './http';
+import { apiPut } from './http';
 
 export const PROTECTION_POLICY_PATH = '/api/v1/protection/policy';
 
@@ -38,10 +38,6 @@ export function decodeProtectionPolicy(value: unknown): ProtectionPolicy {
 function toRequestBody(policy: ProtectionPolicy): ProtectionPolicy {
   const decoded = decodeProtectionPolicy(policy);
   return decoded;
-}
-
-export async function fetchProtectionPolicy(): Promise<ProtectionPolicy> {
-  return decodeProtectionPolicy(await apiGet<unknown>(PROTECTION_POLICY_PATH));
 }
 
 export async function updateProtectionPolicy(policy: ProtectionPolicy): Promise<ProtectionPolicy> {

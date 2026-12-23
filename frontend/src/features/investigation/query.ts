@@ -9,7 +9,6 @@ import type {
 /** 与后端契约一致：关联查询时间跨度上限 7 天。 */
 export const MAX_WINDOW_DAYS = 7;
 export const DEFAULT_WINDOW_HOURS = 24;
-export const MAX_LIMIT = 100;
 
 export type CorrelationEntityType = 'process' | 'ip' | 'domain' | 'alert';
 
@@ -36,27 +35,6 @@ export function processBundlePath(instanceId: string, input: CorrelationQueryWin
   return `/api/v1/correlation/processes/${encodeURIComponent(instanceId)}?${params.toString()}`;
 }
 
-/** GET /api/v1/correlation/processes?pid=&device_id=（PID 只在单设备命名空间内有意义） */
-export function pidHistoryPath(
-  pid: number,
-  deviceId: string | null,
-  start: string,
-  end: string,
-): string {
-  const params = new URLSearchParams({ pid: String(pid), start, end });
-  if (deviceId) params.set('device_id', deviceId);
-  return `/api/v1/correlation/processes?${params.toString()}`;
-}
-
-/**
- * GET /api/v1/correlation/events/{event_id}?event_time=
- * 事件主键为 (event_id, event_time)，事件时间必须一并给出，不做推测。
- */
-export function eventProcessPath(eventId: string, eventTime: string): string {
-  const params = new URLSearchParams({ event_time: eventTime });
-  return `/api/v1/correlation/events/${encodeURIComponent(eventId)}?${params.toString()}`;
-}
-
 export function ipBundlePath(address: string, input: CorrelationQueryWindow): string {
   const params = new URLSearchParams();
   appendWindow(params, input);
@@ -73,16 +51,6 @@ export function alertBundlePath(eventId: string, input: CorrelationQueryWindow):
   const params = new URLSearchParams();
   appendWindow(params, input);
   return `/api/v1/correlation/alerts/${encodeURIComponent(eventId)}?${params.toString()}`;
-}
-
-export function unifiedTimelinePath(
-  entity: CorrelationEntityType,
-  entityId: string,
-  input: CorrelationQueryWindow,
-): string {
-  const params = new URLSearchParams({ entity, entity_id: entityId });
-  appendWindow(params, input);
-  return `/api/v1/correlation/timeline?${params.toString()}`;
 }
 
 /** 默认窗口：最近 24 小时。JSON 检索型关联在更大窗口下会显著变慢，默认保守。 */

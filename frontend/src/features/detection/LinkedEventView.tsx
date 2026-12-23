@@ -67,7 +67,7 @@ export default function LinkedEventView({
       : null;
 
   return (
-    <Space direction="vertical" size={12} style={{ width: '100%' }} data-testid="linked-event-view">
+    <Space direction="vertical" size={12} style={{ width: '100%' }}>
       <Space wrap>
         <Button size="small" icon={<ArrowLeftOutlined />} onClick={onBack}>
           返回风险事件详情
@@ -92,7 +92,7 @@ export default function LinkedEventView({
         </Descriptions.Item>
       </Descriptions>
 
-      {loading && <Card loading data-testid="linked-event-loading" />}
+      {loading && <Card loading />}
 
       {notFound && (
         <Alert

@@ -130,7 +130,7 @@ export default function ThreatGraph({ model, height = 480, onSelectNode }: Props
       <Empty
         description="当前时间窗内没有可展示的关联数据"
         image={Empty.PRESENTED_IMAGE_SIMPLE}
-        data-testid="threat-graph-empty"
+       
       />
     );
   }
@@ -140,7 +140,7 @@ export default function ThreatGraph({ model, height = 480, onSelectNode }: Props
       <Empty
         description="当前环境不支持 canvas，关系图不可用；下方告警时间线与节点详情仍可使用"
         image={Empty.PRESENTED_IMAGE_SIMPLE}
-        data-testid="threat-graph-unavailable"
+       
       />
     );
   }
@@ -150,7 +150,7 @@ export default function ThreatGraph({ model, height = 480, onSelectNode }: Props
       <div
         ref={containerRef}
         style={{ width: '100%', height }}
-        data-testid="threat-graph"
+       
       />
       <div className="graph-caption">
         节点颜色：红=严重、橙=高、黄=中、灰绿=正常/低；连线为接口真实字段建立的

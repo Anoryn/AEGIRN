@@ -108,7 +108,7 @@ export default function RiskEventDetail({
   const addresses = summarizeEvidenceAddresses(detail?.evidence ?? null);
 
   return (
-    <Space direction="vertical" size={14} style={{ width: '100%' }} data-testid="risk-event-detail">
+    <Space direction="vertical" size={14} style={{ width: '100%' }}>
       <Descriptions size="small" column={1} bordered>
         <Descriptions.Item label="事件 ID">
           <Typography.Text code copyable>
@@ -174,7 +174,7 @@ export default function RiskEventDetail({
       </Descriptions>
 
       {error && <Alert type="error" showIcon message="详情不可用" description={error} />}
-      {loading && <Card loading data-testid="risk-event-detail-loading" />}
+      {loading && <Card loading />}
 
       {detail && !loading && (
         <>

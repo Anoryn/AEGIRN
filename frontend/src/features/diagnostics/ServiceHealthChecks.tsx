@@ -190,7 +190,7 @@ export default function ServiceHealthChecks() {
   }
 
   return (
-    <section className="service-checks" data-testid="service-health-checks" aria-label="服务健康自检">
+    <section className="service-checks" aria-label="服务健康自检">
       <h3 style={{ margin: '0 0 6px' }}>服务健康自检</h3>
       <ul style={{ listStyle: 'none', padding: 0, margin: '0 0 10px' }}>
         {checks.map((check) => {
@@ -198,7 +198,6 @@ export default function ServiceHealthChecks() {
           return (
             <li
               key={check.id}
-              data-testid={`health-check-${check.id}`}
               data-status={check.status}
               style={{ display: 'flex', gap: 8, alignItems: 'flex-start', padding: '4px 0' }}
             >
@@ -222,7 +221,7 @@ export default function ServiceHealthChecks() {
       {feedback && (
         <p
           role={feedback.tone === 'ok' ? 'status' : 'alert'}
-          data-testid="restart-feedback"
+         
           data-tone={feedback.tone}
           style={{
             margin: '8px 0 0',

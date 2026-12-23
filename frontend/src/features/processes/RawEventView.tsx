@@ -26,7 +26,7 @@ export default function RawEventView({ eventId, eventTime, onBack }: RawEventVie
   const event = query.data ?? null;
 
   return (
-    <Space direction="vertical" size={12} style={{ width: '100%' }} data-testid="raw-event-view">
+    <Space direction="vertical" size={12} style={{ width: '100%' }}>
       <Space wrap>
         <Button size="small" icon={<ArrowLeftOutlined />} onClick={onBack}>
           返回进程详情
@@ -51,7 +51,7 @@ export default function RawEventView({ eventId, eventTime, onBack }: RawEventVie
       </Descriptions>
 
       {loading && (
-        <Typography.Text type="secondary" data-testid="raw-event-loading">
+        <Typography.Text type="secondary">
           正在读取原始事件详情…
         </Typography.Text>
       )}

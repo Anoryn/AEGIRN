@@ -91,7 +91,7 @@ function AlertDetail({ ref0 }: { ref0: BoardNodeRef & { alert: NonNullable<Board
   const level = riskLevelMeta(alert.risk_level);
 
   return (
-    <div data-testid="board-node-detail">
+    <div>
       <Space wrap style={{ marginBottom: 12 }}>
         <Tag color={level.color}>{level.label}风险</Tag>
         <Tag>{nodeKindLabel('alert')}</Tag>
@@ -152,7 +152,7 @@ function ProcessDetail({
   const canTerminate = process.status === 'running' && process.pid > 0;
 
   return (
-    <div data-testid="board-node-detail">
+    <div>
       <Space wrap style={{ marginBottom: 12 }}>
         <Tag>{nodeKindLabel('process')}</Tag>
         <Tag color={process.status === 'running' ? 'green' : 'default'}>
@@ -261,7 +261,7 @@ function FileDetail({ ref0 }: { ref0: BoardNodeRef & { event: NonNullable<BoardN
   const sha256 = typeof flat.sha256 === 'string' && flat.sha256 ? flat.sha256 : null;
 
   return (
-    <div data-testid="board-node-detail">
+    <div>
       <Space wrap style={{ marginBottom: 12 }}>
         <Tag>{nodeKindLabel('file')}</Tag>
       </Space>
@@ -318,7 +318,7 @@ function EntityDetail({
   const bundle = useCorrelationBundleQuery(path, true);
 
   return (
-    <div data-testid="board-node-detail">
+    <div>
       <Space wrap style={{ marginBottom: 12 }}>
         <Tag>{nodeKindLabel(kind)}</Tag>
         <Tag>{value}</Tag>

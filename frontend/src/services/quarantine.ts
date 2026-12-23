@@ -1,4 +1,4 @@
-import { apiGet, apiPost } from './http';
+import { apiPost } from './http';
 
 export type QuarantineStatus = 'quarantined' | 'restored' | 'deleted';
 
@@ -14,10 +14,6 @@ export interface QuarantineRecord {
 }
 
 const BASE = '/api/v1/response/quarantine';
-
-export function listQuarantine(): Promise<{ items: QuarantineRecord[] }> {
-  return apiGet<{ items: QuarantineRecord[] }>(BASE);
-}
 
 export function quarantineFile(filePath: string, ruleId?: string | null): Promise<QuarantineRecord> {
   return apiPost<QuarantineRecord>(BASE, {

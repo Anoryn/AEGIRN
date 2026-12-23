@@ -11,8 +11,6 @@ export const ACTIVITY_TYPES = [
   { value: 'alert', label: '告警' },
 ] as const;
 
-export type ActivityType = (typeof ACTIVITY_TYPES)[number]['value'];
-
 /** 列表接口不支持的筛选维度必须原样提示，禁止前端伪造过滤结果。 */
 export const UNSUPPORTED_FILTER_NOTE = '该维度列表接口不支持，请打开事件详情查看';
 

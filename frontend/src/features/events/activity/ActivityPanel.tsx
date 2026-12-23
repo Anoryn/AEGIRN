@@ -62,7 +62,7 @@ function describeFailure(cause: unknown): string {
 function StateChip({ state }: { state: ActivityViewState }) {
   return (
     <span
-      data-testid="activity-state"
+     
       style={{
         border: '1px solid #2b4766',
         borderRadius: 12,

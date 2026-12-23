@@ -555,7 +555,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
         </Space>
 
         {page === null && loading && (
-          <Typography.Text type="secondary" data-testid="process-initial-loading">
+          <Typography.Text type="secondary">
             正在加载进程列表…
           </Typography.Text>
         )}
@@ -651,7 +651,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
             onBack={() => setDetailView('summary')}
           />
         ) : detailOpen && detailRow ? (
-          <Space direction="vertical" size={14} style={{ width: '100%' }} data-testid="process-detail">
+          <Space direction="vertical" size={14} style={{ width: '100%' }}>
             <Descriptions size="small" column={1} bordered>
               <Descriptions.Item label="InstanceId">
                 <Typography.Text code copyable>
@@ -687,7 +687,7 @@ export default function ProcessesPage({ onInvestigate }: ProcessesPageProps = {}
 
             {detailError && <Alert type="error" showIcon message="详情不可用" description={detailError} />}
             {detailLoading && (
-              <Typography.Text type="secondary" data-testid="process-detail-loading">
+              <Typography.Text type="secondary">
                 正在读取进程详情…
               </Typography.Text>
             )}

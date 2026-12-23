@@ -407,7 +407,6 @@ export default function AlertStatsPanel({ onNavigateToAlerts }: AlertStatsPanelP
       role={level ? 'button' : undefined}
       tabIndex={level ? 0 : undefined}
       aria-label={level ? `按${title}等级筛选告警` : undefined}
-      data-testid={level ? `alert-card-${level}` : undefined}
       onClick={level ? () => onLevelClick(level) : undefined}
       onKeyDown={
         level

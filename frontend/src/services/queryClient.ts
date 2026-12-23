@@ -17,5 +17,5 @@ export function makeQueryClient(): QueryClient {
   });
 }
 
-/** 应用运行时共享实例；测试使用独立实例避免缓存串扰。 */
+/** 应用运行时共享的查询客户端实例。 */
 export const queryClient = makeQueryClient();

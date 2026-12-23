@@ -74,9 +74,6 @@ export function riskEventEvidencePath(eventId: string, eventTime: string): strin
   return `/api/v1/risk-events/${encodeURIComponent(eventId)}/evidence?${params.toString()}`;
 }
 
-/** GET /api/v1/detection/rules 路径。 */
-export const DETECTION_RULES_PATH = '/api/v1/detection/rules';
-
 /**
  * 后端规则接口可能返回裸数组或 { rules: [...] }；兼容两种形态，其他情况返回空数组，
  * 由调用方展示“规则信息未加载”，不返回伪造规则。

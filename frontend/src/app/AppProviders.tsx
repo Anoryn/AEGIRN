@@ -13,7 +13,7 @@ function GlobalRefreshBridge() {
   return null;
 }
 
-/** 应用级 Provider 组合。桌面入口与测试可复用同一结构。 */
+/** 应用级 Provider 组合。 */
 export function AppProviders({ children }: { children: ReactNode }) {
   return (
     <QueryClientProvider client={queryClient}>

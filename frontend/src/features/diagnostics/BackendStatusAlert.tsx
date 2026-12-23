@@ -55,7 +55,7 @@ export default function BackendStatusAlert() {
         description="正在读取桌面端进程状态…"
         action={retry}
         style={{ marginBottom: 16 }}
-        data-testid="backend-status-alert"
+       
       />
     );
   }
@@ -80,7 +80,7 @@ export default function BackendStatusAlert() {
         }
         action={retry}
         style={{ marginBottom: 16 }}
-        data-testid="backend-status-alert"
+       
       />
     );
   }
@@ -95,7 +95,7 @@ export default function BackendStatusAlert() {
       message="服务可达，但页面请求失败"
       description="原生探测显示本机服务正常响应（含令牌校验）。页面数据读取失败属于 WebView 请求层问题（CSP/CORS 配置），已触发页面查询重试；若持续失败，请检查 tauri.conf.json 的 connect-src 与后端 CORS 白名单是否覆盖当前页面 origin。"
       style={{ marginBottom: 8 }}
-      data-testid="backend-probe-mismatch"
+     
     />
   ) : null;
 
@@ -115,7 +115,7 @@ export default function BackendStatusAlert() {
         }
         description={
           <Space direction="vertical" size={8} style={{ width: '100%' }}>
-            <Descriptions size="small" column={1} bordered data-testid="backend-status-detail">
+            <Descriptions size="small" column={1} bordered>
               <Descriptions.Item label="state">
                 <Typography.Text code>{status.state}</Typography.Text>
               </Descriptions.Item>
@@ -138,7 +138,7 @@ export default function BackendStatusAlert() {
         }
         action={retry}
         style={{ marginBottom: 16 }}
-        data-testid="backend-status-alert"
+       
       />
     </div>
   );

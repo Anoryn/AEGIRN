@@ -1,5 +1,4 @@
 import dayjs from 'dayjs';
-import type { RuntimeStatus } from '../types/api';
 
 /** 严重程度显示口径。数值来自 aegirn_event_model::Severity，前端不做重排。 */
 const SEVERITY_LABELS: Record<number, { label: string; color: string }> = {
@@ -12,19 +11,6 @@ const SEVERITY_LABELS: Record<number, { label: string; color: string }> = {
 
 export function severityMeta(severity: number): { label: string; color: string } {
   return SEVERITY_LABELS[severity] ?? { label: `未知(${severity})`, color: 'default' };
-}
-
-const STATUS_LABELS: Record<RuntimeStatus, { label: string; color: string }> = {
-  healthy: { label: '正常', color: 'green' },
-  degraded: { label: '降级', color: 'gold' },
-  failed: { label: '故障', color: 'red' },
-  recovering: { label: '恢复中', color: 'blue' },
-  stopping: { label: '停止中', color: 'default' },
-};
-
-export function statusMeta(status: RuntimeStatus | null | undefined) {
-  if (!status) return { label: '暂无样本', color: 'default' };
-  return STATUS_LABELS[status] ?? { label: status, color: 'default' };
 }
 
 /** 统一使用本地时区展示时间，精确到秒；无效值明确标注。 */
@@ -73,12 +59,6 @@ export function formatBytes(value: number | null | undefined): string {
   if (unit === 0) return `${Math.trunc(scaled)} B`;
   const text = scaled.toFixed(2).replace(/\.?0+$/, '');
   return `${text} ${units[unit]}`;
-}
-
-export function formatMicros(value: number | null | undefined): string {
-  if (value == null) return '暂无样本';
-  if (value < 1000) return `${value} µs`;
-  return `${(value / 1000).toFixed(2)} ms`;
 }
 
 export function shortId(value: string | null | undefined): string {

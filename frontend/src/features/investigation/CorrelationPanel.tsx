@@ -56,7 +56,7 @@ function GapList({ gaps }: { gaps: CorrelationGap[] }) {
         </ul>
       }
       style={{ marginBottom: 14 }}
-      data-testid="correlation-gaps"
+     
     />
   );
 }
@@ -148,7 +148,7 @@ export default function CorrelationPanel({
 }: Props) {
   if (loading) {
     return (
-      <Typography.Text type="secondary" data-testid="correlation-loading">
+      <Typography.Text type="secondary">
         正在加载关联数据…
       </Typography.Text>
     );
@@ -160,7 +160,7 @@ export default function CorrelationPanel({
         direction="vertical"
         size={8}
         style={{ width: '100%' }}
-        data-testid="correlation-error"
+       
       >
         <Typography.Text strong type="danger">
           关联数据加载失败
@@ -179,9 +179,9 @@ export default function CorrelationPanel({
   const isEmpty = links.length === 0 && items.length === 0;
 
   return (
-    <Space direction="vertical" size={14} style={{ width: '100%' }} data-testid="correlation-panel">
+    <Space direction="vertical" size={14} style={{ width: '100%' }}>
       {refreshing && (
-        <Typography.Text type="secondary" data-testid="correlation-refreshing">
+        <Typography.Text type="secondary">
           正在刷新关联数据…
         </Typography.Text>
       )}
@@ -194,7 +194,7 @@ export default function CorrelationPanel({
         <Empty
           description="当前窗口内没有与该实体关联的事件或关系"
           image={Empty.PRESENTED_IMAGE_SIMPLE}
-          data-testid="correlation-empty"
+         
         />
       ) : (
         <>
@@ -238,7 +238,7 @@ export default function CorrelationPanel({
               <Empty description="时间线为空" image={Empty.PRESENTED_IMAGE_SIMPLE} />
             ) : (
               <Timeline
-                data-testid="correlation-timeline"
+               
                 items={items.map((item) => ({
                   key: item.event_id,
                   color: evidenceMeta(item.evidence).speculative ? 'orange' : 'blue',

@@ -82,22 +82,6 @@ export function kv(k: string, v: ReactNode) {
   return <div className="kv"><span>{k}</span><span>{v}</span></div>;
 }
 
-/** 原型 icon()：图标按钮。 */
-export function IconButton({ name, label, onClick, className = 'icon', size = 18, color }: {
-  name: string;
-  label: string;
-  onClick?: () => void;
-  className?: string;
-  size?: number;
-  color?: string;
-}) {
-  return (
-    <button type="button" className={className} title={label} aria-label={label} onClick={onClick}>
-      <Icon name={name} size={size} color={color} />
-    </button>
-  );
-}
-
 /** 原型 btn()：文本按钮。 */
 export function Btn({ children, icon, onClick, variant = '', type = 'button', disabled, title }: {
   children?: ReactNode;

@@ -13,7 +13,6 @@ import type {
   ProcessDetail,
   HealthResponse,
   MonitoringSnapshot,
-  PipelineStatusResponse,
   ProcessPage,
   RiskEventDetail,
   RiskEventEvidence,
@@ -41,14 +40,6 @@ export function decodeMonitoringSnapshot(value: unknown): MonitoringSnapshot {
     throw new Error('监控指标响应不完整。');
   }
   return snapshot;
-}
-
-export function decodePipelineStatus(value: unknown): PipelineStatusResponse {
-  const status = value as PipelineStatusResponse | null;
-  if (!status || typeof status !== 'object') {
-    throw new Error('流水线状态响应不完整。');
-  }
-  return status;
 }
 
 export function decodeRiskStats(value: unknown): RiskStatsResponse {

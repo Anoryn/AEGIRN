@@ -49,11 +49,11 @@ export default function EvidencePanel({
   const truncated = payloadText.length > MAX_PAYLOAD_CHARS;
 
   return (
-    <div data-testid="evidence-panel">
+    <div>
       <Space direction="vertical" size={10} style={{ width: '100%' }}>
         <Space wrap size={8}>
           <Typography.Text strong>证据核对</Typography.Text>
-          <Tag color={meta.color} data-testid="evidence-integrity-status">
+          <Tag color={meta.color}>
             {meta.label}
           </Tag>
           {integrity ? (
@@ -110,7 +110,7 @@ export default function EvidencePanel({
           <Typography.Text type="secondary">正在读取证据端点…</Typography.Text>
         )}
         {payload && (
-          <details data-testid="evidence-payload">
+          <details>
             <summary style={{ cursor: 'pointer' }}>
               证据载荷（端点原样，{Object.keys(payload).length} 个字段）
             </summary>

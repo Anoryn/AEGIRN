@@ -158,7 +158,7 @@ export default function EvidenceGraph({
       <Empty
         description="当前环境不支持 canvas，关系图不可用；关联明细与时间线仍完整可用"
         image={Empty.PRESENTED_IMAGE_SIMPLE}
-        data-testid="correlation-graph-unavailable"
+       
       />
     );
   }
@@ -168,7 +168,7 @@ export default function EvidenceGraph({
       <div
         ref={containerRef}
         style={{ width: '100%', height }}
-        data-testid="correlation-graph"
+       
         data-ready={ready ? 'true' : 'false'}
       />
       <div className="graph-caption">

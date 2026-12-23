@@ -111,7 +111,7 @@ export default function UpdateChecker({ currentVersion }: { currentVersion?: str
   }
 
   return (
-    <section className="update-checker" data-testid="update-checker" aria-label="软件更新">
+    <section className="update-checker" aria-label="软件更新">
       <h3 style={{ margin: '0 0 6px' }}>软件更新</h3>
       {info ? (
         <>
@@ -140,7 +140,7 @@ export default function UpdateChecker({ currentVersion }: { currentVersion?: str
       {feedback && (
         <p
           role={feedback.tone === 'ok' ? 'status' : 'alert'}
-          data-testid="update-feedback"
+         
           data-tone={feedback.tone}
           style={{ margin: '8px 0 0', fontSize: 12, color: TONE_COLOR[feedback.tone], overflowWrap: 'anywhere' }}
         >

@@ -190,14 +190,6 @@ export interface MonitoringSnapshot {
   history: MetricHistoryPoint[];
 }
 
-/** GET /api/v1/pipeline/status */
-export interface PipelineStatusResponse {
-  health: PipelineHealthSnapshot;
-  queue: PipelineHealth | null;
-  consumers: (ConsumerSnapshot & { state: string }) | null;
-  database_connected: boolean | null;
-}
-
 export interface EventSummary {
   event_id: string;
   device_id: string | null;
@@ -250,8 +242,8 @@ export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
  * GET /api/v1/risk-events 的单条摘要，与后端 RiskEventSummary 一一对应。
  *
  * `event_time` 是后端响应中的既有字段（复合主键 `(event_id, event_time)` 与 keyset 所需），
- * 详情/证据端点必须携带它才能命中主键。此处声明为可选：既有测试 fixture 未包含该字段，
- * 前端在缺失时明确提示“无法按复合主键读取详情”，不猜测时间。
+ * 详情/证据端点必须携带它才能命中主键。此处声明为可选：前端在缺失时明确提示
+ * “无法按复合主键读取详情”，不猜测时间。
  */
 export interface RiskEventSummary {
   event_id: string;
@@ -572,48 +564,6 @@ export interface CorrelationProcessBundle {
   generated_at: string;
 }
 
-export interface PidHistoryResponse {
-  device_id: string | null;
-  pid: number;
-  window: CorrelationWindow;
-  instances: CorrelationProcessRef[];
-  gaps: CorrelationGap[];
-  generated_at: string;
-}
-
-export interface CorrelationEventFacts {
-  event_id: string;
-  event_time: string;
-  event_type: string;
-  device_id: string;
-  severity: number;
-  source: string;
-  pid: number | null;
-  process_instance_id: string | null;
-  remote_addr: string | null;
-  remote_port: number | null;
-  protocol: string | null;
-  local_addr: string | null;
-  local_port: number | null;
-  query_name: string | null;
-  query_type: string | null;
-  query_status: string | null;
-  answer_ips: string[];
-  conn_id: string | null;
-  collector_attribution: string | null;
-}
-
-/** GET /api/v1/correlation/events/{event_id}?event_time= */
-export interface CorrelationEventProcess {
-  event: CorrelationEventFacts;
-  attribution: 'exact' | 'attributed' | 'ambiguous' | 'unattributable';
-  evidence: CorrelationEvidence;
-  candidates: CorrelationProcessRef[];
-  connections: CorrelationLink[];
-  gaps: CorrelationGap[];
-  generated_at: string;
-}
-
 export interface CorrelationIpSummary {
   network_event_count: number;
   dns_query_count: number;
@@ -672,16 +622,6 @@ export interface CorrelationAlertBundle {
   alert: CorrelationAlertDetail;
   processes: CorrelationProcessRef[];
   referenced_events: CorrelationTimelineEntry[];
-  timeline: CorrelationTimelinePage;
-  gaps: CorrelationGap[];
-  generated_at: string;
-}
-
-/** GET /api/v1/correlation/timeline */
-export interface CorrelationUnifiedTimeline {
-  entity: CorrelationEntity;
-  device_id: string | null;
-  window: CorrelationWindow;
   timeline: CorrelationTimelinePage;
   gaps: CorrelationGap[];
   generated_at: string;

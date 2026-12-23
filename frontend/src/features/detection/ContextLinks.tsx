@@ -113,7 +113,7 @@ export default function ContextLinks({
         />
       )}
 
-      <div style={rowStyle} data-testid="context-link-process">
+      <div style={rowStyle}>
         <Space direction="vertical" size={6} style={{ width: '100%' }}>
           <Space wrap size={6}>
             <NodeIndexOutlined />
@@ -151,7 +151,7 @@ export default function ContextLinks({
         </Space>
       </div>
 
-      <div style={rowStyle} data-testid="context-link-network">
+      <div style={rowStyle}>
         <Space direction="vertical" size={6} style={{ width: '100%' }}>
           <Space wrap size={6}>
             <GlobalOutlined />
@@ -202,7 +202,7 @@ export default function ContextLinks({
         </Space>
       </div>
 
-      <div style={rowStyle} data-testid="context-link-dns">
+      <div style={rowStyle}>
         <Space direction="vertical" size={6} style={{ width: '100%' }}>
           <Space wrap size={6}>
             <FileSearchOutlined />
@@ -234,7 +234,7 @@ export default function ContextLinks({
         </Space>
       </div>
 
-      <div style={rowStyle} data-testid="context-link-source-event">
+      <div style={rowStyle}>
         <Space direction="vertical" size={6} style={{ width: '100%' }}>
           <Space wrap size={6}>
             <FileSearchOutlined />

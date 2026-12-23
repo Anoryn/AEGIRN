@@ -83,5 +83,5 @@ export default function TrendChart({ categories, series, height = 240, emptyText
     return <Empty description={emptyText} image={Empty.PRESENTED_IMAGE_SIMPLE} />;
   }
 
-  return <div ref={containerRef} style={{ height, width: '100%' }} data-testid="trend-chart" />;
+  return <div ref={containerRef} style={{ height, width: '100%' }} />;
 }

@@ -9,7 +9,6 @@ export const queryKeys = {
   monitoring: {
     all: (): QueryKey => ['monitoring'],
     metrics: (path: string): QueryKey => ['monitoring', 'metrics', path],
-    status: (path: string): QueryKey => ['monitoring', 'status', path],
   },
   metrics: (): QueryKey => ['metrics'],
   riskEvents: {

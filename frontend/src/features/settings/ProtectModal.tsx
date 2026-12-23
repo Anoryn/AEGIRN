@@ -114,18 +114,18 @@ export default function ProtectModal({ onClose }: { onClose: () => void }) {
   return (
     <AegirnModal title="防护策略" onClose={onClose}>
       {policy?.paused && (
-        <p role="status" data-testid="protection-paused-banner">
+        <p role="status">
           防护已暂停（可在系统托盘恢复）
         </p>
       )}
       {loading && <p role="status">策略读取中…</p>}
       {policyQuery.error && (
-        <p role="alert" data-testid="protection-policy-error">
+        <p role="alert">
           策略接口不可用：{describeError(policyQuery.error)}
         </p>
       )}
       {submitError && (
-        <p role="alert" data-testid="protection-submit-error" style={{ color: '#ffb4a2' }}>
+        <p role="alert" style={{ color: '#ffb4a2' }}>
           {submitError}
         </p>
       )}

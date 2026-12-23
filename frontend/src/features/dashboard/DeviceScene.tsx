@@ -61,10 +61,6 @@ function buildChipSvg(): string {
 /** 静态芯片主视觉，内容不含任何动态数据，可安全注入。 */
 export const CHIP_SVG = buildChipSvg();
 
-export function ChipArt() {
-  return <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: CHIP_SVG }} />;
-}
-
 const DEFAULT_COLORS = ['#c1fa71', '#7bd7ff', '#5ee5c9', '#b4a1ff', '#ffa77f'];
 
 /**

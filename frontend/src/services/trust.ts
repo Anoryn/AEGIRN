@@ -1,4 +1,4 @@
-import { apiDelete, apiGet, apiPost } from './http';
+import { apiDelete, apiPost } from './http';
 
 export type TrustKind = 'process_path' | 'process_name' | 'sha256' | 'file_path_prefix';
 
@@ -24,19 +24,6 @@ export const TRUST_KIND_META: Record<TrustKind, { label: string; hint: string }>
   sha256: { label: 'SHA-256', hint: '64 位十六进制文件哈希' },
   file_path_prefix: { label: '路径前缀', hint: '匹配该目录及其子目录下的文件' },
 };
-
-export const TRUST_KINDS: TrustKind[] = [
-  'process_path',
-  'process_name',
-  'sha256',
-  'file_path_prefix',
-];
-
-export async function listTrust(): Promise<TrustItem[]> {
-  const response = await apiGet<{ items?: TrustItem[] }>('/api/v1/settings/trust');
-  if (!Array.isArray(response.items)) throw new Error('信任名单响应不完整。');
-  return response.items;
-}
 
 export function addTrust(input: AddTrustInput): Promise<TrustItem> {
   return apiPost<TrustItem>('/api/v1/settings/trust', {
