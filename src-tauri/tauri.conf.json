@@ -28,6 +28,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["msi"]
+    "targets": ["msi"],
+    "icon": ["icons/icon.ico"]
   }
 }

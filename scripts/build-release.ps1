@@ -75,6 +75,7 @@ if ($Version -ne $ConfVersion) {
 Write-Host ("version : " + $Version + " (tauri.conf.json: " + $ConfVersion + ")")
 
 # --- 1. Backend release build ------------------------------------------------
+New-Item -ItemType Directory -Force -Path (Join-Path $Root 'data\temp') | Out-Null
 $BackendManifest = Join-Path $Root 'backend\Cargo.toml'
 $ServiceExe = Join-Path $Root 'backend\target\release\aegirn-service.exe'
 Invoke-External -Exe 'cargo' `
@@ -205,6 +206,7 @@ else {
 }
 Write-Host 'SHA256SUMS.txt written.'
 Write-Host ''
+$DefaultDataDir = Join-Path $env:ProgramData 'AEGIRN Security\data'
 Write-Host 'Manual deployment commands (Administrator required; NOT run by this script):' -ForegroundColor Cyan
-Write-Host ('  powershell -ExecutionPolicy Bypass -File "' + $PackageDir + '\scripts\configure-service-env.ps1" -Token "<admin-token>" -ConfigPath "' + $PackageDir + '\backend\config.json"')
-Write-Host ('  powershell -ExecutionPolicy Bypass -File "' + $PackageDir + '\scripts\install-service.ps1" -BinaryPath "' + $PackageDir + '\aegirn-service.exe" -ConfigPath "' + $PackageDir + '\backend\config.json"')
+Write-Host ('  powershell -ExecutionPolicy Bypass -File "' + $PackageDir + '\scripts\configure-service-env.ps1" -Token "<admin-token>" -ConfigPath "' + $PackageDir + '\backend\config.json" -DataDir "' + $DefaultDataDir + '"')
+Write-Host ('  powershell -ExecutionPolicy Bypass -File "' + $PackageDir + '\scripts\install-service.ps1" -BinaryPath "' + $PackageDir + '\aegirn-service.exe" -ConfigPath "' + $PackageDir + '\backend\config.json" -DataDir "' + $DefaultDataDir + '"')

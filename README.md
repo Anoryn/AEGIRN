@@ -34,6 +34,9 @@ npm run build --prefix frontend
 
 # 构建桌面安装包（从仓库根目录执行）
 .\frontend\node_modules\.bin\tauri.cmd build
+
+# 或一键构建后端、前端、MSI 并生成合一分发包（dist\AEGIRN-<version>-win64，含 SHA256SUMS.txt）
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
 开发运行：
