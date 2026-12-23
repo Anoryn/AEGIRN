@@ -11,7 +11,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use backend_manager::{BackendManager, BackendState, BackendStatus, OFFLINE_MESSAGE};
+use backend_manager::{
+    BackendManager, BackendState, BackendStatus, SingleInstanceGuard, OFFLINE_MESSAGE,
+};
 use tauri::{Manager, State, Webview, WindowEvent};
 
 mod api_client;
@@ -97,19 +99,25 @@ async fn restart_backend_service() -> diagnostics::RestartServiceResult {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 桌面单实例保护（命名互斥体）。
-    match backend_manager::ensure_single_instance() {
-        Ok(Some(_guard)) => {}
-        Ok(None) => {
-            backend_manager::show_already_running_message();
-            std::process::exit(1);
-        }
-        Err(e) => {
-            backend_manager::show_error_message(&format!(
-                "单实例保护初始化失败，无法安全启动：{e}"
-            ));
-            std::process::exit(1);
-        }
-    }
+    //
+    // 互斥体句柄必须在整个进程生命周期内持有：若在 match 分支结束时即随临时
+    // 绑定丢弃，第二个启动的进程会通过互斥体检查，进而再建一套托盘图标与轮询。
+    // 这里绑定到函数作用域的 `_single_instance_guard`，直到 `app.run()` 返回、
+    // 进程退出才随栈帧析构（`Drop` 关闭句柄）。
+    let _single_instance_guard: Option<SingleInstanceGuard> =
+        match backend_manager::ensure_single_instance() {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                backend_manager::show_already_running_message();
+                std::process::exit(1);
+            }
+            Err(e) => {
+                backend_manager::show_error_message(&format!(
+                    "单实例保护初始化失败，无法安全启动：{e}"
+                ));
+                std::process::exit(1);
+            }
+        };
 
     let manager = Arc::new(BackendManager::new());
     let probe_manager = manager.clone();

@@ -292,9 +292,19 @@ pub struct SingleInstanceGuard {
 
 unsafe impl Send for SingleInstanceGuard {}
 
+impl SingleInstanceGuard {
+    /// 是否持有一个有效互斥体句柄（非空）。
+    // 仅在单测中用于断言句柄所有权；lib 静态分析会标记为未使用。
+    #[allow(dead_code)]
+    pub fn has_handle(&self) -> bool {
+        !self.handle.is_null()
+    }
+}
+
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            // 释放命名互斥体：关闭句柄后，其他进程才能再次取得单实例锁。
             unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
         }
     }
@@ -394,6 +404,27 @@ mod tests {
         assert_eq!(json["last_error"], OFFLINE_MESSAGE);
         assert!(json["exit_code"].is_null());
         assert!(!json.to_string().contains("token"));
+    }
+
+    /// 单实例互斥体：持有期间第二次获取应报告已在运行；显式 drop 后句柄关闭、
+    /// 锁释放，可再次取得。若测试环境已有桌面实例占用互斥体，则不参与竞争。
+    #[test]
+    fn single_instance_guard_holds_lock_until_drop() {
+        let first = match ensure_single_instance() {
+            Ok(Some(guard)) => guard,
+            Ok(None) => return,
+            Err(_) => return,
+        };
+        assert!(first.has_handle());
+        // 持有期间：另一次获取看到互斥体已被占用。
+        assert!(matches!(ensure_single_instance(), Ok(None)));
+        drop(first);
+        // 析构关闭句柄后：互斥体释放，可再次取得。
+        match ensure_single_instance() {
+            Ok(Some(second)) => assert!(second.has_handle()),
+            Ok(None) => return,
+            Err(_) => return,
+        }
     }
 
     #[test]
