@@ -30,14 +30,15 @@ cd /d "%~dp0.."
 set "REPO_ROOT=%CD%"
 set "SERVICE_BIN=%REPO_ROOT%\backend\target\release\aegirn-service.exe"
 set "SERVICE_CONFIG=%REPO_ROOT%\backend\config.json"
-set "DATA_ROOT=E:\Anoryn\AEGIRN\data\runtime"
+set "DATA_ROOT=%REPO_ROOT%\data\runtime"
+if defined AEGIRN_DATA_DIR set "DATA_ROOT=%AEGIRN_DATA_DIR%"
 set "LOG_DIR=%DATA_ROOT%\var\log"
 
 if not exist "%LOG_DIR%" (
     mkdir "%LOG_DIR%" >nul 2>&1
     if errorlevel 1 (
         echo [ERROR] Cannot create log directory: %LOG_DIR%
-        echo         Make sure drive D: exists, or adjust AEGIRN_DATA_DIR in this script.
+        echo         Make sure the target drive exists and is writable, or set AEGIRN_DATA_DIR to a writable path.
         goto :fail
     )
 )
@@ -128,8 +129,15 @@ icacls "%SERVICE_ENV_FILE%" /inheritance:r /remove:g "*S-1-5-32-545" "*S-1-1-0" 
 icacls "%SERVICE_ENV_FILE%" /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" >nul 2>&1
 icacls "%SERVICE_ENV_DIR%\service.public.env" /inheritance:r /remove:g "*S-1-1-0" "*S-1-5-11" >nul 2>&1
 icacls "%SERVICE_ENV_DIR%\service.public.env" /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" >nul 2>&1
+REM Desktop token: grant read only to the current desktop user SID, never BUILTIN\Users.
+set "DESKTOP_USER_SID="
+for /f "usebackq delims=" %%S in (`powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"`) do set "DESKTOP_USER_SID=%%S"
+if not defined DESKTOP_USER_SID (
+    echo [ERROR] Failed to resolve current desktop user SID.
+    goto :fail
+)
 icacls "%SERVICE_ENV_DIR%\desktop.token" /inheritance:r /remove:g "*S-1-5-32-545" "*S-1-1-0" "*S-1-5-11" >nul 2>&1
-icacls "%SERVICE_ENV_DIR%\desktop.token" /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(R)" >nul 2>&1
+icacls "%SERVICE_ENV_DIR%\desktop.token" /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "*%DESKTOP_USER_SID%:(R)" >nul 2>&1
 
 echo       bootstrap file     = %SERVICE_ENV_FILE%
 echo       desktop token file = %SERVICE_ENV_DIR%\desktop.token

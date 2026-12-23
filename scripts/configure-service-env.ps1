@@ -1,6 +1,7 @@
+#Requires -Version 5.1
 # Configure the AEGIRN core service bootstrap environment.
 # Must be run as Administrator.
-# Usage: configure-service-env.ps1 -Token "<admin-token>" [-DesktopToken "<scoped-token>"] [-DesktopUserSid "<SID>"]
+# Usage: configure-service-env.ps1 -Token "<admin-token>" [-DesktopToken "<scoped-token>"] [-DesktopUserSid "<SID>"] [-ConfigPath "<path>"] [-DataDir "<path>"]
 #
 # Split files:
 #   service.env         -> secrets (admin + desktop scoped tokens), SYSTEM/Administrators only
@@ -18,7 +19,9 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Token,
     [string]$DesktopToken = '',
-    [string]$DesktopUserSid = ''
+    [string]$DesktopUserSid = '',
+    [string]$ConfigPath = '',
+    [string]$DataDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,11 +35,15 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     exit 1
 }
 
-# Derive the config path from the repository layout so it stays correct after
-# the folder rename; no hardcoded product-name directory is involved.
+# Derive defaults from the script's own location so deployment is not tied to a
+# developer machine path; callers may override both paths via parameters.
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$ConfigPath = Join-Path $RepoRoot 'backend\config.json'
-$DataDir = 'E:\Anoryn\AEGIRN\data\runtime'
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
+    $ConfigPath = Join-Path $RepoRoot 'backend\config.json'
+}
+if ([string]::IsNullOrWhiteSpace($DataDir)) {
+    $DataDir = Join-Path $RepoRoot 'data\runtime'
+}
 
 if (-not (Test-Path -LiteralPath $ConfigPath)) {
     Write-Error "Config file not found: $ConfigPath"
