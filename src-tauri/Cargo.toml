@@ -1,6 +1,7 @@
 [package]
 name = "aegirn-desktop"
-version = "0.1.0"
+version = "0.1.1"
+authors = ["Anoryn"]
 description = "AEGIRN personal security desktop app"
 edition = "2021"
 rust-version = "1.82"
