@@ -28,10 +28,10 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Node.js 20
+      - name: Install Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -51,7 +51,12 @@ jobs:
         run: npm run build --prefix frontend
 
       - name: Backend tests
-        run: cargo test --workspace --locked --manifest-path backend/Cargo.toml
+        run: |
+          # Real ETW collection tests (real_*) require kernel providers on a
+          # physical Windows host; GitHub-hosted runners cannot produce them
+          # deterministically. Run those on the target machine:
+          #   cargo test -p aegirn-app --tests -- --test-threads=1
+          cargo test --workspace --locked --manifest-path backend/Cargo.toml -- --skip real_
 
       - name: Backend release build
         run: cargo build --release -p aegirn-app --manifest-path backend/Cargo.toml
