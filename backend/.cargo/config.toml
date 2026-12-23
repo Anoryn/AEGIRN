@@ -8,5 +8,5 @@
 # - force = true 覆盖继承自父进程的 C 盘 TEMP/TMP，避免误写 C 盘。
 # - 该目录必须由部署脚本预先创建（scripts/check-rust.ps1 会创建并检查）。
 [env]
-TMP = { value = "D:/AEGIRN/data/temp", force = true }
-TEMP = { value = "D:/AEGIRN/data/temp", force = true }
+TMP = { value = "../data/temp", relative = true, force = true }
+TEMP = { value = "../data/temp", relative = true, force = true }

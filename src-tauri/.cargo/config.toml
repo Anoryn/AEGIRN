@@ -4,5 +4,5 @@
 # - target 目录通过 src-tauri/target 的 NTFS junction 指向同卷外部缓存（构建说明见 README.md）。
 # - 临时目录固定到 D 盘，避免 rustc/链接器写 C 盘 TEMP。
 [env]
-TMP = { value = "D:/AEGIRN/data/temp", force = true }
-TEMP = { value = "D:/AEGIRN/data/temp", force = true }
+TMP = { value = "../data/temp", relative = true, force = true }
+TEMP = { value = "../data/temp", relative = true, force = true }

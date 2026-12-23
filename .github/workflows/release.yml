@@ -37,11 +37,8 @@ jobs:
       - name: Prepare repository path-policy directories
         shell: pwsh
         run: |
-          # .cargo/config.toml forces TMP/TEMP to D:\AEGIRN\data\temp;
-          # frontend/.npmrc pins the npm cache to D:\AEGIRN\data\npm-cache.
-          foreach ($p in @('D:\AEGIRN\data\temp', 'D:\AEGIRN\data\npm-cache')) {
-            New-Item -ItemType Directory -Force -Path $p | Out-Null
-          }
+          # .cargo/config.toml sets TMP/TEMP relative to the repo's data/temp.
+          New-Item -ItemType Directory -Force -Path 'data\temp' | Out-Null
 
       - name: Install frontend dependencies
         run: npm ci --prefix frontend
