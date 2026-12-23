@@ -15,6 +15,7 @@ import { decodeTheme, ProductTheme, useLocalPreference } from './presentation';
 import { useHealthQuery, useMonitoringMetricsQuery, useRiskEventListQuery } from '../services/queries';
 import BackendStatusAlert from '../features/diagnostics/BackendStatusAlert';
 import ServiceHealthChecks from '../features/diagnostics/ServiceHealthChecks';
+import UpdateChecker from '../features/updates/UpdateChecker';
 import ProtectModal from '../features/settings/ProtectModal';
 import { useRuntimeStore } from '../store/runtimeStore';
 import { formatBytes, formatPercent, formatRate } from '../lib/format';
@@ -318,6 +319,9 @@ export default function App() {
             <span className="grow">智能安全<small>本机个人画像与分析历史（保留功能）</small></span>
             <Icon name="right" size={16} color="#939aa4" />
           </button>
+          <div style={{ paddingTop: 12 }}>
+            <UpdateChecker currentVersion={healthData?.version?.version ?? null} />
+          </div>
         </AegirnModal>
       )}
 
