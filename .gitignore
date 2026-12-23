@@ -19,7 +19,7 @@ storage-backend.json
 backend/config/*-verify.json
 
 # 本地备份/临时产物（含未提交文件快照）
-.workbuddy/backup/
+.workbuddy/
 *.tmp
 
 # Secrets - never commit
