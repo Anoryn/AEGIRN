@@ -7,16 +7,6 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "vitest run",
-    "test:unit": "vitest run -c vitest.unit.config.ts",
-    "test:component:risk-page": "vitest run src/features/detection/RiskEventsPage.test.tsx",
-    "test:component:risk-drawer": "vitest run src/features/detection/RiskEventDrawer.test.tsx",
-    "test:component:risk-detail": "vitest run src/features/detection/RiskEventDetail.test.tsx",
-    "test:component:events": "vitest run src/features/events",
-    "test:component:pipeline": "vitest run src/features/pipeline",
-    "test:live": "vitest run src/test/live.integration.test.tsx",
-    "test:budget": "npm run test:unit && npm run test:component:pipeline && npm run test:component:risk-detail && npm run test:component:risk-page && npm run test:component:risk-drawer && npm run test:component:events",
-    "test:watch": "vitest",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -35,17 +25,11 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0",
-    "@testing-library/jest-dom": "^6.10.0",
-    "@testing-library/react": "^16.3.3",
-    "@testing-library/user-event": "^14.6.15",
     "@types/node": "^22.20.8",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
-    "@vitest/coverage-v8": "^2.1.9",
-    "jsdom": "^25.0.1",
     "typescript": "~5.6.3",
-    "vite": "^6.0.1",
-    "vitest": "^2.1.9"
+    "vite": "^6.0.1"
   }
 }

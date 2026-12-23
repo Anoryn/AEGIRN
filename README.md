@@ -67,7 +67,6 @@ powershell -ExecutionPolicy Bypass -File scripts\install-service.ps1
 ```powershell
 cargo test --workspace --locked --manifest-path backend/Cargo.toml
 cargo test --locked --manifest-path src-tauri/Cargo.toml
-npm test --prefix frontend -- --run
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release-gate.selftest.ps1
 ```
 

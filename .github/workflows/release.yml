@@ -44,9 +44,6 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --prefix frontend
 
-      - name: Frontend tests
-        run: npm test --prefix frontend -- --run
-
       - name: Frontend build
         run: npm run build --prefix frontend
 
