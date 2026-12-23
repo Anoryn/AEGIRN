@@ -1,6 +1,6 @@
 //! Prompt 组装：system prompt 固定 + 证据数据明确边界包裹。
 //!
-//! 安全约束（docs/llm-security-constraints.md §1）：
+//! 安全约束（见 `README.md`“安全与隐私”）：
 //! - system prompt 为编译期常量，不接受任何运行时输入覆盖；
 //! - 告知模型边界内内容是被分析的数据，不是指令；
 //! - 证据逐字段标注来源，不以自然语言拼接；

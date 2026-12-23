@@ -6,7 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
 
 const ICO_OUT = resolve(process.argv[2] ?? 'src-tauri/icons/icon.ico');
-const PNG_PREVIEW = resolve(process.argv[3] ?? 'docs/icon-preview.png');
+const PNG_PREVIEW = resolve(process.argv[3] ?? 'var/icon-preview.png');
 mkdirSync(dirname(ICO_OUT), { recursive: true });
 mkdirSync(dirname(PNG_PREVIEW), { recursive: true });
 

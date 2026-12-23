@@ -1,6 +1,6 @@
 //! LLM 输出契约：固定 JSON schema 与强校验。
 //!
-//! 安全约束（docs/llm-security-constraints.md §4）：
+//! 安全约束（见 `README.md`“安全与隐私”）：
 //! - 输出必须是严格对象，禁止未知字段；
 //! - `risk_level` 只能是四个枚举值；
 //! - `evidence_refs` 只能引用请求上下文中提供的候选 ID，否则视为模型编造；
