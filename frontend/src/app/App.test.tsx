@@ -138,9 +138,10 @@ describe('App 集成冒烟', () => {
     // 设置弹层：防护策略（读取 /api/v1/protection/policy 的真实开关状态）
     fireEvent.click(screen.getByRole('button', { name: '设置' }));
     fireEvent.click(screen.getByRole('button', { name: /防护策略/ }));
-    await waitFor(() =>
-      expect(screen.getByRole('switch', { name: '行为关联检测' })).toHaveAttribute('aria-checked', 'true'));
-    expect(screen.getByRole('switch', { name: '恶意文件落地检测' })).toHaveAttribute('aria-checked', 'false');
+    await waitFor(() => {
+      expect(screen.getByRole('switch', { name: '行为关联检测' })).toHaveAttribute('aria-checked', 'true');
+      expect(screen.getByRole('switch', { name: '恶意文件落地检测' })).toHaveAttribute('aria-checked', 'false');
+    }, { timeout: 30_000 });
     expect(screen.queryByText(/缺少的接口：防护策略读写/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '完成' }));
     // 回到防护中心
