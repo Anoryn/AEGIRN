@@ -33,8 +33,6 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Co
 
 [dev-dependencies]
 tempfile = "3"
-tower.workspace = true
 aegirn-app-core.workspace = true
-sqlx.workspace = true
 # M5-H-C：RBAC 测试需捕获 `aegirn::audit` 结构化审计事件。
 tracing-subscriber.workspace = true

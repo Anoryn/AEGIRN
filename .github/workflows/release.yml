@@ -17,7 +17,7 @@ jobs:
       # Optional code signing: command prefix (e.g. "signtool sign /sha1 <thumbprint> /tr ..."),
       # without %1. When the secret is absent, the MSI is built unsigned and CI succeeds.
       WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
-      # Optional updater signing material (reserved; updater plugin is NOT enabled yet).
+      # Updater signing material: enables signed .msi.sig artifacts for Tauri updater.
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 

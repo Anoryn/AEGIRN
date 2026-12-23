@@ -21,7 +21,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "criterion",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -81,7 +80,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -92,7 +90,6 @@ dependencies = [
  "chrono",
  "serde_json",
  "sqlx",
- "tracing",
 ]
 
 [[package]]
@@ -106,7 +103,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tracing",
  "windows-sys 0.101.0",
 ]
 
@@ -122,7 +118,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tracing",
  "uuid",
 ]
 
@@ -157,7 +152,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
  "uuid",
  "windows-sys 0.101.0",
 ]
@@ -166,7 +160,6 @@ dependencies = [
 name = "aegirn-correlation"
 version = "0.1.0"
 dependencies = [
- "aegirn-app-common",
  "chrono",
  "serde",
  "serde_json",
@@ -195,7 +188,6 @@ dependencies = [
  "aegirn-app-core",
  "chrono",
  "serde",
- "serde_json",
  "tempfile",
  "tracing",
  "tracing-appender",
@@ -246,12 +238,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
- "uuid",
 ]
-
-[[package]]
-name = "aegirn-response"
-version = "0.1.0"
 
 [[package]]
 name = "aegirn-storage"
@@ -259,7 +246,6 @@ version = "0.1.0"
 dependencies = [
  "aegirn-app-common",
  "aegirn-event-model",
- "anyhow",
  "async-trait",
  "chrono",
  "crc32fast",
@@ -309,12 +295,6 @@ name = "anstyle"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
-
-[[package]]
-name = "anyhow"
-version = "1.0.105"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "async-trait"

@@ -13,7 +13,6 @@ aegirn-event-pipeline.workspace = true
 uuid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tracing.workspace = true
 fs2.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -13,7 +13,6 @@ members = [
     "crates/event-pipeline",
     "crates/correlation",
     "crates/detection",
-    "crates/response",
     "crates/storage",
     "crates/audit",
     "crates/diagnostics",
@@ -29,7 +28,6 @@ publish = false
 
 [workspace.dependencies]
 # 内部 crate（统一使用 aegirn- 前缀，目录名保持设计文档命名）
-aegirn-app = { path = "crates/app" }
 aegirn-app-common = { path = "crates/app-common" }
 aegirn-app-core = { path = "crates/app-core" }
 aegirn-app-api = { path = "crates/app-api" }
@@ -41,7 +39,6 @@ aegirn-event-model = { path = "crates/event-model" }
 aegirn-event-pipeline = { path = "crates/event-pipeline" }
 aegirn-correlation = { path = "crates/correlation" }
 aegirn-detection = { path = "crates/detection" }
-aegirn-response = { path = "crates/response" }
 aegirn-storage = { path = "crates/storage" }
 aegirn-audit = { path = "crates/audit" }
 aegirn-diagnostics = { path = "crates/diagnostics" }
@@ -52,7 +49,6 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"

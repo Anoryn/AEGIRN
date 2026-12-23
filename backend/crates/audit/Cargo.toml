@@ -11,4 +11,3 @@ aegirn-app-common.workspace = true
 sqlx.workspace = true
 chrono.workspace = true
 serde_json.workspace = true
-tracing.workspace = true
