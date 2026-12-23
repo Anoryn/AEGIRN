@@ -275,8 +275,10 @@ fn build_cors_layer(allow_dev_origins: bool) -> CorsLayer {
     }
     CorsLayer::new()
         .allow_origin(origins)
-        .allow_methods([Method::GET, Method::POST, Method::PUT])
-        .allow_headers([header::AUTHORIZATION, header::ACCEPT])
+        // DELETE：信任名单移除（trust delete）；POST/PUT：JSON 防护策略写入。
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        // Content-Type：JSON 写入（保护策略更新等）必须在预检中放行。
+        .allow_headers([header::AUTHORIZATION, header::ACCEPT, header::CONTENT_TYPE])
 }
 
 fn pipeline_snapshot(state: &AppState) -> Result<std::sync::Arc<MonitoringSnapshot>, ApiFailure> {
@@ -806,6 +808,125 @@ mod tests {
                 allowed
             );
         }
+    }
+
+    /// Finding 4：桌面 WebView 对信任名单移除发起 DELETE 预检；受信 Tauri origin
+    /// 必须放行，且回显的允许方法清单包含 DELETE。
+    #[tokio::test]
+    async fn cors_preflight_allows_delete_on_trusted_origin() {
+        let response = build_router(test_state("secret-token"))
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/settings/trust")
+                    .header("origin", "http://tauri.localhost")
+                    .header("access-control-request-method", "DELETE")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            "trusted Tauri origin must pass DELETE preflight"
+        );
+        let allow_methods = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        let methods: Vec<&str> = allow_methods.split(',').map(str::trim).collect();
+        assert!(methods.contains(&"DELETE"), "DELETE must be advertised: {allow_methods}");
+    }
+
+    /// Finding 4：JSON 写入（如防护策略 PUT）携带 Content-Type: application/json；
+    /// 受信 origin 的预检必须放行该请求头。
+    #[tokio::test]
+    async fn cors_preflight_allows_json_content_type_on_trusted_origin() {
+        let response = build_router(test_state("secret-token"))
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/protection/policy")
+                    .header("origin", "https://tauri.localhost")
+                    .header("access-control-request-method", "PUT")
+                    .header("access-control-request-headers", "content-type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            "trusted Tauri origin must pass content-type preflight"
+        );
+        let allow_headers = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        let headers: Vec<&str> = allow_headers.split(',').map(str::trim).collect();
+        assert!(
+            headers.iter().any(|h| h.eq_ignore_ascii_case("content-type")),
+            "content-type must be advertised: {allow_headers}"
+        );
+    }
+
+    /// Finding 4：非受信 origin 的预检仍被拒绝——不带 Allow-Origin，浏览器拦截。
+    #[tokio::test]
+    async fn cors_preflight_rejects_untrusted_origin() {
+        let response = build_router(test_state("secret-token"))
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/settings/trust")
+                    .header("origin", "https://example.com")
+                    .header("access-control-request-method", "DELETE")
+                    .header("access-control-request-headers", "content-type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            "untrusted origin must not be granted CORS"
+        );
+    }
+
+    /// Finding 4：未登记方法（PATCH）仍须被浏览器侧拦截——预检回显的方法
+    /// 清单不包含该方法。
+    #[tokio::test]
+    async fn cors_preflight_rejects_unsupported_method() {
+        let response = build_router(test_state("secret-token"))
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/settings/trust")
+                    .header("origin", "http://tauri.localhost")
+                    .header("access-control-request-method", "PATCH")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let allow_methods = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        let methods: Vec<&str> = allow_methods.split(',').map(str::trim).collect();
+        assert!(!methods.contains(&"PATCH"), "PATCH must not be advertised: {allow_methods}");
     }
 
     /// `AEGIRN_DEV_CORS=1`：release 后端 + `tauri dev` UI（localhost:1420）的

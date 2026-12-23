@@ -899,4 +899,77 @@ mod tests {
 
         wal.shutdown().await.unwrap();
     }
+
+    /// 先固定失败 N 次、随后委托内层 sink 的装饰器：模拟 SQLite 临时不可用后自愈。
+    struct FlakyBatchSink {
+        inner: Arc<WalBatchSink>,
+        failures_left: AtomicU64,
+    }
+
+    impl FlakyBatchSink {
+        fn new(inner: Arc<WalBatchSink>, failures: u64) -> Self {
+            Self {
+                inner,
+                failures_left: AtomicU64::new(failures),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BatchEventSink for FlakyBatchSink {
+        async fn stage(&self, events: &[UnifiedEvent]) -> AEGIRNResult<StagedBatch> {
+            self.inner.stage(events).await
+        }
+
+        async fn commit(
+            &self,
+            staged: &StagedBatch,
+            events: &[UnifiedEvent],
+        ) -> AEGIRNResult<BatchPersistOutcome> {
+            if self.failures_left.load(Ordering::Relaxed) > 0 {
+                self.failures_left.fetch_sub(1, Ordering::Relaxed);
+                return Err(AEGIRNError::Database("sqlite unavailable (flaky)".to_string()));
+            }
+            self.inner.commit(staged, events).await
+        }
+
+        fn name(&self) -> &'static str {
+            "flaky-batch-sink"
+        }
+    }
+
+    /// 回归（Finding 1）：commit 失败超过单次尝试上限后批次仍留在 WAL；存储恢复后
+    /// 无需重启即可补提交，ack 前缀推进、未确认清零，已确认段可回收。
+    #[tokio::test]
+    async fn recovered_commit_advances_wal_prefix_and_reclaim() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = wal_config(dir.path());
+        let (wal, _) = open(&cfg);
+        let db = Arc::new(crate::test_support::connect_sqlite(&dir.path().join("events.db")).await);
+        let writer = Arc::new(BatchWriter::new(BatchWriterConfig::default()).unwrap());
+        let inner = Arc::new(WalBatchSink::new(db.clone(), writer.clone(), wal.clone()));
+        let sink = Arc::new(FlakyBatchSink::new(inner, 10));
+
+        let events: Vec<UnifiedEvent> = (0..6u64).map(sample_event).collect();
+        let staged = sink.stage(&events).await.unwrap();
+
+        // 前 10 次 commit 失败（> MAX_COMMIT_ATTEMPTS=8）：前缀不动，事件保留在 WAL。
+        for _ in 0..10 {
+            assert!(sink.commit(&staged, &events).await.is_err());
+        }
+        assert_eq!(wal.acked_sequence(), 0, "failed commits must not advance the prefix");
+        assert_eq!(wal.metrics().unwrap().unacked_events, 6);
+
+        // 恢复后补提交：前缀推进到批次末尾。
+        let outcome = sink.commit(&staged, &events).await.unwrap();
+        assert_eq!(outcome.persisted, 6);
+        assert_eq!(wal.acked_sequence(), staged.last_sequence);
+        assert_eq!(wal.metrics().unwrap().unacked_events, 0);
+
+        // 已确认段可回收（当前段保留；调用不报错即通过）。
+        let _ = wal.recycle_confirmed().await.unwrap();
+
+        wal.shutdown().await.unwrap();
+        db.close().await;
+    }
 }

@@ -590,7 +590,10 @@ impl PipelineHealthSnapshot {
             }
         }
         let scheduler = metrics.scheduler.as_ref().map(|scheduler| {
-            if scheduler.persist_failures > 0 || scheduler.pending_batches > 0 {
+            if scheduler.persist_failures > 0
+                || scheduler.pending_batches > 0
+                || scheduler.lost_batches > 0
+            {
                 reasons.push("persistence_scheduler_failures");
                 Degraded
             } else if !scheduler.running {
@@ -891,6 +894,7 @@ mod tests {
             batch_wait: None,
             persist_latency: None,
             pending_batches: 0,
+            lost_batches: 0,
             drop_record_failures: 0,
             alerts_generated: 0,
             alerts_dropped: 0,

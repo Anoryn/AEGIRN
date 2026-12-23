@@ -154,8 +154,8 @@ async fn migrations_rerun_is_idempotent_and_preserves_pin_allocator() {
         .await
         .expect("migration version count");
     assert_eq!(
-        applied, 11,
-        "all embedded migrations (0001..0011) must be recorded as applied"
+        applied, 12,
+        "all embedded migrations (0001..0012) must be recorded as applied"
     );
 
     // 写入一条告警证据，使高水位前进到 1（next=2）。

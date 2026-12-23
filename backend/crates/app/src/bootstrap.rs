@@ -252,6 +252,25 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
             ),
         }
     }
+    // 隔离区待办收尾：崩溃残留的 pending 记录在 API/采集器启动前安全对账，
+    // 幂等可重复执行；data_root 缺失或对账失败只告警，不阻断启动。
+    match aegirn_app_api::quarantine::reconcile(&db, &paths.data_root).await {
+        Ok(report) => {
+            if report.pending_scanned > 0 {
+                info!(
+                    scanned = report.pending_scanned,
+                    finalized_quarantine = report.quarantined_finalized,
+                    finalized_restore = report.restored_finalized,
+                    finalized_delete = report.deleted_finalized,
+                    cleared = report.cleared,
+                    orphaned = report.orphaned,
+                    left_pending = report.left_pending,
+                    "quarantine pending reconciliation finished"
+                );
+            }
+        }
+        Err(error) => warn!(?error, "quarantine pending reconciliation failed; retry next startup"),
+    }
     let database = Some(db);
 
     let device_id = load_or_create_device_id(&paths.data_root)?;
