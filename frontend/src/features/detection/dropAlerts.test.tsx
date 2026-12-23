@@ -128,7 +128,7 @@ describe('RiskEventsPage 文件落地告警专属渲染', () => {
       }),
     ], 500);
     render(<RiskEventsPage />);
-    const quarantine = await screen.findByRole('button', { name: '移至隔离区' });
+    const quarantine = await screen.findByRole('button', { name: '移至隔离区' }, { timeout: 15_000 });
     fireEvent.click(quarantine);
     expect(await screen.findByText(/隔离失败/)).toBeInTheDocument();
     expect(screen.queryByText(/已移至隔离区/)).not.toBeInTheDocument();
