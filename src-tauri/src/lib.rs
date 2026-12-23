@@ -125,6 +125,8 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(manager)
         .manage(tray::TrayRuntime::new())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             get_api_token,
             get_backend_status,
