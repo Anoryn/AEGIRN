@@ -18,6 +18,23 @@ Two-phase structure
 Blocking semantics: any critical FAIL -> phase B is unreachable, exit 1.
 -DryRun / -WhatIf   : runs phase A only; no writes anywhere.
 
+GATE-15 rollback prior-binary compatibility check
+-------------------------------------------------
+Before the gate may pass, the previously deployed binary is launched against
+a disposable COPY of the upgraded SQLite database (isolated data root,
+isolated loopback port, own config and fresh token). The API health/version
+endpoint must respond; the child is always terminated and the disposable
+tree removed. The production database is never opened for writing.
+
+  -PreviousBinaryPath : explicit prior binary to roll back to. When omitted,
+                        the newest pre-existing backup binary under
+                        var\release-gate is used. Missing prior binary or
+                        missing production database are critical FAILs
+                        (gate fails closed).
+  -SkipRollbackCheck  : OFFLINE/SELFTEST ONLY. Bypasses GATE-15. A release
+                        prepared with this switch has NOT been proven
+                        rollback-compatible; do not use it for production.
+
 Exit codes: 0 gate passed (phase B completed, or DryRun checks passed)
             1 gate blocked (critical FAIL; publish not attempted)
             2 publish phase failed after backup/verification error
@@ -34,7 +51,20 @@ param(
 
     # Backup directory for phase B. Defaults to var\release-gate\<timestamp>
     # under the repo root (var\ is gitignored).
-    [string]$BackupDir = ''
+    [string]$BackupDir = '',
+
+    # Explicit prior (rollback) binary; omitted -> newest backup under var\release-gate.
+    [string]$PreviousBinaryPath = '',
+
+    # Explicit upgraded database to roll back against; omitted -> resolved from
+    # config/data root/env bootstrap.
+    [string]$ProductionDbPath = '',
+
+    # Seconds to wait for the isolated prior-binary instance to serve the API.
+    [int]$RollbackCheckTimeoutSec = 20,
+
+    # Offline/selftest only: bypass the GATE-15 rollback compatibility check.
+    [switch]$SkipRollbackCheck
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,6 +82,20 @@ Write-Host ("gate root : " + $GateRoot)
 
 # ---------------- Phase A: checks (read-only) --------------------------------
 $result = Invoke-GateChecks -GateRoot $GateRoot
+
+# GATE-15: rollback prior-binary compatibility. Runs against a disposable copy
+# of the upgraded DB; the production DB and service are never touched.
+if ($SkipRollbackCheck) {
+    Write-Host "[GATE-15] SKIPPED by -SkipRollbackCheck (offline/selftest only; release NOT proven rollback-compatible)" -ForegroundColor Yellow
+}
+else {
+    $rollback = Invoke-RollbackCompatibilityCheck -GateRoot $GateRoot `
+        -PreviousBinaryPath $PreviousBinaryPath -ProductionDbPath $ProductionDbPath `
+        -StartupTimeoutSec $RollbackCheckTimeoutSec
+    $result.Checks += $rollback.Check
+    $result.CriticalFailCount = @($result.Checks | Where-Object { $_.Critical -and $_.Status -eq 'FAIL' }).Count
+    $result.WarnCount = @($result.Checks | Where-Object { $_.Status -eq 'WARN' }).Count
+}
 
 foreach ($c in $result.Checks) {
     $color = switch ($c.Status) {

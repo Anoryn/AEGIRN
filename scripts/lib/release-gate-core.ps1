@@ -392,8 +392,11 @@ function New-ReleaseBackup {
         ('  3. Restore config                     : Copy-Item "' + $cfgCopy + '" "' + $GateResult.ConfigPath + '" -Force'),
         ('     (default.json snapshot: ' + $defCopy + ' -> backend\config\default.json)'),
         '  4. Database migrations: DO NOT roll back migration files (append-only).',
-        '     The backed-up binary is compatible with the current schema because',
-        '     migrations only ADD tables (evidence tables included; old readers ignore new tables).',
+        '     Compatibility of this backed-up binary with the current schema was',
+        '     proven by the GATE-15 rollback compatibility check (prior binary',
+        '     booted against a disposable copy of the upgraded DB and served the API).',
+        '     If GATE-15 did not PASS for this binary, do NOT roll back to it: the',
+        '     older binary may reject the newer schema on startup.',
         '  5. Start service                      : Start-Service AegirnService',
         '  6. Verify                             : GET http://127.0.0.1:8787/api/v1/version'
     ) -join "`r`n"
@@ -414,4 +417,474 @@ function New-ReleaseBackup {
     }
     Write-TextNoBom -Path (Join-Path $BackupDir 'manifest.json') -Text ($manifest | ConvertTo-Json -Depth 6)
     return [pscustomobject]$manifest
+}
+
+# ---------------------------------------------------------------------------
+# Rollback prior-binary compatibility check (GATE-15)
+#
+# Why this exists
+# ----------------
+# The rollback plan restores the previously deployed binary while keeping the
+# upgraded SQLite database (migrations are append-only and are never rolled
+# back). The previous binary knows migrations through an older schema version;
+# a database that already applied the newer migrations may be rejected at
+# startup (unknown schema version / missing tables or columns). This check
+# proves the prior binary can actually boot against a COPY of the upgraded
+# database before the gate may pass.
+#
+# Hard guarantees
+# --------------
+# 1. The production database is NEVER opened for writing: only the main DB
+#    file and its -wal/-shm sidecars (when present) are copied read-only to a
+#    disposable directory.
+# 2. The prior binary runs with an isolated data root, an isolated loopback
+#    port, its own disposable config and a freshly generated API token. It
+#    must not reach the production service, its config, or its WAL.
+# 3. The child process (and any children) is always terminated and the
+#    disposable directory removed, even on failure.
+# 4. Failing to locate the prior binary or the production database fails the
+#    gate CLOSED (critical FAIL), never silently skipped.
+#
+# Test seams (selftest only): -ApiProbe / -ProcessLauncher / -ProcessStopper
+# scriptblocks replace the real HTTP probe / process start / process stop so
+# the synthetic repo tests exercise the decision and cleanup logic without a
+# real service binary. Production flow uses the built-in defaults.
+# ---------------------------------------------------------------------------
+
+# Resolve the data root the deployed service actually uses.
+# Order: config paths.data_root > process env AEGIRN_DATA_DIR > service.env /
+# service.public.env bootstrap file > repo-local runtime candidates.
+function Resolve-ProductionDataRoot {
+    param(
+        [Parameter(Mandatory = $true)][string]$GateRoot,
+        [Parameter(Mandatory = $true)]$ConfigResult
+    )
+
+    $raw = @()
+    if ($ConfigResult.Ok -and $ConfigResult.Config -and $ConfigResult.Config.paths -and
+        -not [string]::IsNullOrWhiteSpace($ConfigResult.Config.paths.data_root)) {
+        $raw += [string]$ConfigResult.Config.paths.data_root
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:AEGIRN_DATA_DIR)) {
+        $raw += $env:AEGIRN_DATA_DIR
+    }
+    $envBootstrap = Join-Path $env:ProgramData 'AEGIRN Security\service.env'
+    $publicBootstrap = Join-Path $env:ProgramData 'AEGIRN Security\service.public.env'
+    foreach ($bootstrap in @($envBootstrap, $publicBootstrap)) {
+        if (Test-Path -LiteralPath $bootstrap) {
+            foreach ($line in (Get-Content -LiteralPath $bootstrap -ErrorAction SilentlyContinue)) {
+                if ($line -match '^\s*AEGIRN_DATA_DIR\s*=\s*(.+?)\s*$') {
+                    $raw += $Matches[1]
+                }
+            }
+        }
+    }
+    $raw += (Join-Path $GateRoot 'data\runtime')
+    $raw += (Join-Path $GateRoot 'var')
+
+    $seen = @{}
+    $candidates = @()
+    foreach ($c in $raw) {
+        if ([string]::IsNullOrWhiteSpace($c)) { continue }
+        $normalized = $c.Trim()
+        $key = $normalized.TrimEnd('\').ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $candidates += $normalized
+        if (Test-Path -LiteralPath $normalized) {
+            return [pscustomobject]@{ Ok = $true; DataRoot = $normalized; Reason = '' }
+        }
+    }
+    return [pscustomobject]@{
+        Ok      = $false
+        DataRoot = ''
+        Reason  = ('no usable data root found; searched: ' + ($candidates -join '; '))
+    }
+}
+
+# Resolve the production SQLite database file from the data root and config.
+# An explicit -DbPathOverride wins (deploy-machine hint); otherwise the path
+# is derived from the resolved data root and database.sqlite_path.
+function Resolve-ProductionDatabase {
+    param(
+        [Parameter(Mandatory = $true)][string]$GateRoot,
+        [Parameter(Mandatory = $true)]$ConfigResult,
+        [string]$DbPathOverride = ''
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($DbPathOverride)) {
+        if (Test-Path -LiteralPath $DbPathOverride) {
+            return [pscustomobject]@{ Ok = $true; DbPath = $DbPathOverride; Reason = '' }
+        }
+        return [pscustomobject]@{
+            Ok      = $false
+            DbPath  = $DbPathOverride
+            Reason  = ('production database not found: ' + $DbPathOverride)
+        }
+    }
+
+    $root = Resolve-ProductionDataRoot -GateRoot $GateRoot -ConfigResult $ConfigResult
+    if (-not $root.Ok) {
+        return [pscustomobject]@{ Ok = $false; DbPath = ''; Reason = $root.Reason }
+    }
+
+    $sqliteRel = 'var/aegirn.db'
+    if ($ConfigResult.Ok -and $ConfigResult.Config -and $ConfigResult.Config.database -and
+        -not [string]::IsNullOrWhiteSpace($ConfigResult.Config.database.sqlite_path)) {
+        $sqliteRel = [string]$ConfigResult.Config.database.sqlite_path
+    }
+
+    $dbPath = if ([System.IO.Path]::IsPathRooted($sqliteRel)) {
+        $sqliteRel
+    }
+    else {
+        Join-Path $root.DataRoot ($sqliteRel -replace '/', '\')
+    }
+
+    if (Test-Path -LiteralPath $dbPath) {
+        return [pscustomobject]@{ Ok = $true; DbPath = $dbPath; Reason = '' }
+    }
+    return [pscustomobject]@{
+        Ok      = $false
+        DbPath  = $dbPath
+        Reason  = ('production database not found: ' + $dbPath + ' (searched under root ' + $root.DataRoot + ')')
+    }
+}
+
+# Locate the prior (to-be-rolled-back) binary. Explicit -PreviousBinaryPath
+# wins; otherwise the newest pre-existing backup binary under -BackupRoot is
+# used. Returns Ok=$false with a clear reason when none can be found.
+function Resolve-PriorBinary {
+    param(
+        [Parameter(Mandatory = $true)][string]$GateRoot,
+        [string]$ExplicitPath = '',
+        [string]$BackupRoot = ''
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        if (Test-Path -LiteralPath $ExplicitPath) {
+            return [pscustomobject]@{ Ok = $true; BinaryPath = $ExplicitPath; Reason = '' }
+        }
+        return [pscustomobject]@{
+            Ok       = $false
+            BinaryPath = $ExplicitPath
+            Reason   = ('explicit prior binary missing: ' + $ExplicitPath)
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($BackupRoot)) {
+        $BackupRoot = Join-Path $GateRoot 'var\release-gate'
+    }
+    if (Test-Path -LiteralPath $BackupRoot) {
+        $candidates = @(Get-ChildItem -LiteralPath $BackupRoot -Recurse -Filter 'aegirn-service.exe' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending)
+        if ($candidates.Count -gt 0) {
+            return [pscustomobject]@{ Ok = $true; BinaryPath = $candidates[0].FullName; Reason = '' }
+        }
+    }
+    return [pscustomobject]@{
+        Ok       = $false
+        BinaryPath = ''
+        Reason   = ('no prior binary discovered under ' + $BackupRoot +
+            '; pass -PreviousBinaryPath <path> or preserve a prior release backup there')
+    }
+}
+
+# Pick an unused loopback port (best-effort; released before the child starts).
+function Get-FreeLoopbackPort {
+    $listener = $null
+    try {
+        $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        return [int]$listener.LocalEndpoint.Port
+    }
+    finally {
+        if ($listener) { $listener.Stop() }
+    }
+}
+
+function Read-LogTail {
+    param([string]$Path, [int]$Lines = 15)
+    if (-not (Test-Path -LiteralPath $Path)) { return '(no log file captured)' }
+    $all = @(Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)
+    if ($all.Count -eq 0) { return '(log file empty)' }
+    return (($all | Select-Object -Last $Lines) -join "`r`n")
+}
+
+function Invoke-RollbackCompatibilityCheck {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$GateRoot,
+        [string]$PreviousBinaryPath = '',
+        [string]$BackupRoot = '',
+        [string]$WorkRoot = '',
+        [string]$ProductionDbPath = '',
+        [int]$StartupTimeoutSec = 20,
+        # Selftest seams; defaults reproduce the production flow.
+        [scriptblock]$ApiProbe,
+        [scriptblock]$ProcessLauncher,
+        [scriptblock]$ProcessStopper
+    )
+
+    $checkId = 'GATE-15'
+    $checkTarget = 'rollback prior-binary compat'
+
+    function New-FailRow {
+        param([string]$Detail)
+        return New-GateCheck -Id $checkId -Target $checkTarget -Critical $true -Status 'FAIL' -Detail $Detail
+    }
+
+    # 1) Prior binary.
+    $prior = Resolve-PriorBinary -GateRoot $GateRoot -ExplicitPath $PreviousBinaryPath -BackupRoot $BackupRoot
+    if (-not $prior.Ok) {
+        return [pscustomobject]@{
+            Check          = (New-FailRow $prior.Reason)
+            ProductionDbPath = ''
+            PriorBinaryPath  = $prior.BinaryPath
+            DisposableDir    = ''
+            ChildPid         = $null
+            CleanedUp        = $true
+            StartedOk        = $false
+            LogTail          = ''
+        }
+    }
+
+    # 2) Production database (read-only reference; never mutated here).
+    $cfgJson = Read-GateJson -Path (Join-Path $GateRoot 'backend\config.json')
+    if (-not $cfgJson.Ok -or -not $cfgJson.Config) {
+        return [pscustomobject]@{
+            Check          = (New-FailRow ('config.json unparseable: ' + $cfgJson.Error))
+            ProductionDbPath = ''
+            PriorBinaryPath  = $prior.BinaryPath
+            DisposableDir    = ''
+            ChildPid         = $null
+            CleanedUp        = $true
+            StartedOk        = $false
+            LogTail          = ''
+        }
+    }
+    $prod = Resolve-ProductionDatabase -GateRoot $GateRoot -ConfigResult $cfgJson `
+        -DbPathOverride $ProductionDbPath
+    if (-not $prod.Ok) {
+        return [pscustomobject]@{
+            Check          = (New-FailRow $prod.Reason)
+            ProductionDbPath = ''
+            PriorBinaryPath  = $prior.BinaryPath
+            DisposableDir    = ''
+            ChildPid         = $null
+            CleanedUp        = $true
+            StartedOk        = $false
+            LogTail          = ''
+        }
+    }
+
+    # Snapshot production DB (and sidecars) so untouched-ness can be verified.
+    $prodHashes = @{}
+    foreach ($side in @('', '-wal', '-shm')) {
+        $sidePath = $prod.DbPath + $side
+        if (Test-Path -LiteralPath $sidePath) {
+            $prodHashes[$sidePath] = (Get-FileHash -LiteralPath $sidePath -Algorithm SHA256).Hash
+        }
+    }
+
+    # 3) Disposable working directory.
+    if ([string]::IsNullOrWhiteSpace($WorkRoot)) {
+        $WorkRoot = Join-Path $GateRoot 'var\rollback-check'
+    }
+    $disposable = Join-Path $WorkRoot ('check-' + [guid]::NewGuid().ToString('N'))
+    $dispData = Join-Path $disposable 'data'
+    $dispConfig = Join-Path $disposable 'config'
+    $dispLog = Join-Path $disposable 'log'
+    $dispWal = Join-Path $disposable 'wal'
+    New-Item -ItemType Directory -Force -Path $dispData, $dispConfig, $dispLog, $dispWal | Out-Null
+
+    $child = $null
+    $cleanedUp = $false
+    $logTail = ''
+    $startedOk = $false
+
+    # Back up the process env so isolated-instance variables do not leak into
+    # the rest of the gate run (restored in the finally block).
+    $envVars = @('AEGIRN_CONFIG_PATH', 'AEGIRN_DATA_DIR', 'AEGIRN_CONSOLE_MODE', 'AEGIRN_API_TOKEN')
+    $envBackup = @{}
+    foreach ($v in $envVars) { $envBackup[$v] = [Environment]::GetEnvironmentVariable($v) }
+
+    try {
+        # 4) Copy the upgraded DB (+ sidecars) into the disposable tree, keeping
+        #    the relative layout expected by the isolated config.
+        $sqliteRel = 'var/aegirn.db'
+        if ($cfgJson.Config.database -and
+            -not [string]::IsNullOrWhiteSpace($cfgJson.Config.database.sqlite_path)) {
+            $sqliteRel = [string]$cfgJson.Config.database.sqlite_path
+        }
+        $copiedDb = Join-Path $dispData ($sqliteRel -replace '/', '\')
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $copiedDb) | Out-Null
+        Copy-Item -LiteralPath $prod.DbPath -Destination $copiedDb -Force
+        foreach ($side in @('-wal', '-shm')) {
+            $sideSrc = $prod.DbPath + $side
+            if (Test-Path -LiteralPath $sideSrc) {
+                Copy-Item -LiteralPath $sideSrc -Destination ($copiedDb + $side) -Force
+            }
+        }
+
+        # 5) Build the isolated config: isolated loopback port, disposable data
+        #    root, copied DB, all collectors disabled (no capture in the check).
+        $defaultPath = Join-Path $GateRoot 'backend\config\default.json'
+        $baseConfig = if (Test-Path -LiteralPath $defaultPath) {
+            Get-Content -LiteralPath $defaultPath -Raw | ConvertFrom-Json
+        }
+        else {
+            $cfgJson.Config
+        }
+
+        $port = Get-FreeLoopbackPort
+        $baseConfig.server.port = $port
+        $baseConfig.server.bind = '127.0.0.1'
+        $baseConfig.database.sqlite_path = $copiedDb
+        if ($baseConfig.PSObject.Properties.Name -contains 'paths') {
+            $baseConfig.paths.data_root = $dispData
+        }
+        if ($baseConfig.PSObject.Properties.Name -contains 'collection') {
+            $baseConfig.collection.wal_dir = $dispWal
+        }
+        if ($baseConfig.PSObject.Properties.Name -contains 'logging') {
+            $baseConfig.logging.dir = $dispLog
+        }
+        foreach ($coll in @('collector', 'file_collector', 'network_collector', 'dns_collector', 'registry_collector')) {
+            if ($baseConfig.PSObject.Properties.Name -contains $coll) {
+                $baseConfig.$coll.enabled = $false
+            }
+        }
+        $isolatedConfigPath = Join-Path $dispConfig 'config.json'
+        Write-TextNoBom -Path $isolatedConfigPath -Text ($baseConfig | ConvertTo-Json -Depth 12)
+
+        # 6) Fresh API token for the isolated instance; never reuse prod secret.
+        $token = [guid]::NewGuid().ToString('N')
+        $stdoutLog = Join-Path $dispLog 'stdout.log'
+        $stderrLog = Join-Path $dispLog 'stderr.log'
+
+        # Default launcher: console mode, redirected logs, inherited isolated env.
+        if (-not $ProcessLauncher) {
+            $ProcessLauncher = {
+                param($BinaryPath, $ConfigPath, $DataDir, $Port, $Token, $LogDir)
+                $env:AEGIRN_CONFIG_PATH = $ConfigPath
+                $env:AEGIRN_DATA_DIR = $DataDir
+                $env:AEGIRN_CONSOLE_MODE = '1'
+                $env:AEGIRN_API_TOKEN = $Token
+                $proc = Start-Process -FilePath $BinaryPath -ArgumentList '--console' -PassThru -WindowStyle Hidden `
+                    -RedirectStandardOutput (Join-Path $LogDir 'stdout.log') `
+                    -RedirectStandardError (Join-Path $LogDir 'stderr.log')
+                return [pscustomobject]@{
+                    Id        = $proc.Id
+                    Process   = $proc
+                    HasExited = $proc.HasExited
+                    ExitCode  = $null
+                }
+            }
+        }
+
+        $child = & $ProcessLauncher -BinaryPath $prior.BinaryPath -ConfigPath $isolatedConfigPath `
+            -DataDir $dispData -Port $port -Token $token -LogDir $dispLog
+
+        # 7) Poll the API health/version endpoint until the deadline.
+        if (-not $ApiProbe) {
+            $ApiProbe = {
+                param($BaseUrl, $Token)
+                try {
+                    $resp = Invoke-WebRequest -Uri ($BaseUrl + '/api/v1/version') `
+                        -Headers @{ Authorization = ('Bearer ' + $Token) } -UseBasicParsing -TimeoutSec 3
+                    return [pscustomobject]@{ Ok = ($resp.StatusCode -eq 200); StatusCode = $resp.StatusCode; Body = $resp.Content }
+                }
+                catch {
+                    $code = $null
+                    if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+                    return [pscustomobject]@{ Ok = $false; StatusCode = $code; Body = $_.Exception.Message }
+                }
+            }
+        }
+
+        $probeResult = $null
+        $deadline = (Get-Date).AddSeconds($StartupTimeoutSec)
+        while ((Get-Date) -lt $deadline) {
+            if ($child -and $child.Process -and $child.Process.HasExited) {
+                $child.Process.Refresh()
+                $probeResult = [pscustomobject]@{ Ok = $false; StatusCode = $null; Body = ('child exited early, exit_code=' + $child.Process.ExitCode) }
+                break
+            }
+            $probeResult = & $ApiProbe -BaseUrl ('http://127.0.0.1:' + $port) -Token $token
+            if ($probeResult -and $probeResult.Ok) { $startedOk = $true; break }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not $startedOk -and -not $probeResult) {
+            $probeResult = [pscustomobject]@{ Ok = $false; StatusCode = $null; Body = ('API did not come up within ' + $StartupTimeoutSec + 's') }
+        }
+
+        # 8) Production DB must be byte-identical after the check.
+        $untouched = $true
+        foreach ($sidePath in $prodHashes.Keys) {
+            if (Test-Path -LiteralPath $sidePath) {
+                $afterHash = (Get-FileHash -LiteralPath $sidePath -Algorithm SHA256).Hash
+                if ($afterHash -ne $prodHashes[$sidePath]) { $untouched = $false }
+            }
+            else { $untouched = $false }
+        }
+
+        $logTail = (Read-LogTail $stderrLog) + "`r`n--- stdout ---`r`n" + (Read-LogTail $stdoutLog)
+
+        if ($startedOk -and $untouched) {
+            $bodySnippet = if ($probeResult.Body) { ([string]$probeResult.Body).Trim() } else { '' }
+            if ($bodySnippet.Length -gt 240) { $bodySnippet = $bodySnippet.Substring(0, 240) + '...' }
+            $detail = ('prior binary started against copied upgraded DB; API version responded on 127.0.0.1:' + $port +
+                '; production DB untouched; disposable instance cleaned up. version=' + $bodySnippet)
+            $row = New-GateCheck -Id $checkId -Target $checkTarget -Critical $true -Status 'PASS' -Detail $detail
+        }
+        else {
+            $why = if (-not $untouched) { 'production DB was modified (gate fails closed)' } else { [string]$probeResult.Body }
+            $detail = ('prior binary rejected the upgraded schema or API never came up: ' + $why +
+                '; production DB was not mutated by this check. log tail:' + "`r`n" + $logTail)
+            $row = New-GateCheck -Id $checkId -Target $checkTarget -Critical $true -Status 'FAIL' -Detail $detail
+        }
+    }
+    finally {
+        # 9) Always stop the child and clean up the disposable tree.
+        if (-not $ProcessStopper) {
+            $ProcessStopper = {
+                param($Child)
+                if (-not $Child) { return }
+                $proc = $Child.Process
+                if ($proc) {
+                    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                    $children = Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + $proc.Id) -ErrorAction SilentlyContinue
+                    if ($children) {
+                        foreach ($ch in $children) { Stop-Process -Id $ch.ProcessId -Force -ErrorAction SilentlyContinue }
+                    }
+                }
+            }
+        }
+        try {
+            if ($child) { & $ProcessStopper -Child $child }
+            $cleanedUp = $true
+        }
+        finally {
+            if (Test-Path -LiteralPath $disposable) {
+                Remove-Item -LiteralPath $disposable -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (-not (Test-Path -LiteralPath $disposable)) { $cleanedUp = $true }
+            foreach ($v in $envVars) {
+                if ($null -eq $envBackup[$v]) { Remove-Item ("env:" + $v) -ErrorAction SilentlyContinue }
+                else { Set-Item ("env:" + $v) $envBackup[$v] }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        Check            = $row
+        ProductionDbPath = $prod.DbPath
+        PriorBinaryPath  = $prior.BinaryPath
+        DisposableDir    = $disposable
+        ChildPid         = $(if ($child -and $child.Id) { $child.Id } else { $null })
+        CleanedUp        = $cleanedUp
+        StartedOk        = $startedOk
+        LogTail          = $logTail
+    }
 }
