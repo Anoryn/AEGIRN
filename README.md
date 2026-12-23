@@ -53,10 +53,20 @@ npm run dev --prefix frontend
 .\scripts\dev-ui.cmd
 ```
 
-安装为 Windows 服务（管理员 PowerShell，先完成 Release 构建）：
+## 安装与使用
+
+从 GitHub Releases 下载 `AEGIRN_<version>_x64_en-US.msi` 后双击安装即可（需要管理员权限）。MSI 会同时完成：
+
+- 安装桌面端 `aegirn-desktop.exe` 与后台服务文件（`service\aegirn-service.exe`、`service\backend\config.json`、`service\scripts\*`）
+- 注册并启动 Windows 服务 `AegirnService`（自动启动、LocalSystem，异常退出后自动重启）
+- 生成/保留引导凭据 `%ProgramData%\AEGIRN Security\{service.env, service.public.env, desktop.token}`（升级时保留令牌与数据目录，桌面端无需重新配对）
+- 运行数据默认写入 `%ProgramData%\AEGIRN Security\data`
+- 卸载时停止并移除 `AegirnService` 及凭据文件，保留运行数据目录
+
+手动安装/修复服务（管理员 PowerShell，先完成 Release 构建）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\configure-service-env.ps1 -Token "<admin-token>"
+powershell -ExecutionPolicy Bypass -File scripts\provision-service.ps1
 powershell -ExecutionPolicy Bypass -File scripts\install-service.ps1
 ```
 

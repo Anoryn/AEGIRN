@@ -172,7 +172,7 @@ Copy-Item -LiteralPath (Join-Path $Root 'backend\config.json') `
     -Destination (Join-Path $PackageDir 'backend\config.json') -Force
 Copy-Item -LiteralPath (Join-Path $Root 'README.md') -Destination (Join-Path $PackageDir 'README.md') -Force
 
-foreach ($name in @('install-service.ps1', 'uninstall-service.ps1', 'configure-service-env.ps1', 'release-gate.ps1')) {
+foreach ($name in @('install-service.ps1', 'uninstall-service.ps1', 'configure-service-env.ps1', 'provision-service.ps1', 'release-gate.ps1')) {
     Copy-Item -LiteralPath (Join-Path $Root ('scripts\' + $name)) `
         -Destination (Join-Path $PackageDir ('scripts\' + $name)) -Force
 }

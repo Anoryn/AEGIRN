@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AEGIRN MSI fragment: ships the Windows service alongside the desktop app.
+
+  Tauri's default MSI only contains aegirn-desktop.exe. Without the service
+  binary, its config, credentials and a registered Windows service, a freshly
+  installed desktop app reports "后台服务未启动 (127.0.0.1:8787)".
+
+  This fragment:
+    - installs service\aegirn-service.exe, service\backend\config.json and the
+      PowerShell provisioning/uninstall helpers under INSTALLDIR;
+    - registers AegirnService (automatic, LocalSystem, restart on failure);
+    - provisions %ProgramData%\AEGIRN Security service bootstrap files (tokens,
+      config path, data dir, ACLs) before the service starts;
+    - removes the service on uninstall and cleans up credentials on a real
+      uninstall (major upgrades keep tokens/data so the desktop stays paired).
+
+  Referenced from tauri.conf.json: bundle.windows.wix.fragmentPaths / componentRefs.
+  Source paths use $(sys.SOURCEFILEDIR) (src-tauri/windows) so candle can locate
+  the backend release binary regardless of the working directory.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Directory Id="AegirnServiceDir" Name="service">
+        <Component Id="AegirnServiceExe" Guid="{25589916-8210-460d-a9b8-7ce3c2a16ece}" Win64="yes">
+          <File Id="AegirnServiceExecutable"
+                Name="aegirn-service.exe"
+                Source="$(sys.SOURCEFILEDIR)..\..\backend\target\release\aegirn-service.exe"
+                KeyPath="yes" Checksum="yes" />
+          <ServiceInstall Id="AegirnServiceInstall"
+                          Name="AegirnService"
+                          DisplayName="AEGIRN Core Service"
+                          Description="AEGIRN local security monitoring core service. Runs continuously; closing the desktop console does not stop collection."
+                          Type="ownProcess"
+                          Start="auto"
+                          Account="LocalSystem"
+                          ErrorControl="normal"
+                          Vital="yes" />
+          <util:ServiceConfig ServiceName="AegirnService"
+                              FirstFailureActionType="restart"
+                              SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart"
+                              ResetPeriodInDays="1"
+                              RestartServiceDelayInSeconds="60" />
+          <ServiceControl Id="AegirnServiceControl"
+                          Name="AegirnService"
+                          Start="install"
+                          Stop="both"
+                          Remove="uninstall"
+                          Wait="yes" />
+        </Component>
+        <Directory Id="AegirnServiceBackendDir" Name="backend">
+          <Component Id="AegirnServiceConfig" Guid="{37864076-bc7d-4a7d-bdbb-d1a3631edb45}" Win64="yes">
+            <File Id="AegirnServiceConfigJson"
+                  Name="config.json"
+                  Source="$(sys.SOURCEFILEDIR)..\..\backend\config.json"
+                  KeyPath="yes" />
+          </Component>
+        </Directory>
+        <Directory Id="AegirnServiceScriptsDir" Name="scripts">
+          <Component Id="AegirnServiceScripts" Guid="{76c8a4c8-ed6f-4ea2-8049-57ab6c462075}" Win64="yes">
+            <File Id="AegirnProvisionServiceScript"
+                  Name="provision-service.ps1"
+                  Source="$(sys.SOURCEFILEDIR)..\..\scripts\provision-service.ps1"
+                  KeyPath="yes" />
+            <File Id="AegirnConfigureServiceEnvScript"
+                  Name="configure-service-env.ps1"
+                  Source="$(sys.SOURCEFILEDIR)..\..\scripts\configure-service-env.ps1" />
+            <File Id="AegirnInstallServiceScript"
+                  Name="install-service.ps1"
+                  Source="$(sys.SOURCEFILEDIR)..\..\scripts\install-service.ps1" />
+            <File Id="AegirnUninstallServiceScript"
+                  Name="uninstall-service.ps1"
+                  Source="$(sys.SOURCEFILEDIR)..\..\scripts\uninstall-service.ps1" />
+          </Component>
+        </Directory>
+      </Directory>
+    </DirectoryRef>
+
+    <!-- Writes/reuses %ProgramData%\AEGIRN Security service bootstrap files before StartServices. -->
+    <CustomAction Id="ProvisionAegirnService"
+                  Directory="INSTALLDIR"
+                  Execute="immediate"
+                  Impersonate="yes"
+                  Return="check"
+                  ExeCommand='powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "[INSTALLDIR]service\scripts\provision-service.ps1" -ConfigPath "[INSTALLDIR]service\backend\config.json" -DataDir "[CommonAppDataFolder]AEGIRN Security\data"' />
+
+    <!-- Full uninstall: removes service credentials (data directory is preserved). -->
+    <CustomAction Id="CleanupAegirnService"
+                  Directory="INSTALLDIR"
+                  Execute="immediate"
+                  Impersonate="yes"
+                  Return="ignore"
+                  ExeCommand='powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "[INSTALLDIR]service\scripts\uninstall-service.ps1"' />
+
+    <InstallExecuteSequence>
+      <Custom Action="ProvisionAegirnService" After="InstallFiles">NOT REMOVE</Custom>
+      <Custom Action="CleanupAegirnService" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>
