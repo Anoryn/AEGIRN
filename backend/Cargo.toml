@@ -15,7 +15,6 @@ members = [
     "crates/detection",
     "crates/response",
     "crates/storage",
-    "crates/plugin-runtime",
     "crates/audit",
     "crates/diagnostics",
     "crates/llm",
@@ -44,7 +43,6 @@ aegirn-correlation = { path = "crates/correlation" }
 aegirn-detection = { path = "crates/detection" }
 aegirn-response = { path = "crates/response" }
 aegirn-storage = { path = "crates/storage" }
-aegirn-plugin-runtime = { path = "crates/plugin-runtime" }
 aegirn-audit = { path = "crates/audit" }
 aegirn-diagnostics = { path = "crates/diagnostics" }
 aegirn-llm = { path = "crates/llm" }

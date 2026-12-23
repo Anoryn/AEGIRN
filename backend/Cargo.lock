@@ -250,10 +250,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aegirn-plugin-runtime"
-version = "0.1.0"
-
-[[package]]
 name = "aegirn-response"
 version = "0.1.0"
 
