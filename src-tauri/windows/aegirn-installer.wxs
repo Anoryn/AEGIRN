@@ -82,18 +82,18 @@
     <!-- Writes/reuses %ProgramData%\AEGIRN Security service bootstrap files before StartServices. -->
     <CustomAction Id="ProvisionAegirnService"
                   Directory="INSTALLDIR"
-                  Execute="immediate"
+                  Execute="deferred"
                   Impersonate="yes"
                   Return="check"
-                  ExeCommand='powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "[INSTALLDIR]service\scripts\provision-service.ps1" -ConfigPath "[INSTALLDIR]service\backend\config.json" -DataDir "[CommonAppDataFolder]AEGIRN Security\data"' />
+                  ExeCommand='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "[INSTALLDIR]service\scripts\provision-service.ps1" -ConfigPath "[INSTALLDIR]service\backend\config.json" -DataDir "[CommonAppDataFolder]AEGIRN Security\data"' />
 
     <!-- Full uninstall: removes service credentials (data directory is preserved). -->
     <CustomAction Id="CleanupAegirnService"
                   Directory="INSTALLDIR"
-                  Execute="immediate"
+                  Execute="deferred"
                   Impersonate="yes"
                   Return="ignore"
-                  ExeCommand='powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "[INSTALLDIR]service\scripts\uninstall-service.ps1"' />
+                  ExeCommand='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "[INSTALLDIR]service\scripts\uninstall-service.ps1"' />
 
     <InstallExecuteSequence>
       <Custom Action="ProvisionAegirnService" After="InstallFiles">NOT REMOVE</Custom>
