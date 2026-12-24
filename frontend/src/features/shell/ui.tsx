@@ -31,11 +31,12 @@ export function NoticeBar() {
 }
 
 /** 原型 modal() 的等价实现：antd Modal + 原型 dialog 样式。 */
-export function AegirnModal({ title, onClose, children, wide }: {
+export function AegirnModal({ title, onClose, children, wide, className }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
   wide?: boolean;
+  className?: string;
 }) {
   return (
     <Modal
@@ -43,7 +44,7 @@ export function AegirnModal({ title, onClose, children, wide }: {
       onCancel={onClose}
       title={title}
       footer={null}
-      className={`aegirn-modal${wide ? ' wide-modal' : ''}`}
+      className={`aegirn-modal${wide ? ' wide-modal' : ''}${className ? ` ${className}` : ''}`}
       maskClosable={false}
       destroyOnHidden
     >

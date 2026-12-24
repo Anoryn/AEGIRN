@@ -1,9 +1,10 @@
-import { Alert, Button, Descriptions, Space, Tag, Typography } from 'antd';
-import { DisconnectOutlined, ReloadOutlined } from '@ant-design/icons';
+import type { ReactNode } from 'react';
+import { Tag } from 'antd';
 import { useQueryClient } from '@tanstack/react-query';
 import { useBackendStatusQuery } from '../../services/queries';
 import type { BackendState } from '../../services/backendStatus';
 import { useRuntimeStore } from '../../store/runtimeStore';
+import { AegirnModal, Btn, kv } from '../shell/ui';
 import ServiceHealthChecks from './ServiceHealthChecks';
 
 const STATE_META: Record<BackendState, { label: string; color: string }> = {
@@ -13,14 +14,14 @@ const STATE_META: Record<BackendState, { label: string; color: string }> = {
 };
 
 /**
- * 本机服务离线时的桌面端诊断面板。
+ * 本机服务离线时的紧凑弹出式诊断窗口。
  * 仅在运行时标记 offline 时挂载；非 Tauri 环境展示降级说明而不是报错。
  *
  * 与页面状态同源：诊断用的是桌面端原生 HTTP 探测（不走 WebView fetch），
  * 因此当探测为 running 而页面请求失败时，说明服务本身可达，问题出在
  * WebView 请求层（CSP/CORS）——此时明确指出矛盾，并触发全局查询重试。
  */
-export default function BackendStatusAlert() {
+export default function BackendStatusPopup({ onClose }: { onClose: () => void }) {
   const online = useRuntimeStore((state) => state.online);
   const queryClient = useQueryClient();
   const offline = online === false;
@@ -39,107 +40,59 @@ export default function BackendStatusAlert() {
     }
   }
 
-  const retry = (
-    <Button size="small" icon={<ReloadOutlined />} loading={query.isFetching} onClick={retryAll}>
-      重新诊断
-    </Button>
-  );
-
+  let body: ReactNode;
   if (query.isPending) {
-    return (
-      <Alert
-        type="warning"
-        showIcon
-        icon={<DisconnectOutlined />}
-        message="本机服务离线"
-        description="正在读取桌面端进程状态…"
-        action={retry}
-        style={{ marginBottom: 16 }}
-       
-      />
+    body = <p className="diagnostics-note">正在读取桌面端进程状态…</p>;
+  } else if (!diagnostics || !diagnostics.available) {
+    body = (
+      <>
+        <p className="diagnostics-note">{diagnostics?.reason ?? '桌面端诊断不可用。'}</p>
+        <p className="diagnostics-hint">
+          请确认 Windows 服务 AegirnService 已启动（管理员执行 net start AegirnService），并检查 API 令牌配置。
+        </p>
+        <ServiceHealthChecks />
+      </>
+    );
+  } else {
+    const status = diagnostics.status;
+    const meta = STATE_META[status.state];
+    body = (
+      <>
+        <div className="diagnostics-status">
+          <Tag color={meta.color}>{meta.label}</Tag>
+          <span className="diagnostics-message">{status.message}</span>
+        </div>
+        {nativeProbeRunning && (
+          <p className="diagnostics-mismatch">
+            <strong>服务可达，但页面请求失败：</strong>
+            原生探测（含令牌校验）正常，问题在 WebView 请求层（CSP/CORS），已触发页面查询重试；
+            若持续失败，请检查 tauri.conf.json 的 connect-src 与后端 CORS 白名单是否覆盖当前页面 origin。
+          </p>
+        )}
+        <div className="diagnostics-kv">
+          {kv('state', <span className="mono">{status.state}</span>)}
+          {kv('端口', <span className="mono">127.0.0.1:{status.port}</span>)}
+          {kv('last_error', status.last_error ?? <span className="mut">无</span>)}
+          {kv('exit_code', status.exit_code === null
+            ? <span className="mut">未知（桌面端不托管服务进程）</span>
+            : <span className="mono">{status.exit_code}</span>)}
+        </div>
+        <ServiceHealthChecks />
+      </>
     );
   }
-
-  if (!diagnostics || !diagnostics.available) {
-    return (
-      <Alert
-        type="warning"
-        showIcon
-        icon={<DisconnectOutlined />}
-        message="本机服务离线"
-        description={
-          <Space direction="vertical" size={8} style={{ width: '100%' }}>
-            <Typography.Text>
-              {diagnostics?.reason ?? '桌面端诊断不可用。'}
-            </Typography.Text>
-            <Typography.Text type="secondary">
-              请确认 Windows 服务 AegirnService 已启动（管理员执行 net start AegirnService），并检查 API 令牌配置。
-            </Typography.Text>
-            <ServiceHealthChecks />
-          </Space>
-        }
-        action={retry}
-        style={{ marginBottom: 16 }}
-       
-      />
-    );
-  }
-
-  const status = diagnostics.status;
-  const meta = STATE_META[status.state];
-  // 页面请求失败但原生探测可达：矛盾状态必须显式解释，不得继续说"服务未启动"。
-  const mismatch = nativeProbeRunning ? (
-    <Alert
-      type="info"
-      showIcon
-      message="服务可达，但页面请求失败"
-      description="原生探测显示本机服务正常响应（含令牌校验）。页面数据读取失败属于 WebView 请求层问题（CSP/CORS 配置），已触发页面查询重试；若持续失败，请检查 tauri.conf.json 的 connect-src 与后端 CORS 白名单是否覆盖当前页面 origin。"
-      style={{ marginBottom: 8 }}
-     
-    />
-  ) : null;
 
   return (
-    <div>
-      {mismatch}
-      <Alert
-        type={status.state === 'running' ? 'info' : 'warning'}
-        showIcon
-        icon={<DisconnectOutlined />}
-        message={
-          <Space size={8} wrap>
-            <span>本机服务诊断</span>
-            <Tag color={meta.color}>{meta.label}</Tag>
-            <Typography.Text type="secondary">{status.message}</Typography.Text>
-          </Space>
-        }
-        description={
-          <Space direction="vertical" size={8} style={{ width: '100%' }}>
-            <Descriptions size="small" column={1} bordered>
-              <Descriptions.Item label="state">
-                <Typography.Text code>{status.state}</Typography.Text>
-              </Descriptions.Item>
-              <Descriptions.Item label="端口">
-                <Typography.Text code>127.0.0.1:{status.port}</Typography.Text>
-              </Descriptions.Item>
-              <Descriptions.Item label="last_error">
-                {status.last_error ?? <Typography.Text type="secondary">无</Typography.Text>}
-              </Descriptions.Item>
-              <Descriptions.Item label="exit_code">
-                {status.exit_code === null ? (
-                  <Typography.Text type="secondary">未知（桌面端不托管服务进程）</Typography.Text>
-                ) : (
-                  <Typography.Text code>{status.exit_code}</Typography.Text>
-                )}
-              </Descriptions.Item>
-            </Descriptions>
-            <ServiceHealthChecks />
-          </Space>
-        }
-        action={retry}
-        style={{ marginBottom: 16 }}
-       
-      />
-    </div>
+    <AegirnModal title="本机服务诊断" onClose={onClose} className="diagnostics-modal">
+      <div className="diagnostics-body">
+        {body}
+        <div className="actions diagnostics-actions">
+          <Btn variant="slim" icon="undo" onClick={retryAll} disabled={query.isFetching}>
+            {query.isFetching ? '诊断中…' : '重新诊断'}
+          </Btn>
+          <Btn variant="lime" icon="check" onClick={onClose}>关闭</Btn>
+        </div>
+      </div>
+    </AegirnModal>
   );
 }

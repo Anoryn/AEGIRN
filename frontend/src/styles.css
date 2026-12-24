@@ -67,12 +67,11 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .brand{gap:10px;font:bold 18px/1 'Segoe UI',sans-serif;letter-spacing:2.6px}
 .brand:hover,.machine:hover{background:none}
 .brand svg{width:32px;filter:drop-shadow(0 2px 9px #c2ff6330)}
-.win nav{gap:4px;height:100%}
+.win nav{display:flex;align-items:center;justify-content:center;flex:1;min-width:0;gap:4px;height:100%}
 .win nav button{color:#aaadb7;height:36px;padding:0 clamp(10px,1.22vw,24px);border-radius:7px;font-size:14px;position:relative;white-space:nowrap}
 .win nav .chosen{background:#ffffff0b;color:white}
 .win nav .chosen:after{position:absolute;content:'';bottom:0;left:calc(50% - 9px);height:2px;width:18px;border-radius:2px;background:var(--hi)}
 .win nav .chosen svg{color:var(--hi)}
-.bubble{min-width:16px;background:var(--warn);color:#291708;font:600 11px/16px 'Segoe UI';border-radius:9px}
 .controls{gap:4px}
 .controls .sep{margin:0 8px}
 .sys{width:43px;height:46px;color:#e0e1e4}
@@ -98,7 +97,6 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .btn.slim{min-height:30px;padding:0 11px;font-size:12px;border-radius:6px}
 .btn.flat{background:none;border-color:transparent;color:#a1a6af}
 .btn.flat:hover{background:#ffffff09;color:white}
-.smCount{font-size:12px;padding:0 6px;line-height:18px;border-radius:5px;background:#24301621}
 .scene{position:relative;min-height:0}
 .scene canvas{position:absolute;width:100%;height:100%;inset:0;pointer-events:none}
 .channels{position:absolute;right:var(--pad);width:26.6%;top:0;bottom:0;display:grid;grid-template-rows:repeat(5,1fr)}
@@ -107,7 +105,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .node{display:grid;place-items:center;flex-shrink:0;color:var(--t);width:clamp(41px,3.6vw,65px);height:auto;aspect-ratio:1;background:linear-gradient(145deg,color-mix(in srgb,var(--t) 15%,#15161a),color-mix(in srgb,var(--t) 4%,#111217));border-radius:27%;border:1px solid color-mix(in srgb,var(--t) 27%,transparent);box-shadow:inset 0 1px #ffffff0a,0 3px 21px #0003}
 .node svg{width:49%;height:49%}
 .stream .name{font-size:clamp(14px,1.21vw,21px);font-weight:500;white-space:nowrap;flex:1}
-.stream .num{font-size:clamp(20px,1.75vw,34px);line-height:1.2;font-family:'Segoe UI Variable Display','Segoe UI',sans-serif;font-feature-settings:'tnum';font-weight:500;letter-spacing:.02em;color:#f1f3f7}
+.stream .num{font-size:clamp(17px,1.35vw,24px);line-height:1.2;font-family:'Segoe UI Variable Display','Segoe UI',sans-serif;font-feature-settings:'tnum';font-variant-numeric:tabular-nums;font-weight:500;letter-spacing:.01em;color:#f1f3f7;white-space:nowrap}
 .stream>svg{color:#72737f;margin-left:4px}
 .stream:hover>svg{color:var(--t)}
 .machine{position:absolute;left:24%;top:48%;transform:translate(-50%,-50%);width:clamp(210px,min(25vw,40vh),520px);isolation:isolate;display:block}
@@ -211,13 +209,26 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .switch.on:after{background:#1a2415;left:20px}
 .field{display:grid;gap:6px;margin:16px 0;font-size:13px}
 .field select,.field input{width:100%}
-.menuBtn{width:100%;justify-content:flex-start;text-align:left;gap:14px;padding:14px 9px;border-bottom:1px solid var(--line);border-radius:6px}
-.menuBtn small{display:block;color:#a4a9b1;margin-top:3px}
+.settings-menu{display:grid;gap:5px}
+.menuBtn{display:flex;align-items:center;justify-content:flex-start;width:100%;min-height:58px;text-align:left;gap:13px;padding:9px 12px;border:1px solid #ffffff10;border-radius:9px;background:#ffffff03;color:var(--fg);transition:background .16s,border-color .16s}
+.menuBtn:hover{background:#ffffff08;border-color:#ffffff25;color:var(--fg)}
+.menuBtn .grow{flex:1;min-width:0}
+.menuBtn small{display:block;color:#a4a9b1;margin-top:3px;font-size:12px;line-height:1.35}
+.menuBtn>svg:last-child{margin-left:auto}
+.update-notes{white-space:pre-wrap}
 .notice{position:fixed;z-index:120;left:50%;transform:translateX(-50%);bottom:48px;padding:11px 18px;background:#2b2f36;border:1px solid #ffffff2b;box-shadow:0 5px 28px #0006;border-radius:8px;color:var(--fg);font-size:13px}
 .notice:empty{display:none}
 .formError{font-size:12px;color:var(--warn)}
 
 /* ---------- 原型响应式断点（逐行移植） ---------- */
+@media(min-width:931px){
+  .cap{display:grid;grid-template-columns:1fr auto 1fr}
+  .cap>.brand{justify-self:start}
+  .cap>.controls{justify-self:end}
+  .cap>nav{transform:translateX(-12px)}
+}
+@media(min-width:931px) and (max-width:1120px){.cap>nav{transform:translateX(-7.5px)}}
+@media(max-width:760px){.cap>nav{flex:0 0 100%}}
 @media(max-width:1120px){.cap{padding-left:15px}.win nav button{gap:6px;padding:0 10px}.controls{gap:0}.controls .sep{margin:0 3px}.sys{width:35px}.brand{font-size:16px;gap:6px}.brand svg{width:27px}.stream{gap:9px;padding:0 4px}.channels{width:28%}.intro .btn{padding:0 12px}.toolrow{gap:8px;padding:19px}.filters button{padding:7px 8px}.detail{padding:24px}.entry{padding:14px 10px}.rail{padding:10px}.entry .time{display:none}.split{grid-template-columns:290px 1fr}}
 @media(max-width:930px){.win nav button>svg{display:none}.win nav button{font-size:13px;padding:0 8px}.brand{letter-spacing:1.6px}.subline{font-size:13px;gap:10px}.channels{width:31%}.heroTitle{gap:9px}.heroTitle h1{font-size:26px}.intro .btn{font-size:13px}.footpart{gap:9px}.win footer{padding:0 13px}.win{grid-template-rows:54px 1fr 32px}.filters{order:4;width:100%}.stream>svg{display:none}.timelineTop .mut{font-size:12px}.stream .node{width:36px}.stream .num{font-size:18px}.machine{width:26vw}.footpart .extra{display:none}.detail h2{font-size:20px}}
 @media(max-width:760px){:root{--pad:5vw}.cap{flex-wrap:wrap}.win{grid-template-rows:95px 1fr 31px;min-height:720px}.brand{height:46px}.win nav{order:3;width:100%;height:47px;justify-content:space-around;padding-right:12px}.cap>.controls{margin-left:auto}.intro{align-items:start;padding-top:22px}.intro>.row{gap:6px}.intro .btn{font-size:12px;height:34px;min-height:34px;padding:0 8px}.intro .btn:not(.lime){font-size:0;gap:0}.subline{font-size:12px}.subline .sep,.subline button{display:none}.heroTitle h1{font-size:23px}.heroTitle>svg{width:26px}.channels{width:36%}.stream{gap:6px}.stream .name{font-size:13px}.stream .node{width:30px}.stream .num{font-size:15px}.machine{width:33vw}.machName .mut{font-size:11px}.machName .name{font-size:11px;letter-spacing:0}.home{grid-template-rows:105px 1fr 134px}.timelineTop .row{gap:7px}.timelineTop .mut,.timelineTop .sep,.footpart .sep,.footpart .res{display:none}.timelineTop h3{font-size:14px}.timelineBox .btn{padding:0 6px;gap:3px}.times{font-size:10px}.times span:nth-child(even){visibility:hidden}.split{display:block;overflow:auto}.rail{display:flex;overflow:auto;max-height:105px;gap:6px}.entry{min-width:215px}.detail{overflow:visible}.detailHead{flex-wrap:wrap}.work .search{width:45%;min-width:150px}.toolrow h2{font-size:20px}.footpart{font-size:11px}.stream{flex-wrap:wrap;align-content:center}.controls .sep{display:none}}
@@ -274,3 +285,22 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .status-dot.failed { background: var(--danger); }
 .muted { color: var(--mut); }
 .empty-icon { color: var(--mut); font-size: 36px; }
+
+/* ---------- 离线诊断弹出小窗口 ---------- */
+.aegirn-modal.diagnostics-modal .ant-modal-content{width:min(440px,94vw);padding:18px 20px 20px;border-radius:12px}
+.aegirn-modal.diagnostics-modal .ant-modal-header{margin-bottom:10px}
+.aegirn-modal.diagnostics-modal .ant-modal-title{font-size:16px}
+.aegirn-modal.diagnostics-modal .ant-modal-body{max-height:calc(80vh - 70px);overflow-y:auto;overflow-x:hidden;padding-right:4px}
+.diagnostics-modal .diagnostics-status{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:13px}
+.diagnostics-modal .diagnostics-status .ant-tag{margin-inline-end:0;font-size:11px}
+.diagnostics-modal .diagnostics-message{color:#cdd2da;overflow-wrap:anywhere}
+.diagnostics-modal .diagnostics-mismatch,.diagnostics-modal .diagnostics-note,.diagnostics-modal .diagnostics-hint{margin:0 0 10px;font-size:12px;line-height:1.55}
+.diagnostics-modal .diagnostics-mismatch{color:var(--warn);background:#ffc17012;border:1px solid #ffc17030;border-radius:7px;padding:8px 10px}
+.diagnostics-modal .diagnostics-mismatch strong{color:var(--warn)}
+.diagnostics-modal .diagnostics-hint{color:#a6acb6}
+.diagnostics-modal .diagnostics-kv .kv{padding:6px 0;font-size:12px}
+.diagnostics-modal .service-checks h3{margin:0 0 4px!important;font-size:13px}
+.diagnostics-modal .service-checks ul{margin-bottom:8px!important}
+.diagnostics-modal .service-checks li{padding:3px 0!important;font-size:12px}
+.diagnostics-modal .service-checks li p{margin:1px 0 0!important;font-size:11px;line-height:1.45}
+.diagnostics-modal .diagnostics-actions{margin-top:12px;justify-content:flex-end}

@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
-import { buildRiskEventQuery } from '../features/detection/query';
+import { useEffect, useRef, useState } from 'react';
 import { decodeReviews, reviewId, REVIEW_KEY } from '../features/detection/review';
 import type { ReviewPreferences } from '../features/detection/Alerts';
 import HomePage from '../features/shell/HomePage';
@@ -12,8 +11,8 @@ import ThreatBoardPage from '../features/threatboard/ThreatBoardPage';
 import SmartSecurity from '../features/smart/SmartSecurity';
 import type { CapacityMetrics, RiskEventSummary } from '../types/api';
 import { decodeTheme, ProductTheme, useLocalPreference } from './presentation';
-import { useHealthQuery, useMonitoringMetricsQuery, useRiskEventListQuery } from '../services/queries';
-import BackendStatusAlert from '../features/diagnostics/BackendStatusAlert';
+import { useHealthQuery, useMonitoringMetricsQuery } from '../services/queries';
+import BackendStatusPopup from '../features/diagnostics/BackendStatusAlert';
 import ServiceHealthChecks from '../features/diagnostics/ServiceHealthChecks';
 import UpdateChecker from '../features/updates/UpdateChecker';
 import ProtectModal from '../features/settings/ProtectModal';
@@ -40,7 +39,7 @@ const CAPACITY_STATE_LABEL: Record<CapacityMetrics['state'], string> = {
 };
 
 type View = 0 | 1 | 2 | 3 | 4 | 5 | 6;
-type ModalKind = null | 'settings' | 'protect' | 'health' | 'storage' | 'privacy';
+type ModalKind = null | 'settings' | 'protect' | 'health' | 'storage' | 'privacy' | 'diagnostics';
 
 function useWindowsVersion(): string | null {
   const [label, setLabel] = useState<string | null>(null);
@@ -94,12 +93,26 @@ export default function App() {
     }
   }, [health.data, health.error, setHealthStatus, setLastSampledAt, setOnline]);
 
-  // 待确认角标：真实提醒列表 × 本机阅览状态。
-  const recentQuery = useRiskEventListQuery(buildRiskEventQuery({ limit: 50 }), 60_000);
-  const pendingCount = useMemo(
-    () => (recentQuery.data?.items ?? []).filter((event) => !reviews.value[reviewId(event)]).length,
-    [recentQuery.data, reviews.value],
-  );
+  const [diagnosticsDismissed, setDiagnosticsDismissed] = useState(false);
+  const lastOnline = useRef(online);
+
+  useEffect(() => {
+    if (online === false && lastOnline.current !== false) {
+      // 仅在刚转为离线时自动弹出，且不与已有弹层叠加；关闭后不再反复弹出。
+      if (!diagnosticsDismissed) {
+        setModal((current) => (current === null ? 'diagnostics' : current));
+      }
+    } else if (online === true) {
+      setDiagnosticsDismissed(false);
+      setModal((current) => (current === 'diagnostics' ? null : current));
+    }
+    lastOnline.current = online;
+  }, [online, diagnosticsDismissed]);
+
+  function openServiceModal() {
+    setDiagnosticsDismissed(false);
+    setModal(online === false ? 'diagnostics' : 'health');
+  }
 
   function go(next: View, nextKind = -1) {
     setView(next);
@@ -213,18 +226,11 @@ export default function App() {
               >
                 <Icon name={icon} size={17} />
                 {label}
-                {key === 1 && pendingCount > 0 && (
-                  <span className="bubble" aria-label={`${pendingCount} 条待确认提醒`}>
-                    {pendingCount > 99 ? '99+' : pendingCount}
-                  </span>
-                )}
               </button>
             ))}
           </nav>
           <div className="controls">
-            <button type="button" className="icon" title="搜索本机活动 (Ctrl+K)" aria-label="搜索本机活动" onClick={() => openTracking()}>
-              <Icon name="search" size={18} />
-            </button>
+            <UpdateChecker currentVersion={healthData?.version?.version ?? null} />
             <button type="button" className="icon" title="设置" aria-label="设置" onClick={() => setModal('settings')}>
               <Icon name="gear" size={18} />
             </button>
@@ -233,14 +239,12 @@ export default function App() {
           </div>
         </header>
         <main id="main-content">
-          {online === false && <BackendStatusAlert />}
           {view === 0 && (
             <HomePage
               reviews={reviews.value}
-              pendingCount={pendingCount}
               onGo={(next) => go(next as View)}
               onOpenAlert={openAlert}
-              onOpenMachine={() => setModal('health')}
+              onOpenMachine={openServiceModal}
             />
           )}
           {(view === 1 || view === 2) && (
@@ -263,7 +267,7 @@ export default function App() {
         </main>
         <footer>
           <div className="footpart">
-            <button type="button" onClick={() => setModal('health')} title="查看服务与诊断">
+            <button type="button" onClick={openServiceModal} title="查看服务与诊断">
               <Icon name="pulse" size={15} />{serviceLabel}
             </button>
             <span className="sep" />
@@ -289,38 +293,37 @@ export default function App() {
 
       {modal === 'settings' && (
         <AegirnModal title="设置" onClose={() => setModal(null)}>
-          <button type="button" className="menuBtn" onClick={() => setModal('protect')}>
-            <Icon name="tune" size={20} color="#c1fa71" />
-            <span className="grow">防护策略<small>检测与采集防护开关</small></span>
-            <Icon name="right" size={16} color="#939aa4" />
-          </button>
-          <button type="button" className="menuBtn" onClick={() => setModal('health')}>
-            <Icon name="pc" size={20} color="#c1fa71" />
-            <span className="grow">服务与诊断<small>AegirnService · {serviceLabel}</small></span>
-            <Icon name="right" size={16} color="#939aa4" />
-          </button>
-          <button type="button" className="menuBtn" onClick={() => setModal('storage')}>
-            <Icon name="data" size={20} color="#c1fa71" />
-            <span className="grow">本地存储<small>SQLite · 本机数据</small></span>
-            <Icon name="right" size={16} color="#939aa4" />
-          </button>
-          <button type="button" className="menuBtn" onClick={() => setModal('privacy')}>
-            <Icon name="lock" size={20} color="#c1fa71" />
-            <span className="grow">隐私与数据<small>数据留在这台设备上</small></span>
-            <Icon name="right" size={16} color="#939aa4" />
-          </button>
-          <button type="button" className="menuBtn" onClick={() => { setModal(null); go(5); }}>
-            <Icon name="spark" size={20} color="#c1fa71" />
-            <span className="grow">态势大屏<small>行为关联图谱与高危时间线（保留功能）</small></span>
-            <Icon name="right" size={16} color="#939aa4" />
-          </button>
-          <button type="button" className="menuBtn" onClick={() => { setModal(null); go(6); }}>
-            <Icon name="spark" size={20} color="#c1fa71" />
-            <span className="grow">智能安全<small>本机个人画像与分析历史（保留功能）</small></span>
-            <Icon name="right" size={16} color="#939aa4" />
-          </button>
-          <div style={{ paddingTop: 12 }}>
-            <UpdateChecker currentVersion={healthData?.version?.version ?? null} />
+          <div className="settings-menu">
+            <button type="button" className="menuBtn" onClick={() => setModal('protect')}>
+              <Icon name="tune" size={20} color="#c1fa71" />
+              <span className="grow">防护策略<small>检测与采集防护开关</small></span>
+              <Icon name="right" size={16} color="#939aa4" />
+            </button>
+            <button type="button" className="menuBtn" onClick={openServiceModal}>
+              <Icon name="pc" size={20} color="#c1fa71" />
+              <span className="grow">服务与诊断<small>AegirnService · {serviceLabel}</small></span>
+              <Icon name="right" size={16} color="#939aa4" />
+            </button>
+            <button type="button" className="menuBtn" onClick={() => setModal('storage')}>
+              <Icon name="data" size={20} color="#c1fa71" />
+              <span className="grow">本地存储<small>SQLite · 本机数据</small></span>
+              <Icon name="right" size={16} color="#939aa4" />
+            </button>
+            <button type="button" className="menuBtn" onClick={() => setModal('privacy')}>
+              <Icon name="lock" size={20} color="#c1fa71" />
+              <span className="grow">隐私与数据<small>数据留在这台设备上</small></span>
+              <Icon name="right" size={16} color="#939aa4" />
+            </button>
+            <button type="button" className="menuBtn" onClick={() => { setModal(null); go(5); }}>
+              <Icon name="spark" size={20} color="#c1fa71" />
+              <span className="grow">态势大屏<small>行为关联图谱与高危时间线（保留功能）</small></span>
+              <Icon name="right" size={16} color="#939aa4" />
+            </button>
+            <button type="button" className="menuBtn" onClick={() => { setModal(null); go(6); }}>
+              <Icon name="spark" size={20} color="#c1fa71" />
+              <span className="grow">智能安全<small>本机个人画像与分析历史（保留功能）</small></span>
+              <Icon name="right" size={16} color="#939aa4" />
+            </button>
           </div>
         </AegirnModal>
       )}
@@ -342,6 +345,15 @@ export default function App() {
             <Btn variant="lime" icon="check" onClick={() => setModal(null)}>完成</Btn>
           </div>
         </AegirnModal>
+      )}
+
+      {modal === 'diagnostics' && (
+        <BackendStatusPopup
+          onClose={() => {
+            setDiagnosticsDismissed(true);
+            setModal(null);
+          }}
+        />
       )}
 
       {modal === 'storage' && (
