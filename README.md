@@ -58,7 +58,7 @@ npm run dev --prefix frontend
 手工安装为 Windows 服务（仅在不使用一体化安装包、需手动部署时执行；管理员 PowerShell，先完成 Release 构建）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\configure-service-env.ps1 -Token "<admin-token>"
+powershell -ExecutionPolicy Bypass -File scripts\provision-service.ps1
 powershell -ExecutionPolicy Bypass -File scripts\install-service.ps1
 ```
 
