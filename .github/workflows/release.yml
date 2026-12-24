@@ -15,9 +15,9 @@ jobs:
     runs-on: windows-latest
     env:
       # Optional code signing: command prefix (e.g. "signtool sign /sha1 <thumbprint> /tr ..."),
-      # without %1. When the secret is absent, the MSI is built unsigned and CI succeeds.
+      # without %1. When the secret is absent, the NSIS setup.exe is built unsigned and CI succeeds.
       WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
-      # Updater signing material: enables signed .msi.sig artifacts for Tauri updater.
+      # Updater signing material: enables signed *-setup.exe.sig artifacts for Tauri updater.
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
@@ -75,17 +75,17 @@ jobs:
         run: |
           # Secrets are exposed via env only: never echo WINDOWS_SIGN_COMMAND,
           # TAURI_SIGNING_PRIVATE_KEY or TAURI_SIGNING_PRIVATE_KEY_PASSWORD.
-          Write-Host "WINDOWS_SIGN_COMMAND provided (value hidden); MSI signing enabled via temporary Tauri --config."
+          Write-Host "WINDOWS_SIGN_COMMAND provided (value hidden); NSIS setup.exe signing enabled via temporary Tauri --config."
           if ($env:TAURI_SIGNING_PRIVATE_KEY) {
             Write-Host "TAURI_SIGNING_PRIVATE_KEY provided (value hidden); reserved for updater signing."
           }
 
-      - name: Build Tauri MSI (signed updater artifact)
+      - name: Build Tauri NSIS setup.exe (signed updater artifact)
         shell: pwsh
         run: |
           # Updater is enabled in src-tauri/tauri.conf.json with pubkey + GitHub
           # Releases endpoint. TAURI_SIGNING_PRIVATE_KEY (repo secret) causes
-          # `tauri build` to emit the .msi.sig updater signature when
+          # `tauri build` to emit the *-setup.exe.sig updater signature when
           # bundle.createUpdaterArtifacts is true.
           if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
             throw 'TAURI_SIGNING_PRIVATE_KEY secret is required to build signed update artifacts.'
@@ -95,7 +95,7 @@ jobs:
             # WINDOWS_SIGN_COMMAND is the command prefix without %1.
             # Tauri 2 signCommand uses { cmd, args } object notation here:
             # cmd.exe expands the secret env var and Tauri replaces %1 with
-            # the MSI path; the secret never appears in config or logs.
+            # the NSIS setup.exe path; the secret never appears in config or logs.
             $cfg['bundle'] = [ordered]@{
               windows = [ordered]@{
                 signCommand = [ordered]@{
@@ -110,8 +110,8 @@ jobs:
           [System.IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Depth 8), $utf8NoBom)
           & .\frontend\node_modules\.bin\tauri.cmd build --config $cfgPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $sig = Get-ChildItem -Path 'src-tauri\target\release\bundle\msi' -Filter '*.msi.sig' -File | Select-Object -First 1
-          if (-not $sig) { throw 'Updater signature (.msi.sig) was not produced.' }
+          $sig = Get-ChildItem -Path 'src-tauri\target\release\bundle\nsis' -Filter '*-setup.exe.sig' -File | Select-Object -First 1
+          if (-not $sig) { throw 'Updater signature (*-setup.exe.sig) was not produced.' }
 
       - name: Write latest.json for Tauri updater
         if: startsWith(github.ref, 'refs/tags/v')
@@ -119,9 +119,9 @@ jobs:
         run: |
           $version = (Get-Content -LiteralPath 'src-tauri\tauri.conf.json' -Raw | ConvertFrom-Json).version
           $tag = '${{ github.ref_name }}'
-          $msi = Get-ChildItem -Path 'src-tauri\target\release\bundle\msi' -Filter '*.msi' -File | Select-Object -First 1
-          $sig = Get-ChildItem -Path 'src-tauri\target\release\bundle\msi' -Filter '*.msi.sig' -File | Select-Object -First 1
-          if (-not $msi -or -not $sig) { throw 'Missing MSI or .msi.sig artifact.' }
+          $setup = Get-ChildItem -Path 'src-tauri\target\release\bundle\nsis' -Filter '*-setup.exe' -File | Select-Object -First 1
+          $sig = Get-ChildItem -Path 'src-tauri\target\release\bundle\nsis' -Filter '*-setup.exe.sig' -File | Select-Object -First 1
+          if (-not $setup -or -not $sig) { throw 'Missing NSIS setup.exe or *-setup.exe.sig artifact.' }
           $latest = [ordered]@{
             version  = $version
             notes    = "AEGIRN $tag"
@@ -129,7 +129,7 @@ jobs:
             platforms = [ordered]@{
               'windows-x86_64' = [ordered]@{
                 signature = (Get-Content -LiteralPath $sig.FullName -Raw).Trim()
-                url       = "https://github.com/${{ github.repository }}/releases/download/$tag/$($msi.Name)"
+                url       = "https://github.com/${{ github.repository }}/releases/download/$tag/$($setup.Name)"
               }
             }
           }
@@ -145,8 +145,8 @@ jobs:
           $tag = '${{ github.ref_name }}'
           $assets = @(
             (Join-Path $env:RUNNER_TEMP 'latest.json'),
-            (Get-ChildItem -Path 'src-tauri\target\release\bundle\msi' -Filter '*.msi' -File | Select-Object -First 1).FullName,
-            (Get-ChildItem -Path 'src-tauri\target\release\bundle\msi' -Filter '*.msi.sig' -File | Select-Object -First 1).FullName,
+            (Get-ChildItem -Path 'src-tauri\target\release\bundle\nsis' -Filter '*-setup.exe' -File | Select-Object -First 1).FullName,
+            (Get-ChildItem -Path 'src-tauri\target\release\bundle\nsis' -Filter '*-setup.exe.sig' -File | Select-Object -First 1).FullName,
             (Resolve-Path -LiteralPath 'backend\target\release\aegirn-service.exe').Path
           )
           $existing = gh release view $tag 2>$null
@@ -157,11 +157,11 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload MSI artifact
+      - name: Upload NSIS setup.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: aegirn-msi
-          path: src-tauri/target/release/bundle/msi/*.msi
+          name: aegirn-setup-exe
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
 
       - name: Upload backend service artifact

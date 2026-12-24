@@ -5,28 +5,31 @@ AEGIRN one-click release packaging (read-only with respect to installed services
 Order:
   1) cargo build --release -p aegirn-app (backend\target\release\aegirn-service.exe)
   2) frontend tests (unless -SkipTests) and frontend build
-  3) Tauri MSI build (unless -SkipMsi)
+  3) Tauri NSIS setup.exe build (unless -SkipInstaller / -SkipMsi)
   4) copy artifacts into dist\AEGIRN-<version>-win64\ and write SHA256SUMS.txt
 
 This script NEVER installs, starts, stops or uninstalls any Windows service.
 
-Optional signing (P1-6) / updater (P1-8) reservation:
+Optional signing (P1-6) / updater (P1-8):
   - WINDOWS_SIGN_COMMAND : command prefix for signtool/relic (e.g.
     "signtool sign /sha1 <thumbprint> /tr http://timestamp.digicert.com /td sha256 /fd sha256"),
     WITHOUT %1. Only when set is a temporary Tauri --config passed with
     bundle.windows.signCommand = { cmd: 'cmd.exe',
                                    args: ['/C', '%WINDOWS_SIGN_COMMAND% %1'] }.
-    The value is never printed; without it the MSI is built unsigned.
+    The value is never printed; without it the NSIS setup.exe is built unsigned.
   - TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD :
-    reserved for updater artifact signing; the updater plugin is NOT enabled
-    and values are never printed.
+    used by the updater plugin with createUpdaterArtifacts to emit
+    *-setup.exe.sig; values are never printed.
 
 Note: kept pure ASCII so Windows PowerShell 5.1 parses this LF/no-BOM file safely.
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipTests,
+    # Kept for backward compatibility with existing invocations; now skips the
+    # NSIS setup.exe installer build (alias of -SkipInstaller).
     [switch]$SkipMsi,
+    [switch]$SkipInstaller,
     [string]$Version = ''
 )
 
@@ -36,6 +39,7 @@ $ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1 evaluates it to an empty string there.
 $Root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+if ($SkipMsi) { $SkipInstaller = $true }
 
 function Invoke-External {
     param(
@@ -70,7 +74,7 @@ if (-not $Version) {
 }
 if ($Version -ne $ConfVersion) {
     Write-Warning ("-Version (" + $Version + ") differs from tauri.conf.json (" + $ConfVersion +
-        "); the MSI version still comes from tauri.conf.json.")
+        "); the installer version still comes from tauri.conf.json.")
 }
 Write-Host ("version : " + $Version + " (tauri.conf.json: " + $ConfVersion + ")")
 
@@ -98,10 +102,10 @@ else {
 }
 Invoke-External -Exe 'npm' -Arguments @('run', 'build', '--prefix', $FrontendDir) -Label 'Frontend build (npm run build)'
 
-# --- 3. Tauri MSI build ------------------------------------------------------
-$MsiFile = $null
-if ($SkipMsi) {
-    Write-Host '[3/4] Tauri MSI build skipped (-SkipMsi)' -ForegroundColor Yellow
+# --- 3. Tauri NSIS setup.exe build -------------------------------------------
+$SetupFile = $null
+if ($SkipInstaller) {
+    Write-Host '[3/4] Tauri NSIS setup.exe build skipped (-SkipInstaller / -SkipMsi)' -ForegroundColor Yellow
 }
 else {
     $TauriCmd = Join-Path $FrontendDir 'node_modules\.bin\tauri.cmd'
@@ -114,7 +118,7 @@ else {
     $BuildConfig = [ordered]@{ build = [ordered]@{ beforeBuildCommand = '' } }
     if ($env:WINDOWS_SIGN_COMMAND) {
         # Tauri 2 signCommand object notation: cmd.exe expands the secret env
-        # var; Tauri replaces %1 with the MSI path in args.
+        # var; Tauri replaces %1 with the NSIS setup.exe path in args.
         $BuildConfig['bundle'] = [ordered]@{
             windows = [ordered]@{
                 signCommand = [ordered]@{
@@ -123,13 +127,13 @@ else {
                 }
             }
         }
-        Write-Host '[3/4] WINDOWS_SIGN_COMMAND detected: MSI signing enabled via temporary --config (command hidden).' -ForegroundColor Green
+        Write-Host '[3/4] WINDOWS_SIGN_COMMAND detected: NSIS setup.exe signing enabled via temporary --config (command hidden).' -ForegroundColor Green
     }
     else {
-        Write-Host '[3/4] WINDOWS_SIGN_COMMAND not set: building unsigned MSI (local build succeeds).' -ForegroundColor DarkGray
+        Write-Host '[3/4] WINDOWS_SIGN_COMMAND not set: building unsigned NSIS setup.exe (local build succeeds).' -ForegroundColor DarkGray
     }
     if ($env:TAURI_SIGNING_PRIVATE_KEY) {
-        Write-Host '      TAURI_SIGNING_PRIVATE_KEY provided (reserved for updater signing; plugin disabled).' -ForegroundColor DarkGray
+        Write-Host '      TAURI_SIGNING_PRIVATE_KEY provided (used for *-setup.exe.sig updater signing).' -ForegroundColor DarkGray
     }
 
     $ConfigPath = Join-Path $env:TEMP ('aegirn-tauri-build-' + [guid]::NewGuid().ToString('N') + '.json')
@@ -137,7 +141,7 @@ else {
     try {
         Push-Location -LiteralPath $Root
         try {
-            Invoke-External -Exe $TauriCmd -Arguments @('build', '--config', $ConfigPath) -Label '[3/4] Tauri MSI build'
+            Invoke-External -Exe $TauriCmd -Arguments @('build', '--config', $ConfigPath) -Label '[3/4] Tauri NSIS setup.exe build'
         }
         finally {
             Pop-Location
@@ -147,14 +151,14 @@ else {
         Remove-Item -LiteralPath $ConfigPath -Force -ErrorAction SilentlyContinue
     }
 
-    $MsiDir = Join-Path $Root 'src-tauri\target\release\bundle\msi'
-    if (-not (Test-Path -LiteralPath $MsiDir)) {
-        throw ('MSI output directory not found: ' + $MsiDir)
+    $NsisDir = Join-Path $Root 'src-tauri\target\release\bundle\nsis'
+    if (-not (Test-Path -LiteralPath $NsisDir)) {
+        throw ('NSIS output directory not found: ' + $NsisDir)
     }
-    $MsiFile = Get-ChildItem -LiteralPath $MsiDir -Filter '*.msi' -File |
+    $SetupFile = Get-ChildItem -LiteralPath $NsisDir -Filter '*-setup.exe' -File |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $MsiFile) {
-        throw ('MSI build finished but no .msi file found in ' + $MsiDir)
+    if (-not $SetupFile) {
+        throw ('NSIS build finished but no *-setup.exe file found in ' + $NsisDir)
     }
 }
 
@@ -180,8 +184,8 @@ foreach ($name in @('install-service.ps1', 'uninstall-service.ps1', 'configure-s
 Copy-Item -LiteralPath (Join-Path $Root 'scripts\lib\release-gate-core.ps1') `
     -Destination (Join-Path $PackageDir 'scripts\lib\release-gate-core.ps1') -Force
 
-if ($MsiFile) {
-    Copy-Item -LiteralPath $MsiFile.FullName -Destination (Join-Path $PackageDir $MsiFile.Name) -Force
+if ($SetupFile) {
+    Copy-Item -LiteralPath $SetupFile.FullName -Destination (Join-Path $PackageDir $SetupFile.Name) -Force
 }
 
 $SumPath = Join-Path $PackageDir 'SHA256SUMS.txt'
@@ -198,11 +202,11 @@ $SumLines = Get-ChildItem -LiteralPath $PackageDir -Recurse -File |
 Write-Host ''
 Write-Host ('=== Distribution package ready: ' + $PackageDir + ' ===') -ForegroundColor Green
 Write-Host ('Files (excluding SHA256SUMS.txt): ' + $SumLines.Count)
-if ($MsiFile) {
-    Write-Host ('MSI: ' + $MsiFile.Name)
+if ($SetupFile) {
+    Write-Host ('NSIS setup.exe: ' + $SetupFile.Name)
 }
 else {
-    Write-Host 'MSI: not included (-SkipMsi)' -ForegroundColor Yellow
+    Write-Host 'NSIS setup.exe: not included (-SkipInstaller / -SkipMsi)' -ForegroundColor Yellow
 }
 Write-Host 'SHA256SUMS.txt written.'
 Write-Host ''
@@ -210,3 +214,7 @@ $DefaultDataDir = Join-Path $env:ProgramData 'AEGIRN Security\data'
 Write-Host 'Manual deployment commands (Administrator required; NOT run by this script):' -ForegroundColor Cyan
 Write-Host ('  powershell -ExecutionPolicy Bypass -File "' + $PackageDir + '\scripts\configure-service-env.ps1" -Token "<admin-token>" -ConfigPath "' + $PackageDir + '\backend\config.json" -DataDir "' + $DefaultDataDir + '"')
 Write-Host ('  powershell -ExecutionPolicy Bypass -File "' + $PackageDir + '\scripts\install-service.ps1" -BinaryPath "' + $PackageDir + '\aegirn-service.exe" -ConfigPath "' + $PackageDir + '\backend\config.json" -DataDir "' + $DefaultDataDir + '"')
+if ($SetupFile) {
+    Write-Host ''
+    Write-Host ('One-click install: run "' + (Join-Path $PackageDir $SetupFile.Name) + '" directly to install the app and background service.') -ForegroundColor Cyan
+}

@@ -33,9 +33,23 @@
     "active": true,
     "publisher": "Anoryn",
     "copyright": "Copyright © 2026 Anoryn",
-    "targets": ["msi"],
+    "targets": ["nsis"],
     "createUpdaterArtifacts": true,
-    "icon": ["icons/icon.ico"]
+    "icon": ["icons/icon.ico"],
+    "resources": {
+      "../backend/target/release/aegirn-service.exe": "resources/aegirn-service.exe",
+      "../backend/config.json": "resources/config.json",
+      "../scripts/install-service.ps1": "resources/scripts/install-service.ps1",
+      "../scripts/configure-service-env.ps1": "resources/scripts/configure-service-env.ps1",
+      "../scripts/uninstall-service.ps1": "resources/scripts/uninstall-service.ps1",
+      "../scripts/install-bundle.ps1": "resources/scripts/install-bundle.ps1"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    }
   },
   "plugins": {
     "updater": {

@@ -32,12 +32,14 @@ npm install --prefix frontend
 cargo build --release -p aegirn-app --manifest-path backend/Cargo.toml
 npm run build --prefix frontend
 
-# 构建桌面安装包（从仓库根目录执行）
+# 构建一体化安装包（从仓库根目录执行，需先完成后端 Release 构建）
 .\frontend\node_modules\.bin\tauri.cmd build
 
-# 或一键构建后端、前端、MSI 并生成合一分发包（dist\AEGIRN-<version>-win64，含 SHA256SUMS.txt）
+# 或一键构建后端、前端、NSIS setup.exe 并生成合一分发包（dist\AEGIRN-<version>-win64，含 SHA256SUMS.txt）
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
+
+生成的 `*-setup.exe` 为傻瓜式安装包：双击并在 UAC 提示中允许管理员权限后，会自动安装桌面端、部署后台服务、生成访问凭据并启动服务；卸载时自动移除服务与凭据，保留用户数据。
 
 开发运行：
 
@@ -53,7 +55,7 @@ npm run dev --prefix frontend
 .\scripts\dev-ui.cmd
 ```
 
-安装为 Windows 服务（管理员 PowerShell，先完成 Release 构建）：
+手工安装为 Windows 服务（仅在不使用一体化安装包、需手动部署时执行；管理员 PowerShell，先完成 Release 构建）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\configure-service-env.ps1 -Token "<admin-token>"
