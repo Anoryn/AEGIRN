@@ -374,6 +374,9 @@ struct BatchOperations {
     last_success: AtomicI64,
     last_failure: AtomicI64,
     write_latency: LatencyHistogram,
+    /// 单批等待 SQLite 写锁（含实时写闸门与 BEGIN IMMEDIATE）耗时。
+    write_lock_wait: LatencyHistogram,
+    last_write_lock_wait_us: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -396,6 +399,8 @@ pub struct BatchMetrics {
     pub last_success_at: Option<DateTime<Utc>>,
     pub last_error_at: Option<DateTime<Utc>>,
     pub write_latency: Option<LatencySnapshot>,
+    /// 批量提交等待 SQLite 写锁耗时分布（含实时写闸门等待）。
+    pub write_lock_wait: Option<LatencySnapshot>,
 }
 
 impl BatchWriter {
@@ -613,7 +618,14 @@ impl BatchWriter {
             last_success_at: timestamp(&ops.last_success),
             last_error_at: timestamp(&ops.last_failure),
             write_latency: ops.write_latency.snapshot(),
+            write_lock_wait: ops.write_lock_wait.snapshot(),
         }
+    }
+
+    /// 最近一次 `write_once` 等待 SQLite 写锁的耗时（供调度器按 lane 记账）。
+    pub fn last_write_lock_wait(&self) -> Option<Duration> {
+        let micros = self.operations.last_write_lock_wait_us.load(Relaxed);
+        Some(Duration::from_micros(micros))
     }
 
     /// 幂等批量写入。
@@ -795,7 +807,14 @@ impl BatchWriter {
     ) -> AEGIRNResult<(u64, u64, u64, u64, HashSet<uuid::Uuid>)>
     
     {
-        let mut tx: Transaction<'_, Sqlite> = db.begin_immediate_sqlite().await?;
+        // 实时写优先闸门持有到本事务提交完成：清理任务等待期间不插队，
+        // 实时写本身只承受单个有界清理事务（≤ MAX_DELETE_TX_ROWS 行）的等待。
+        let lock_started = Instant::now();
+        let _write_gate = db.realtime_write_guard().await;
+        let begin_result = db.begin_immediate_sqlite().await;
+        let lock_wait = lock_started.elapsed();
+        self.operations.record_write_lock_wait(lock_wait);
+        let mut tx: Transaction<'_, Sqlite> = begin_result?;
 
         // 告警业务版本门：旧版本、删除墓碑与同版本异内容不得覆盖当前状态。
         let screen = crate::alert_version::screen_alert_versions(&mut tx, events, alert_refs).await?;
@@ -951,6 +970,12 @@ async fn record_drop_durable(
 }
 
 impl BatchOperations {
+    fn record_write_lock_wait(&self, wait: Duration) {
+        let micros = wait.as_micros().min(u64::MAX as u128) as u64;
+        self.last_write_lock_wait_us.store(micros, Relaxed);
+        self.write_lock_wait.record(wait);
+    }
+
     fn record_failure(&self, events: usize, start: Instant) {
         self.failed_events.fetch_add(events as u64, Relaxed);
         self.last_failure

@@ -25,7 +25,7 @@ use aegirn_storage::wal::{
 };
 use aegirn_storage::{
     retention, BatchWriter, BatchWriterConfig, CapacityGuard, CapacityState, Database,
-    DatabaseMetrics, FailureCounters, FlushPolicy, RetentionParams, WalConfig,
+    DatabaseMetrics, FailureCounters, FlushPolicy, RetentionControl, RetentionParams, WalConfig,
 };
 
 /// 流水线去重配置。
@@ -111,6 +111,10 @@ impl BatchEventSink for TierObservingSink {
         detail: &str,
     ) -> AEGIRNResult<()> {
         self.inner.record_drop(source, reason, count, detail).await
+    }
+
+    fn take_write_lock_wait(&self) -> Option<std::time::Duration> {
+        self.inner.take_write_lock_wait()
     }
 
     fn name(&self) -> &'static str {
@@ -210,6 +214,8 @@ struct Sources {
     etw_totals: RwLock<CollectorEtwTotals>,
     /// 告警证据固定集合指标。
     evidence_pins: Arc<aegirn_storage::EvidencePinSet>,
+    /// 自动/人工保留清理共享的暂停恢复与批次统计控制块。
+    retention_control: Arc<RetentionControl>,
     recovering: AtomicBool,
     stopping: AtomicBool,
 }
@@ -417,6 +423,7 @@ impl RuntimeMonitor {
                 .unwrap_or_default()
         );
         let run_ledger = Arc::new(RunLedger::new(run_id));
+        let retention_control = Arc::new(RetentionControl::new());
         let sources = Arc::new(Sources {
             run_ledger: run_ledger.clone(),
             intake,
@@ -433,6 +440,7 @@ impl RuntimeMonitor {
             maintenance: config.maintenance.clone(),
             etw_totals: RwLock::new(CollectorEtwTotals::default()),
             evidence_pins: evidence_pins.clone(),
+            retention_control: retention_control.clone(),
             recovering: AtomicBool::new(recovering),
             stopping: AtomicBool::new(false),
         });
@@ -479,6 +487,7 @@ impl RuntimeMonitor {
             config.maintenance.clone(),
             paths.clone(),
             run_ledger.clone(),
+            retention_control,
         );
         // 独立容量观测：默认只测量、只刷新，绝不删除。与 Retention 是否启用无关；
         // `auto_cleanup_on_pressure` 启用时在进入加压区的边沿上执行一次有界清理轮。
@@ -546,6 +555,11 @@ impl RuntimeMonitor {
     /// 数据库连接（手动 Retention 触发入口需要同一实例）。
     pub fn database(&self) -> Option<Arc<Database>> {
         self.sources.database.clone()
+    }
+
+    /// 保留清理暂停/恢复控制块（自动与人工入口共享同一实例）。
+    pub fn retention_control(&self) -> Arc<RetentionControl> {
+        self.sources.retention_control.clone()
     }
 
     pub fn start_alert_evidence_backfill(&mut self) {
@@ -915,6 +929,7 @@ fn spawn_retention_task(
     config: MaintenanceConfig,
     paths: ResolvedPaths,
     run_ledger: Arc<RunLedger>,
+    control: Arc<RetentionControl>,
 ) -> Option<JoinHandle<()>> {
     if !config.enabled {
         return None;
@@ -939,7 +954,7 @@ fn spawn_retention_task(
                     }
                 };
                 let other_bytes = other_storage_bytes(&paths);
-                let report = retention::run_cycle(
+                let report = retention::run_cycle_with_control(
                     db,
                     &guard,
                     &params,
@@ -947,6 +962,7 @@ fn spawn_retention_task(
                     Some(pins.as_ref()),
                     disk_free,
                     other_bytes,
+                    Some(control.as_ref()),
                 )
                 .await;
                 if !report.evidence_index_complete {
@@ -983,6 +999,9 @@ fn spawn_retention_task(
                     disk_free_bytes = ?report.disk_free_bytes,
                     disk_pressure = report.disk_pressure,
                     elapsed_ms = report.elapsed_ms,
+                    cleanup_batches = report.cleanup_batches,
+                    cleanup_tx_max_ms = report.cleanup_tx_max_ms,
+                    cleanup_scan_max_ms = report.cleanup_scan_max_ms,
                     reclaimed_bytes = report.reclaimed_bytes,
                     capacity_bytes = ?report.capacity_bytes,
                     capacity_percent = ?report.capacity_percent,
@@ -1052,6 +1071,12 @@ async fn sample(
     let mut persisted_windows = MultiWindowStats::new();
     let mut wal_windows = MultiWindowStats::new();
     let mut sqlite_windows = MultiWindowStats::new();
+    // 每 lane 上一采样点的落盘计数与时刻，用于计算区间吞吐（事件/秒）。
+    let mut lane_throughput: std::collections::HashMap<String, (u64, Instant)> =
+        std::collections::HashMap::new();
+    // 每 lane 的入队/出队速率（事件/秒，采样区间增量）。
+    let mut lane_rates: std::collections::HashMap<String, (u64, u64, Instant)> =
+        std::collections::HashMap::new();
     let mut wal_task: Option<JoinHandle<Option<WalMetrics>>> = None;
     loop {
         timer.tick().await;
@@ -1192,6 +1217,38 @@ async fn sample(
             .as_ref()
             .and_then(|snapshot| snapshot.health.last_error_at);
         health.last_error_at = health.last_error_at.max(prior_error);
+        // 逐 lane 吞吐：用同一采样循环的区间增量计算（事件/秒）。
+        let throughput_now = Instant::now();
+        for collector in &mut health.collectors {
+            if let Some((previous_persisted, previous_at)) = lane_throughput.get(&collector.lane).copied() {
+                let elapsed = throughput_now.duration_since(previous_at).as_secs_f64();
+                if elapsed > 0.0 {
+                    let delta = collector.persisted.saturating_sub(previous_persisted);
+                    collector.throughput_events_per_sec = Some(delta as f64 / elapsed);
+                }
+            }
+            lane_throughput.insert(collector.lane.clone(), (collector.persisted, throughput_now));
+        }
+        // 逐 lane 入队/出队速率：真实累计计数器的区间增量，与吞吐同源同时刻。
+        for collector in &mut health.collectors {
+            if let Some((previous_enqueued, previous_dequeued, previous_at)) =
+                lane_rates.get(&collector.lane).copied()
+            {
+                let elapsed = throughput_now.duration_since(previous_at).as_secs_f64();
+                if elapsed > 0.0 {
+                    collector.enqueue_rate = Some(
+                        collector.enqueued.saturating_sub(previous_enqueued) as f64 / elapsed,
+                    );
+                    collector.dequeue_rate = Some(
+                        collector.dequeued.saturating_sub(previous_dequeued) as f64 / elapsed,
+                    );
+                }
+            }
+            lane_rates.insert(
+                collector.lane.clone(),
+                (collector.enqueued, collector.dequeued, throughput_now),
+            );
+        }
         window.push(MetricHistoryPoint::from(&metrics));
         publisher.send_replace(Some(Arc::new(MonitoringSnapshot {
             health,

@@ -363,6 +363,15 @@ pub struct LaneHealth {
     pub received: u64,
     pub enqueued: u64,
     pub dropped: u64,
+    /// 已成功出队的事件数（调度器消费计数）。
+    #[serde(default)]
+    pub dequeued: u64,
+    /// 队列深度峰值（入队时更新，进程启动以来）。
+    #[serde(default)]
+    pub peak_depth: usize,
+    /// 非空队列中最早事件年龄上界（毫秒；空队列为 None）。
+    #[serde(default)]
+    pub oldest_event_age_ms: Option<u64>,
     pub protection_failures: u64,
     pub backpressure: WatermarkMetrics,
 }
@@ -561,36 +570,57 @@ impl LaneSet {
         depths
     }
 
+    fn lane_health(runtime: &LaneRuntime) -> LaneHealth {
+        let depth = depth_of(&runtime.state);
+        let oldest_enqueued_ms = runtime
+            .state
+            .oldest_enqueued_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let oldest_event_age_ms = if depth > 0 && oldest_enqueued_ms > 0 {
+            Some(
+                (chrono::Utc::now().timestamp_millis() - oldest_enqueued_ms).max(0) as u64,
+            )
+        } else {
+            None
+        };
+        LaneHealth {
+            lane: runtime.lane.as_str().to_string(),
+            depth,
+            capacity: runtime.capacity,
+            weight: runtime.weight,
+            utilization_pct: utilization_of(&runtime.state, runtime.capacity),
+            watermark: runtime.state.watermark.current().as_str().to_string(),
+            received: runtime
+                .state
+                .received
+                .load(std::sync::atomic::Ordering::Relaxed),
+            enqueued: runtime
+                .state
+                .enqueued
+                .load(std::sync::atomic::Ordering::Relaxed),
+            dropped: runtime
+                .state
+                .dropped
+                .load(std::sync::atomic::Ordering::Relaxed),
+            dequeued: runtime
+                .state
+                .dequeued
+                .load(std::sync::atomic::Ordering::Relaxed),
+            peak_depth: runtime
+                .state
+                .peak_depth
+                .load(std::sync::atomic::Ordering::Relaxed) as usize,
+            oldest_event_age_ms,
+            protection_failures: runtime
+                .state
+                .protection_failures
+                .load(std::sync::atomic::Ordering::Relaxed),
+            backpressure: runtime.state.watermark.metrics(),
+        }
+    }
+
     pub fn health(&self) -> IsolationHealth {
-        let lanes: Vec<LaneHealth> = self
-            .lanes
-            .iter()
-            .map(|runtime| LaneHealth {
-                lane: runtime.lane.as_str().to_string(),
-                depth: depth_of(&runtime.state),
-                capacity: runtime.capacity,
-                weight: runtime.weight,
-                utilization_pct: utilization_of(&runtime.state, runtime.capacity),
-                watermark: runtime.state.watermark.current().as_str().to_string(),
-                received: runtime
-                    .state
-                    .received
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                enqueued: runtime
-                    .state
-                    .enqueued
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                dropped: runtime
-                    .state
-                    .dropped
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                protection_failures: runtime
-                    .state
-                    .protection_failures
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                backpressure: runtime.state.watermark.metrics(),
-            })
-            .collect();
+        let lanes: Vec<LaneHealth> = self.lanes.iter().map(LaneSet::lane_health).collect();
         IsolationHealth {
             total_depth: lanes.iter().map(|lane| lane.depth).sum(),
             total_capacity: lanes.iter().map(|lane| lane.capacity).sum(),

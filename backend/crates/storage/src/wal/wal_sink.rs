@@ -494,6 +494,10 @@ impl BatchEventSink for WalBatchSink {
         Ok(outcome)
     }
 
+    fn take_write_lock_wait(&self) -> Option<std::time::Duration> {
+        self.writer.last_write_lock_wait()
+    }
+
     fn name(&self) -> &'static str {
         "wal-batch-sink"
     }

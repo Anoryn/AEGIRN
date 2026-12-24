@@ -8,6 +8,8 @@
 
 pub mod bootstrap;
 pub mod monitoring;
+/// 文件事件 → 反勒索检测器实时桥接（V2 实时闭环）。
+pub mod ransom_bridge;
 /// 服务引导环境文件（绕过 SCM 的陈旧环境块）。
 pub mod service_env;
 

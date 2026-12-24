@@ -13,6 +13,7 @@ use aegirn_collector_core::{
     NetworkEventNormalizer, NetworkPipelineEventSink, PersistencePipelineEventSink,
     PipelineEventSink, ProcessEventNormalizer,
 };
+use aegirn_collector_core::file_sink::ResolvedFileEventSink;
 use aegirn_event_pipeline::CollectorLane;
 use aegirn_collector_windows::{
     WindowsDnsCollector, WindowsFileCollector, WindowsNetworkCollector, WindowsProcessCollector,
@@ -293,6 +294,9 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     .with_protection(protection.clone(), config_path.clone());
 
     // V2 防御子系统：初始化失败降级（相关 API 返回 503），不阻断 V1 采集/API 主链路。
+    // 后台任务（自动响应 worker / 反勒索桥接）共享同一停止广播通道。
+    let (shutdown_tx, _) = broadcast::channel(4);
+    let mut defense_for_bridge: Option<Arc<aegirn_app_api::defense::DefenseState>> = None;
     match aegirn_app_api::defense::DefenseState::init(paths.data_root.clone(), database.as_ref()).await {
         Ok(report) => {
             for warning in &report.warnings {
@@ -309,7 +313,8 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
                     warn!(%error, "initial integrity manifest build failed");
                 }
             }
-            state = state.with_defense(defense);
+            state = state.with_defense(defense.clone());
+            defense_for_bridge = Some(defense);
             info!("AEGIRN V2 defense subsystem initialized");
         }
         Err(error) => {
@@ -361,6 +366,7 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
             retention_params,
             paths.clone(),
             other_storage_probe,
+            monitor.retention_control(),
         ));
     }
     if let Ok(desktop_token) = std::env::var("AEGIRN_DESKTOP_TOKEN") {
@@ -442,13 +448,36 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     // 关联到的 InstanceId 与进程事件完全一致。启动失败默认降级。
     let mut file_collector: Option<Arc<Mutex<WindowsFileCollector>>> = None;
     let mut file_collector_health: Option<JoinHandle<()>> = None;
+    // V2 反勒索实时桥接：仅在 defense 可用且文件采集启用时启动。
+    // 采集回调线程只做映射 + try_send 到有界队列，消费与熵采样在后台任务执行。
+    let ransom_bridge = if config.file_collector.enabled {
+        defense_for_bridge.as_ref().map(|defense| {
+            let bridge = crate::ransom_bridge::spawn_ransom_bridge(defense.clone());
+            info!("ransomware real-time bridge attached to file event sink");
+            bridge
+        })
+    } else {
+        None
+    };
     if config.file_collector.enabled {
         match monitor.intake(CollectorLane::File) {
             Some(intake) => {
-                let sink = Arc::new(FilePipelineEventSink::with_intake(
-                    intake,
-                    FileEventNormalizer::new(device_id),
-                ));
+                let base_sink: Arc<dyn ResolvedFileEventSink> = Arc::new(
+                    FilePipelineEventSink::with_intake(
+                        intake,
+                        FileEventNormalizer::new(device_id),
+                    ),
+                );
+                let sink: Arc<dyn ResolvedFileEventSink> = match &ransom_bridge {
+                    Some((sender, metrics, _)) => {
+                        Arc::new(crate::ransom_bridge::RansomTapSink::new(
+                            base_sink,
+                            sender.clone(),
+                            metrics.clone(),
+                        ))
+                    }
+                    None => base_sink,
+                };
                 let tracker = match collector.as_ref() {
                     Some(shared) => {
                         let guard = shared.lock().await;
@@ -751,6 +780,16 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
         )?;
     }
 
+    // 后台自动响应 worker：默认关闭（ResponsePolicy::auto_respond_enabled = false），
+    // 仅在策略显式开启后消费 threat_event 中 pending 事件；事件/幂等/审计全部落库。
+    if state.defense.is_some() {
+        let _auto_response_task = aegirn_app_api::security_response::spawn_auto_response_worker(
+            state.clone(),
+            shutdown_tx.subscribe(),
+        );
+        info!("auto response worker started (idle until policy.auto_respond_enabled = true)");
+    }
+
     // G5：采集器启动完毕，把四条 lane 的 ETW EventsLost 句柄交给监控采样任务。
     // 未启用/启动失败的 lane 保持 None（合计按 0 处理），不影响其余 lane。
     monitor.register_collector_metrics(etw_totals);
@@ -763,8 +802,6 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
         }
     };
     health.update(ModuleHealth::healthy("app-api"))?;
-
-    let (shutdown_tx, _) = broadcast::channel(4);
 
     Ok(Runtime {
         config,
@@ -792,6 +829,8 @@ impl Runtime {
     /// 优雅关闭：先停止采集（关闭 ETW 会话并排空桥接队列），再排空流水线，最后关闭 API 与数据库。
     pub async fn shutdown(mut self) {
         tracing::info!(port = self.config.server.port, "stopping local API server");
+        // 通知后台任务（自动响应 worker 等）停止。
+        let _ = self.shutdown_tx.send(());
         if let Ok(report) = self.health.report() {
             tracing::info!(status = ?report.status, "final health status");
         }

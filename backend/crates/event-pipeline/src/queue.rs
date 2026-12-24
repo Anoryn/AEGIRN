@@ -224,7 +224,15 @@ fn commit_permit(
     bp: &Arc<BackpressureConfig>,
 ) -> SendOutcome {
     state.enqueued.fetch_add(1, Relaxed);
-    state.queue_len.fetch_add(1, Relaxed);
+    let previous_depth = state.queue_len.fetch_add(1, Relaxed);
+    state
+        .peak_depth
+        .fetch_max(previous_depth.saturating_add(1), Relaxed);
+    if previous_depth == 0 {
+        state
+            .oldest_enqueued_ms
+            .store(chrono::Utc::now().timestamp_millis(), Relaxed);
+    }
     state.ingress_latency.record(received_at.elapsed());
     state
         .watermark

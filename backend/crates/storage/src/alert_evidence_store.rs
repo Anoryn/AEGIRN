@@ -70,7 +70,7 @@ fn require_rows(
     Ok(())
 }
 
-async fn refresh_pin_states(
+pub(crate) async fn refresh_pin_states(
     tx: &mut Transaction<'_, Sqlite>,
     pin_ids: &BTreeSet<u32>,
 ) -> AEGIRNResult<()> {
@@ -380,27 +380,61 @@ pub(crate) async fn reconcile_pin_states_tx(
     Ok(())
 }
 
+/// 每个 GC 写事务最多删除的字典条目数（有界写锁持有时间）。
+const GC_DELETE_BATCH: usize = 200;
+/// 单次调用最多处理的批次数（避免长时间占用后台；剩余由下一轮继续）。
+const GC_MAX_BATCHES: usize = 50;
+
 /// 回收已过安全窗且无存续引用的字典条目。
+///
+/// 先只读挑选少量候选，再在短 `BEGIN IMMEDIATE` 事务中逐条带条件复验删除：
+/// - 没有候选时完全不取写锁（避免空清理长期占用 SQLite 单写者）；
+/// - 单事务删除上限 `GC_DELETE_BATCH`，批间让出并重新只读挑选；
+/// - 删除谓词复验引用计数与反向索引，绝不删除仍被引用的证据。
 pub async fn gc_unreferenced_pins(
     pool: &SqlitePool,
     safety_cutoff: DateTime<Utc>,
 ) -> Result<u64, sqlx::Error> {
     let cutoff = safety_cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    // 单写事务内完成“条件判定 + 删除”：删除谓词再次校验反向索引无引用，
-    // 与写入方新增引用/刷新引用计数的事务在 SQLite 写锁上串行化，避免误删新引用。
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let result = sqlx::query(
-        "DELETE FROM evidence_id_map WHERE pin_id IN ( \
-           SELECT s.pin_id FROM evidence_pin_state s \
-           WHERE s.ref_count = 0 AND s.zero_since IS NOT NULL AND s.zero_since <= ? \
-             AND NOT EXISTS (SELECT 1 FROM alert_evidence_index i WHERE i.pin_id = s.pin_id) \
-         )",
-    )
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(result.rows_affected())
+    let mut total = 0u64;
+    for _ in 0..GC_MAX_BATCHES {
+        let candidates: Vec<i64> = sqlx::query_scalar(
+            "SELECT s.pin_id FROM evidence_pin_state s \
+             WHERE s.ref_count = 0 AND s.zero_since IS NOT NULL AND s.zero_since <= ? \
+               AND NOT EXISTS (SELECT 1 FROM alert_evidence_index i WHERE i.pin_id = s.pin_id) \
+             ORDER BY s.pin_id LIMIT ?",
+        )
+        .bind(&cutoff)
+        .bind(GC_DELETE_BATCH as i64)
+        .fetch_all(pool)
+        .await?;
+        if candidates.is_empty() {
+            break;
+        }
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut deleted = 0u64;
+        for pin_id in candidates {
+            let result = sqlx::query(
+                "DELETE FROM evidence_id_map WHERE pin_id = ? \
+                 AND EXISTS (SELECT 1 FROM evidence_pin_state s WHERE s.pin_id = evidence_id_map.pin_id \
+                   AND s.ref_count = 0 AND s.zero_since IS NOT NULL AND s.zero_since <= ?) \
+                 AND NOT EXISTS (SELECT 1 FROM alert_evidence_index i WHERE i.pin_id = evidence_id_map.pin_id)",
+            )
+            .bind(pin_id)
+            .bind(&cutoff)
+            .execute(&mut *tx)
+            .await?;
+            deleted += result.rows_affected();
+        }
+        tx.commit().await?;
+        total += deleted;
+        if deleted == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Ok(total)
 }
 
 /// 证据字典/引用/反向索引/状态/分配器的对账报告。

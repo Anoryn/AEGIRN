@@ -208,50 +208,72 @@ impl RansomDetector {
                 .as_deref()
                 .is_some_and(|p| p.to_ascii_lowercase().contains("\\windows\\system32\\"));
 
-        let writes: Vec<&&FileActivity> = events
+        // 按「不同文件路径」计数而非原始事件次数：合法应用常反复重写/重命名同一文件
+        // （如配置/租约文件的原子替换：tmp 创建 + 目标重命名），按事件次数会误判为批量加密；
+        // 勒索加密的本质是短时间覆盖大量不同文件。
+        let write_paths: HashSet<&str> = events
             .iter()
             .filter(|a| matches!(a.op, FileOp::Write | FileOp::Create))
+            .map(|a| a.path.as_str())
             .collect();
-        let renames: Vec<&&FileActivity> = events
+        let rename_paths: HashSet<&str> = events
             .iter()
             .filter(|a| a.op == FileOp::Rename)
+            .map(|a| a.path.as_str())
             .collect();
-        let high_entropy_count = writes
+        let high_entropy_paths: HashSet<&str> = events
             .iter()
+            .filter(|a| matches!(a.op, FileOp::Write | FileOp::Create))
             .filter(|a| a.entropy.is_some_and(|e| e >= self.config.high_entropy))
-            .count();
-        let entropy_jumps = writes
+            .map(|a| a.path.as_str())
+            .collect();
+        let entropy_jump_paths: HashSet<&str> = events
             .iter()
+            .filter(|a| matches!(a.op, FileOp::Write | FileOp::Create))
             .filter(|a| {
                 a.entropy.zip(a.previous_entropy).is_some_and(|(after, before)| {
                     after >= self.config.high_entropy && after - before >= self.config.entropy_delta
                 })
             })
-            .count();
-        let renamed_to_suspicious_ext = renames.iter().any(|a| {
-            let lower = a.path.to_ascii_lowercase();
-            [".locked", ".encrypted", ".crypt", ".lock", ".enc", ".zepto", ".cerber"]
-                .iter()
-                .any(|ext| lower.ends_with(ext))
-        });
+            .map(|a| a.path.as_str())
+            .collect();
+        let write_count = write_paths.len();
+        let rename_count = rename_paths.len();
+        let high_entropy_count = high_entropy_paths.len();
+        let entropy_jumps = entropy_jump_paths.len();
+        let renamed_to_suspicious_ext = events
+            .iter()
+            .filter(|a| a.op == FileOp::Rename)
+            .any(|a| {
+                let lower = a.path.to_ascii_lowercase();
+                [".locked", ".encrypted", ".crypt", ".lock", ".enc", ".zepto", ".cerber"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+            });
         let touched_canary = self.canary_paths.contains(&activity.path.replace('/', "\\").to_ascii_lowercase())
             || events.iter().any(|a| {
                 self.canary_paths.contains(&a.path.replace('/', "\\").to_ascii_lowercase())
             });
 
         let mut signals = Vec::new();
-        if writes.len() >= self.config.write_threshold {
+        if write_count >= self.config.write_threshold {
             signals.push(RansomSignal {
                 kind: "high_frequency_write".into(),
                 weight: 30,
-                detail: format!("{} writes within {}s", writes.len(), self.config.window_secs),
+                detail: format!(
+                    "{} distinct files written within {}s",
+                    write_count, self.config.window_secs
+                ),
             });
         }
-        if renames.len() >= self.config.rename_threshold {
+        if rename_count >= self.config.rename_threshold {
             signals.push(RansomSignal {
                 kind: "mass_rename".into(),
                 weight: 35,
-                detail: format!("{} renames within {}s", renames.len(), self.config.window_secs),
+                detail: format!(
+                    "{} distinct files renamed within {}s",
+                    rename_count, self.config.window_secs
+                ),
             });
         }
         if high_entropy_count >= self.config.high_entropy_count || entropy_jumps > 0 {
@@ -287,9 +309,16 @@ impl RansomDetector {
         } else {
             raw_score
         };
-        // 至少 2 类独立行为信号（或诱捕文件直接命中）才可能判定恶意。
+        // 至少 2 类独立行为信号，且必须有内容/扩展名类佐证（熵变化、勒索扩展名或诱捕文件命中）
+        // 才可能判定恶意：合法应用（浏览器/编辑器/同步工具）的原子写入常表现为
+        // 「高频写临时文件 + 批量重命名到目标路径」的纯元数据模式（高频写+批量重命名），
+        // 若仅凭这两类元数据信号即可定罪，会对正常应用产生系统性误报。
         let independent = signals.iter().filter(|s| s.kind != "ransom_extension").count();
-        let malicious = (has_canary || (independent >= 2 && !benign))
+        let has_content_or_extension_signal = signals
+            .iter()
+            .any(|s| s.kind == "entropy_change" || s.kind == "ransom_extension");
+        let malicious = (has_canary
+            || (independent >= 2 && !benign && has_content_or_extension_signal))
             && score >= self.config.score_threshold;
 
         let evidence_paths: Vec<String> = events
@@ -671,6 +700,94 @@ mod tests {
         assert!(verdict.malicious, "combined signals should trigger: {verdict:?}");
         assert!(verdict.score >= 60);
         assert_eq!(verdict.mitre_attack, vec!["T1486", "T1490"]);
+    }
+
+    #[test]
+    fn repeated_same_file_rewrites_and_renames_do_not_trigger() {
+        // 模拟合法应用（如 WorkBuddy 轮询租约/配置文件的原子替换）：
+        // 30s 内对同一小批路径反复 create + rename（共 25 次写、25 次重命名），
+        // 但不同文件路径数远低于阈值，不得判定为勒索。
+        let mut detector = RansomDetector::default();
+        let now = Utc::now();
+        let paths = [
+            r"C:\Users\Public\polling-lease.json",
+            r"C:\Users\Public\conversation.json",
+            r"C:\Users\Public\failover.json",
+        ];
+        let mut last = None;
+        for i in 0..25 {
+            let path = paths[i % paths.len()];
+            let mut create = write_activity(
+                now + chrono::Duration::milliseconds((i * 200) as i64),
+                50,
+                "app.exe",
+                &format!("{path}.tmp"),
+                Some(7.9),
+            );
+            create.op = FileOp::Create;
+            last = Some(detector.observe(create));
+            let mut rename = write_activity(
+                now + chrono::Duration::milliseconds((i * 200 + 50) as i64),
+                50,
+                "app.exe",
+                path,
+                None,
+            );
+            rename.op = FileOp::Rename;
+            last = Some(detector.observe(rename));
+        }
+        let verdict = last.unwrap();
+        assert!(
+            !verdict.malicious,
+            "same-file repeated rewrites/renames must not be convicted: {verdict:?}"
+        );
+        assert!(
+            verdict.signals.iter().all(|s| s.kind != "high_frequency_write" && s.kind != "mass_rename"),
+            "distinct-file thresholds must not fire: {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn metadata_only_atomic_save_pattern_does_not_convict() {
+        // 模拟真实合法应用（如 WorkBuddy/浏览器）的原子保存：30s 内对大量不同目标
+        // 路径创建 .tmp 并重命名为正式文件（纯元数据信号，内容为低熵文本）。
+        let mut detector = RansomDetector::default();
+        let now = Utc::now();
+        let mut last = None;
+        for i in 0..30 {
+            let tmp = format!(r"C:\Users\Public\state\file{i}.json.tmp");
+            let target = format!(r"C:\Users\Public\state\file{i}.json");
+            let mut create = write_activity(
+                now + chrono::Duration::milliseconds((i * 300) as i64),
+                60,
+                "app.exe",
+                &tmp,
+                Some(3.2),
+            );
+            create.op = FileOp::Create;
+            last = Some(detector.observe(create));
+            if i < 25 {
+                let mut rename = write_activity(
+                    now + chrono::Duration::milliseconds((i * 300 + 50) as i64),
+                    60,
+                    "app.exe",
+                    &target,
+                    None,
+                );
+                rename.op = FileOp::Rename;
+                last = Some(detector.observe(rename));
+            }
+        }
+        let verdict = last.unwrap();
+        assert!(
+            verdict.signals.iter().any(|s| s.kind == "high_frequency_write")
+                && verdict.signals.iter().any(|s| s.kind == "mass_rename"),
+            "pattern should produce metadata signals: {verdict:?}"
+        );
+        assert!(
+            !verdict.malicious,
+            "metadata-only write+rename pattern must not convict without content/extension corroboration: {verdict:?}"
+        );
     }
 
     #[test]

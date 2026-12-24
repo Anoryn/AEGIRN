@@ -495,6 +495,46 @@ pub struct CollectorHealth {
     pub persist_failures: u64,
     /// 该采集器"入队 → 落盘"延迟的 p99（毫秒）。
     pub persist_p99_ms: Option<u64>,
+    /// 该 lane 累计接收事件数（丢弃率分母）。
+    pub received: u64,
+    /// 该 lane 已成功落盘事件数。
+    pub persisted: u64,
+    /// 丢弃率百分比（dropped / received * 100）。
+    pub drop_rate_pct: f64,
+    /// 消费延迟 p99（毫秒，入队到落盘的语义化别名）。
+    pub consume_latency_p99_ms: Option<u64>,
+    /// 落盘吞吐（事件/秒，由监控采样区间增量计算；首个样本为 None）。
+    pub throughput_events_per_sec: Option<f64>,
+    /// 队列深度峰值（进程启动以来）。
+    #[serde(default)]
+    pub peak_depth: usize,
+    /// 累计成功入队事件数。
+    #[serde(default)]
+    pub enqueued: u64,
+    /// 累计成功出队事件数。
+    #[serde(default)]
+    pub dequeued: u64,
+    /// 入队速率（事件/秒，按采样区间增量计算；首个样本为 None）。
+    #[serde(default)]
+    pub enqueue_rate: Option<f64>,
+    /// 出队速率（事件/秒，按采样区间增量计算；首个样本为 None）。
+    #[serde(default)]
+    pub dequeue_rate: Option<f64>,
+    /// 非空队列中最早事件年龄上界（毫秒；空队列为 None）。
+    #[serde(default)]
+    pub oldest_event_age_ms: Option<u64>,
+    /// 消费延迟（入队 → 落盘）p50（毫秒）。
+    #[serde(default)]
+    pub consume_latency_p50_ms: Option<u64>,
+    /// 消费延迟 p95（毫秒）。
+    #[serde(default)]
+    pub consume_latency_p95_ms: Option<u64>,
+    /// 落盘提交等待 SQLite 写锁的 p95（毫秒；含清理让位等待）。
+    #[serde(default)]
+    pub write_lock_wait_ms: Option<u64>,
+    /// 落盘提交等待 SQLite 写锁的最大值（毫秒）。
+    #[serde(default)]
+    pub write_lock_wait_max_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -575,6 +615,26 @@ impl PipelineHealthSnapshot {
                 } else {
                     Healthy
                 };
+                let persisted = lane_persist
+                    .map(|entry| entry.persisted)
+                    .unwrap_or(0);
+                let consume_p50_ms = lane_persist
+                    .and_then(|entry| entry.persist_latency.as_ref())
+                    .map(|latency| latency.p50_us / 1_000);
+                let consume_p95_ms = lane_persist
+                    .and_then(|entry| entry.persist_latency.as_ref())
+                    .map(|latency| latency.p95_us / 1_000);
+                let write_lock_p95_ms = lane_persist
+                    .and_then(|entry| entry.write_lock_wait.as_ref())
+                    .map(|latency| latency.p95_us / 1_000);
+                let write_lock_max_ms = lane_persist
+                    .and_then(|entry| entry.write_lock_wait.as_ref())
+                    .map(|latency| latency.max_us / 1_000);
+                let drop_rate_pct = if lane.received > 0 {
+                    lane.dropped as f64 * 100.0 / lane.received as f64
+                } else {
+                    0.0
+                };
                 collectors.push(CollectorHealth {
                     lane: lane.lane.clone(),
                     status,
@@ -586,6 +646,21 @@ impl PipelineHealthSnapshot {
                     protection_failures: lane.protection_failures,
                     persist_failures,
                     persist_p99_ms,
+                    received: lane.received,
+                    persisted,
+                    drop_rate_pct,
+                    consume_latency_p99_ms: persist_p99_ms,
+                    consume_latency_p50_ms: consume_p50_ms,
+                    consume_latency_p95_ms: consume_p95_ms,
+                    throughput_events_per_sec: None,
+                    peak_depth: lane.peak_depth,
+                    enqueued: lane.enqueued,
+                    dequeued: lane.dequeued,
+                    enqueue_rate: None,
+                    dequeue_rate: None,
+                    oldest_event_age_ms: lane.oldest_event_age_ms,
+                    write_lock_wait_ms: write_lock_p95_ms,
+                    write_lock_wait_max_ms: write_lock_max_ms,
                 });
             }
         }
@@ -790,6 +865,9 @@ mod tests {
             received: depth as u64 + dropped,
             enqueued: depth as u64,
             dropped,
+            dequeued: 0,
+            peak_depth: depth,
+            oldest_event_age_ms: None,
             protection_failures: 0,
             backpressure: WatermarkMetrics::default(),
         }

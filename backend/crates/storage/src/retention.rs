@@ -28,10 +28,139 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use tracing::{info, warn};
 use aegirn_event_model::UnifiedEvent;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::database::Database;
 use crate::evidence_pins::EvidencePinSet;
+
+/// 单批删除写事务的硬上限（行数）。即使配置 `delete_batch_size` 更大，
+/// 单个 `BEGIN IMMEDIATE` 事务也不会超过该值，保证清理持写锁时间有界。
+pub const MAX_DELETE_TX_ROWS: u32 = 500;
+/// 每批写事务提交后主动让出写入通道的时长（毫秒）。
+pub const DELETE_BATCH_YIELD_MS: u64 = 50;
+
+/// 保留清理暂停/恢复与运行统计控制块。
+///
+/// - 暂停在批次边界生效：当前有界写事务提交后停止推进，不持有写锁等待；
+/// - 恢复后从暂停批次继续（游标与剩余预算由清理循环自然保持）；
+/// - 统计仅记录真实执行次数/耗时，供 `/maintenance/retention/status` 与管理面观测。
+#[derive(Debug)]
+pub struct RetentionControl {
+    paused: AtomicBool,
+    notify: Notify,
+    batches: AtomicU64,
+    deleted: AtomicU64,
+    last_batch_ms: AtomicU64,
+    max_batch_ms: AtomicU64,
+    total_batch_ms: AtomicU64,
+    max_scan_ms: AtomicU64,
+    max_lock_wait_ms: AtomicU64,
+}
+
+impl Default for RetentionControl {
+    fn default() -> Self {
+        Self {
+            paused: AtomicBool::new(false),
+            notify: Notify::new(),
+            batches: AtomicU64::new(0),
+            deleted: AtomicU64::new(0),
+            last_batch_ms: AtomicU64::new(0),
+            max_batch_ms: AtomicU64::new(0),
+            total_batch_ms: AtomicU64::new(0),
+            max_scan_ms: AtomicU64::new(0),
+            max_lock_wait_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+/// 清理控制状态快照（供管理 API 输出）。
+#[derive(Debug, Clone, Serialize)]
+pub struct RetentionControlSnapshot {
+    pub paused: bool,
+    pub batches: u64,
+    pub deleted: u64,
+    pub last_batch_ms: u64,
+    pub max_batch_ms: u64,
+    pub average_batch_ms: Option<f64>,
+    pub max_scan_ms: u64,
+    pub max_lock_wait_ms: u64,
+}
+
+impl RetentionControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 暂停期间等待恢复通知（不持有任何数据库连接或写锁）。
+    pub async fn wait_if_paused(&self) {
+        loop {
+            if !self.is_paused() {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_paused() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn record_batch(
+        &self,
+        deleted: u64,
+        tx_ms: u64,
+        scan_ms: u64,
+        lock_wait_ms: u64,
+    ) {
+        self.batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.deleted
+            .fetch_add(deleted, std::sync::atomic::Ordering::Relaxed);
+        self.last_batch_ms
+            .store(tx_ms, std::sync::atomic::Ordering::Relaxed);
+        self.max_batch_ms
+            .fetch_max(tx_ms, std::sync::atomic::Ordering::Relaxed);
+        self.total_batch_ms
+            .fetch_add(tx_ms, std::sync::atomic::Ordering::Relaxed);
+        self.max_scan_ms
+            .fetch_max(scan_ms, std::sync::atomic::Ordering::Relaxed);
+        self.max_lock_wait_ms
+            .fetch_max(lock_wait_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> RetentionControlSnapshot {
+        let batches = self.batches.load(std::sync::atomic::Ordering::Relaxed);
+        let total = self.total_batch_ms.load(std::sync::atomic::Ordering::Relaxed);
+        RetentionControlSnapshot {
+            paused: self.is_paused(),
+            batches,
+            deleted: self.deleted.load(std::sync::atomic::Ordering::Relaxed),
+            last_batch_ms: self.last_batch_ms.load(std::sync::atomic::Ordering::Relaxed),
+            max_batch_ms: self.max_batch_ms.load(std::sync::atomic::Ordering::Relaxed),
+            average_batch_ms: (batches > 0).then(|| total as f64 / batches as f64),
+            max_scan_ms: self.max_scan_ms.load(std::sync::atomic::Ordering::Relaxed),
+            max_lock_wait_ms: self
+                .max_lock_wait_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
 
 /// 普通事件类型（可按短保留期清理）。
 pub const ORDINARY_EVENT_TYPES: [&str; 4] = ["process", "file", "network", "dns"];
@@ -712,6 +841,16 @@ pub struct CycleReport {
     pub evidence_reconcile_performed: bool,
     /// 本轮是否实际执行了证据字典 GC。
     pub evidence_gc_performed: bool,
+    /// 本轮实际执行的删除写事务批次数（每批 ≤ `MAX_DELETE_TX_ROWS`）。
+    pub cleanup_batches: u64,
+    /// 本轮删除写事务总耗时（毫秒，BEGIN IMMEDIATE → COMMIT）。
+    pub cleanup_tx_total_ms: u64,
+    /// 单批删除写事务最大耗时（毫秒）。
+    pub cleanup_tx_max_ms: u64,
+    /// 单批候选扫描（只读，不持写锁）最大耗时（毫秒）。
+    pub cleanup_scan_max_ms: u64,
+    /// 等待实时写让出/写闸门最大耗时（毫秒）。
+    pub cleanup_lock_wait_max_ms: u64,
     pub errors: Vec<String>,
 }
 
@@ -792,6 +931,34 @@ pub async fn run_cycle(
         pins,
         disk_free_bytes,
         other_storage_bytes,
+        None,
+        true,
+        true,
+    )
+    .await
+}
+
+/// 带暂停/恢复控制与批次统计的保留清理周期（生产调度入口使用）。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_cycle_with_control(
+    db: &Database,
+    guard: &CapacityGuard,
+    params: &RetentionParams,
+    failures: &mut FailureCounters,
+    pins: Option<&EvidencePinSet>,
+    disk_free_bytes: Option<u64>,
+    other_storage_bytes: Result<u64, String>,
+    control: Option<&RetentionControl>,
+) -> CycleReport {
+    run_cycle_inner(
+        db,
+        guard,
+        params,
+        failures,
+        pins,
+        disk_free_bytes,
+        other_storage_bytes,
+        control,
         true,
         true,
     )
@@ -812,11 +979,13 @@ async fn run_cycle_inner(
     pins: Option<&EvidencePinSet>,
     disk_free_bytes: Option<u64>,
     other_storage_bytes: Result<u64, String>,
+    control: Option<&RetentionControl>,
     allow_protected_deletion: bool,
     allow_evidence_gc: bool,
 ) -> CycleReport {
     let started = Instant::now();
     let mut report = CycleReport::default();
+    let mut delete_stats = DeleteStats::default();
     let now = Utc::now();
     // 单轮总时间预算：清理不得长期占用数据库（避免与采集写入争锁、拉长同步延迟）。
     // 到期只是结束本轮，下一轮接着删（分批删除天然幂等、可续）。
@@ -912,6 +1081,10 @@ async fn run_cycle_inner(
     }
 
     // 每轮开始时推进轮次计数（供对账/GC 降频门控判断）。
+    // 若运维已暂停清理，在进入任何对账/删除之前等待恢复，不持有写锁。
+    if let Some(control) = control {
+        control.wait_if_paused().await;
+    }
     failures.round = failures.round.saturating_add(1);
     let round = failures.round;
     // 间隔 0 按 1 处理（每轮执行），避免关闭对账而失去危险删除的阻断防线。
@@ -1058,7 +1231,19 @@ async fn run_cycle_inner(
         && failures.stat < params.max_consecutive_failures
     {
         let cutoff = cutoff(now, params.stat_retention_days);
-        match delete_batches(db, "system_ingest_stat", "1=1", cutoff, params, &[], deadline, &mut row_budget).await
+        match delete_batches(
+            db,
+            "system_ingest_stat",
+            "1=1",
+            cutoff,
+            params,
+            &[],
+            deadline,
+            &mut row_budget,
+            control,
+            &mut delete_stats,
+        )
+        .await
         {
             Ok(n) => {
                 failures.stat = 0;
@@ -1096,6 +1281,8 @@ async fn run_cycle_inner(
             &exemptions,
             deadline,
             &mut row_budget,
+            control,
+            &mut delete_stats,
         )
         .await
         {
@@ -1130,6 +1317,8 @@ async fn run_cycle_inner(
             &[],
             deadline,
             &mut row_budget,
+            control,
+            &mut delete_stats,
         )
         .await
         {
@@ -1156,7 +1345,20 @@ async fn run_cycle_inner(
         && failures.process < params.max_consecutive_failures
     {
         let cutoff = cutoff(now, params.process_retention_days);
-        match delete_batches(db, "process_instance", "1=1", cutoff, params, &[], deadline, &mut row_budget).await {
+        match delete_batches(
+            db,
+            "process_instance",
+            "1=1",
+            cutoff,
+            params,
+            &[],
+            deadline,
+            &mut row_budget,
+            control,
+            &mut delete_stats,
+        )
+        .await
+        {
             Ok(n) => {
                 failures.process = 0;
                 report.processes_deleted = n;
@@ -1177,6 +1379,9 @@ async fn run_cycle_inner(
         && allow_evidence_gc
         && failures.evidence_gc_gate.due(round, params.evidence_gc_interval_rounds)
     {
+        if let Some(control) = control {
+            control.wait_if_paused().await;
+        }
         report.evidence_gc_performed = true;
         let mut gc_ok = true;
         if let Some(pool) = db.sqlite_pool() {
@@ -1203,6 +1408,9 @@ async fn run_cycle_inner(
     // 增量 vacuum 不再以「本轮删过行」为前提：上一轮 DELETE 遗留的 freelist 只有真正
     // 调用 reclaim_free_pages 才会从文件尾部释放。只要还在时间预算内就执行一次。
     if Instant::now() < deadline {
+        if let Some(control) = control {
+            control.wait_if_paused().await;
+        }
         match db.reclaim_free_pages().await {
             Ok(bytes) => report.reclaimed_bytes = bytes,
             Err(error) => report.errors.push(format!("incremental vacuum failed: {error}")),
@@ -1216,6 +1424,11 @@ async fn run_cycle_inner(
             report.capacity_percent = guard.percent_used();
         }
     }
+    report.cleanup_batches = delete_stats.batches;
+    report.cleanup_tx_total_ms = delete_stats.tx_total_ms;
+    report.cleanup_tx_max_ms = delete_stats.tx_max_ms;
+    report.cleanup_scan_max_ms = delete_stats.scan_max_ms;
+    report.cleanup_lock_wait_max_ms = delete_stats.lock_wait_max_ms;
     report.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     report
 }
@@ -1393,6 +1606,7 @@ pub async fn observe_capacity_and_respond(
                 pins,
                 disk_free_bytes,
                 other_storage_bytes.clone(),
+                None,
                 false,
                 false,
             )
@@ -1447,6 +1661,31 @@ pub async fn run_manual_retention(
     other_storage_bytes: Result<u64, String>,
     manual_rounds: u32,
 ) -> ManualRetentionReport {
+    run_manual_retention_with_control(
+        db,
+        guard,
+        params,
+        pins,
+        disk_free_bytes,
+        other_storage_bytes,
+        manual_rounds,
+        None,
+    )
+    .await
+}
+
+/// 带暂停/恢复控制的人工保留清理（API 入口使用，与自动调度共享同一控制块）。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_manual_retention_with_control(
+    db: &Database,
+    guard: &CapacityGuard,
+    params: &RetentionParams,
+    pins: Option<&EvidencePinSet>,
+    disk_free_bytes: Option<u64>,
+    other_storage_bytes: Result<u64, String>,
+    manual_rounds: u32,
+    control: Option<&RetentionControl>,
+) -> ManualRetentionReport {
     let rounds = manual_rounds.clamp(1, MANUAL_RETENTION_MAX_ROUNDS);
     let mut report = ManualRetentionReport {
         rounds: 0,
@@ -1467,6 +1706,7 @@ pub async fn run_manual_retention(
             pins,
             disk_free_bytes,
             other_storage_bytes.clone(),
+            control,
             false,
             false,
         )
@@ -1514,9 +1754,255 @@ fn time_column(table: &str) -> &'static str {
     }
 }
 
-/// 分批 DELETE：每批 `delete_batch_size` 行，批间让出调度，最多 `max_batches_per_cycle` 批，
+/// 证据保护 SQL 谓词（与旧实现逐字同义；最终删除事务内逐行复验）。
+const EVIDENCE_PROTECTION_SQL: &str = " AND NOT EXISTS (\
+    SELECT 1 FROM evidence_id_map m \
+    LEFT JOIN evidence_pin_state s ON s.pin_id = m.pin_id \
+    WHERE m.evidence_id = security_event.event_id \
+      AND (s.pin_id IS NULL OR s.ref_count > 0 OR s.zero_since IS NULL \
+           OR s.zero_since > ? \
+           OR EXISTS (SELECT 1 FROM alert_evidence_index i WHERE i.pin_id = m.pin_id))) \
+  AND NOT EXISTS (SELECT 1 FROM retention_evidence_pin \
+    WHERE evidence_id = security_event.event_id)";
+
+/// 一次保留清理周期内跨清理目标的删除批次统计（真实写入/锁定耗时）。
+#[derive(Debug, Default, Clone, Copy)]
+struct DeleteStats {
+    deleted: u64,
+    batches: u64,
+    tx_total_ms: u64,
+    tx_max_ms: u64,
+    scan_max_ms: u64,
+    lock_wait_max_ms: u64,
+}
+
+impl DeleteStats {
+    fn record(&mut self, deleted: u64, tx_ms: u64, scan_ms: u64, lock_wait_ms: u64) {
+        self.deleted = self.deleted.saturating_add(deleted);
+        self.batches = self.batches.saturating_add(1);
+        self.tx_total_ms = self.tx_total_ms.saturating_add(tx_ms);
+        self.tx_max_ms = self.tx_max_ms.max(tx_ms);
+        self.scan_max_ms = self.scan_max_ms.max(scan_ms);
+        self.lock_wait_max_ms = self.lock_wait_max_ms.max(lock_wait_ms);
+    }
+}
+
+/// 一个候选删除行（只读扫描得到，写事务内必须重新校验后才能删除）。
+#[derive(Debug, Clone)]
+struct CandidateRow {
+    rowid: i64,
+    time_key: String,
+    key2: String,
+    event_type: String,
+}
+
+#[derive(Debug, Clone)]
+enum BatchCursor {
+    Security {
+        event_time: String,
+        event_id: String,
+    },
+    Rowid {
+        time_key: String,
+        rowid: i64,
+    },
+}
+
+fn ms_u64(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// 只读选择一批候选行（不持写事务）。
+///
+/// `security_event` 强制走 `idx_event_time_id` 并按 `(event_time, event_id)` keyset
+/// 游标前进：受证据保护的旧行只会在每个周期被扫描一次（游标越过即不再重扫），
+/// 不再出现旧实现「每批都从最早时间重扫数十万受保护行」的 O(N²) 扫描。
+async fn select_candidates(
+    db: &Database,
+    table: &str,
+    filter_sql: &str,
+    cutoff: DateTime<Utc>,
+    limit: u32,
+    safety_cutoff: &str,
+    exemptions_json: Option<&str>,
+    cursor: Option<&BatchCursor>,
+) -> Result<Vec<CandidateRow>, String> {
+    let pool = db
+        .sqlite_pool()
+        .ok_or_else(|| "SQLite store unavailable".to_string())?;
+    if table == "security_event" {
+        let mut sql = String::from(
+            "SELECT rowid, event_time, event_id, event_type \
+             FROM security_event INDEXED BY idx_event_time_id \
+             WHERE event_time < ?",
+        );
+        if matches!(cursor, Some(BatchCursor::Security { .. })) {
+            sql.push_str(" AND (event_time, event_id) > (?, ?)");
+        }
+        sql.push_str(" AND ");
+        sql.push_str(filter_sql);
+        sql.push_str(EVIDENCE_PROTECTION_SQL);
+        if exemptions_json.is_some() {
+            sql.push_str(" AND event_id NOT IN (SELECT value FROM json_each(?))");
+        }
+        sql.push_str(" ORDER BY event_time, event_id LIMIT ?");
+        let mut query = sqlx::query_as::<_, (i64, String, String, String)>(&sql).bind(cutoff);
+        if let Some(BatchCursor::Security {
+            event_time,
+            event_id,
+        }) = cursor
+        {
+            query = query.bind(event_time).bind(event_id);
+        }
+        query = query.bind(safety_cutoff);
+        if let Some(json) = exemptions_json {
+            query = query.bind(json);
+        }
+        query = query.bind(i64::from(limit));
+        let rows = query.fetch_all(pool).await.map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|(rowid, event_time, event_id, event_type)| CandidateRow {
+                rowid,
+                time_key: event_time,
+                key2: event_id,
+                event_type,
+            })
+            .collect())
+    } else {
+        let time_col = time_column(table);
+        let mut sql = format!(
+            "SELECT rowid, {time_col} FROM {table} WHERE {time_col} < ?"
+        );
+        if matches!(cursor, Some(BatchCursor::Rowid { .. })) {
+            sql.push_str(&format!(" AND ({time_col}, rowid) > (?, ?)"));
+        }
+        sql.push_str(&format!(" AND {filter_sql} ORDER BY {time_col}, rowid LIMIT ?"));
+        let mut query = sqlx::query_as::<_, (i64, String)>(&sql).bind(cutoff);
+        if let Some(BatchCursor::Rowid { time_key, rowid }) = cursor {
+            query = query.bind(time_key).bind(rowid);
+        }
+        query = query.bind(i64::from(limit));
+        let rows = query.fetch_all(pool).await.map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|(rowid, time_key)| CandidateRow {
+                rowid,
+                time_key,
+                key2: rowid.to_string(),
+                event_type: String::new(),
+            })
+            .collect())
+    }
+}
+
+/// 单批写事务：按候选 rowid 逐行带完整谓词复验删除（每行 PK 点查，无全索引扫描）。
+///
+/// 返回 `(实际删除行数, 写事务耗时 ms, 等待写闸门 ms)`。
+async fn delete_candidates_tx(
+    db: &Database,
+    table: &str,
+    filter_sql: &str,
+    cutoff: DateTime<Utc>,
+    safety_cutoff: &str,
+    exemptions_json: Option<&str>,
+    candidates: &[CandidateRow],
+) -> Result<(u64, u64, u64), String> {
+    // 后台清理写闸门：实时优先；登记等待后不再允许新实时写插队，保证本轮有界推进。
+    let gate_started = Instant::now();
+    let guard = db.maintenance_write_guard().await;
+    let lock_wait_ms = ms_u64(gate_started.elapsed());
+    let tx_started = Instant::now();
+
+    let result = async {
+        let mut tx = db
+            .begin_immediate_sqlite()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut deleted = 0u64;
+        if table == "security_event" {
+            let mut delete_sql = format!(
+                "DELETE FROM security_event WHERE rowid = ? AND event_time < ? AND {filter_sql} {EVIDENCE_PROTECTION_SQL}"
+            );
+            if exemptions_json.is_some() {
+                delete_sql.push_str(" AND event_id NOT IN (SELECT value FROM json_each(?))");
+            }
+            delete_sql.push_str(" RETURNING event_id, event_type, payload");
+            let mut affected_pins: std::collections::BTreeSet<u32> =
+                std::collections::BTreeSet::new();
+            for candidate in candidates {
+                // 告警删除前先取其引用束 pin 列表（删除会级联移除索引/引用束），
+                // 事务结束前只刷新受影响 pin 的计数，避免全表 30 万+ pin 重算。
+                if candidate.event_type == "alert" {
+                    let blob: Option<Vec<u8>> = sqlx::query_scalar(
+                        "SELECT evidence_ids FROM alert_evidence_ref_v2 WHERE alert_id = ?",
+                    )
+                    .bind(&candidate.key2)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    if let Some(blob) = blob {
+                        if let Ok(pins) = crate::alert_evidence_store::decode_pin_ids(&blob) {
+                            affected_pins.extend(pins);
+                        }
+                    }
+                }
+                let mut query =
+                    sqlx::query_as::<_, (String, String, serde_json::Value)>(&delete_sql)
+                        .bind(candidate.rowid)
+                        .bind(cutoff)
+                        .bind(safety_cutoff);
+                if let Some(json) = exemptions_json {
+                    query = query.bind(json);
+                }
+                let row: Option<(String, String, serde_json::Value)> = query
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some((event_id, event_type, payload)) = row {
+                    deleted += 1;
+                    if event_type == "alert" {
+                        crate::alert_version::tombstone_alert_tx(&mut tx, &event_id, &payload)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            if !affected_pins.is_empty() {
+                crate::alert_evidence_store::refresh_pin_states(&mut tx, &affected_pins)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            let time_col = time_column(table);
+            let delete_sql =
+                format!("DELETE FROM {table} WHERE rowid = ? AND {time_col} < ? AND {filter_sql}");
+            for candidate in candidates {
+                let result = sqlx::query(&delete_sql)
+                    .bind(candidate.rowid)
+                    .bind(cutoff)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                deleted += result.rows_affected();
+            }
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok::<u64, String>(deleted)
+    }
+    .await;
+    let tx_ms = ms_u64(tx_started.elapsed());
+    drop(guard);
+    result.map(|deleted| (deleted, tx_ms, lock_wait_ms))
+}
+
+/// 分批清理：每批 `delete_batch_size`（并硬限制为 [`MAX_DELETE_TX_ROWS`]）行，
+/// 批间让出写入通道并支持暂停/恢复，最多 `max_batches_per_cycle` 批，
 /// 且受调用方传入的**周期总行数预算**硬约束（跨清理目标共享，先到者生效）。
-/// 返回累计删除行数。单批失败即返回错误（由调用方计入连续失败）。
+///
+/// 流程：只读候选扫描（游标不重扫受保护前缀）→ 写闸门 → 单批有界写事务
+/// （逐行复验保护谓词并删除）→ 提交释放锁 → 休眠让出。失败重试只重做本批。
+#[allow(clippy::too_many_arguments)]
 async fn delete_batches(
     db: &Database,
     table: &str,
@@ -1526,24 +2012,85 @@ async fn delete_batches(
     exemptions: &[Uuid],
     deadline: Instant,
     row_budget: &mut u64,
+    control: Option<&RetentionControl>,
+    stats: &mut DeleteStats,
 ) -> Result<u64, String> {
-    let mut total = 0u64;
+    let before = stats.deleted;
+    let safety_cutoff = (Utc::now()
+        - TimeDelta::seconds(crate::alert_evidence_store::EVIDENCE_PIN_SAFETY_WINDOW_SECS))
+    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let exemptions_json: Option<String> = if exemptions.is_empty() {
+        None
+    } else {
+        let ids: Vec<String> = exemptions.iter().map(Uuid::to_string).collect();
+        Some(serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string()))
+    };
+    let max_batch = params.delete_batch_size.max(1).min(MAX_DELETE_TX_ROWS);
+    let mut cursor: Option<BatchCursor> = None;
+
     for _ in 0..params.max_batches_per_cycle {
-        // 时间预算与总行数预算优先于批次上限：三者都是硬边界，先到者生效。
         if Instant::now() >= deadline || *row_budget == 0 {
             break;
         }
-        // 单批行数不得超过剩余预算，保证跨目标总量不超过 max_rows_per_cycle。
-        let batch_limit = params
-            .delete_batch_size
-            .min((*row_budget).min(u64::from(u32::MAX)) as u32);
-    // 删除批次的锁冲突判定与退避（含 jitter，避免与写入方/其他任务同步撞锁）。
-    let mut deleted_opt = None;
-    let mut last_busy: Option<String> = None;
-    for attempt in 0..4u64 {
-            match delete_one_batch(db, table, filter_sql, cutoff, batch_limit, exemptions).await {
-                Ok(deleted) => {
-                    deleted_opt = Some(deleted);
+        if let Some(control) = control {
+            control.wait_if_paused().await;
+        }
+        if Instant::now() >= deadline || *row_budget == 0 {
+            break;
+        }
+        let batch_limit = max_batch
+            .min((*row_budget).min(u64::from(u32::MAX)) as u32)
+            .max(1);
+
+        // 1) 只读候选扫描：不持有写事务/写锁；受保护旧行由游标越过不再重扫。
+        let scan_started = Instant::now();
+        let candidates = select_candidates(
+            db,
+            table,
+            filter_sql,
+            cutoff,
+            batch_limit,
+            &safety_cutoff,
+            exemptions_json.as_deref(),
+            cursor.as_ref(),
+        )
+        .await?;
+        let scan_ms = ms_u64(scan_started.elapsed());
+        let Some(last) = candidates.last() else {
+            break;
+        };
+        cursor = Some(if table == "security_event" {
+            BatchCursor::Security {
+                event_time: last.time_key.clone(),
+                event_id: last.key2.clone(),
+            }
+        } else {
+            BatchCursor::Rowid {
+                time_key: last.time_key.clone(),
+                rowid: last.rowid,
+            }
+        });
+
+        // 2) 写闸门 + 单批有界写事务（含锁冲突重试，重试只重做本批）。
+        let mut outcome: Option<(u64, u64, u64)> = None;
+        let mut last_busy: Option<String> = None;
+        for attempt in 0..4u64 {
+            if let Some(control) = control {
+                control.wait_if_paused().await;
+            }
+            match delete_candidates_tx(
+                db,
+                table,
+                filter_sql,
+                cutoff,
+                &safety_cutoff,
+                exemptions_json.as_deref(),
+                &candidates,
+            )
+            .await
+            {
+                Ok(result) => {
+                    outcome = Some(result);
                     break;
                 }
                 Err(error)
@@ -1562,150 +2109,30 @@ async fn delete_batches(
                 }
                 Err(error) => return Err(error),
             }
-    }
-        let deleted = match deleted_opt {
-            Some(deleted) => deleted,
+        }
+        let (deleted, tx_ms, lock_wait_ms) = match outcome {
+            Some(outcome) => outcome,
             None => {
                 return Err(last_busy
                     .unwrap_or_else(|| "delete batch failed after lock retries".to_string()))
             }
         };
-        total += deleted;
         *row_budget = row_budget.saturating_sub(deleted);
+        stats.record(deleted, tx_ms, scan_ms, lock_wait_ms);
+        if let Some(control) = control {
+            control.record_batch(deleted, tx_ms, scan_ms, lock_wait_ms);
+        }
+        if deleted == 0 {
+            // 候选全部在写事务内被复验保护（并发新增引用等）：游标已前进，继续下一批。
+            continue;
+        }
         if deleted < u64::from(batch_limit) {
             break;
         }
-        // 批间短暂让出，避免长事务与长时间锁表，不影响采集写入。
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // 批间主动让出写入通道：实时写优先，同时靠有界批间休眠保证清理不被永久饿死。
+        tokio::time::sleep(Duration::from_millis(DELETE_BATCH_YIELD_MS)).await;
     }
-    Ok(total)
-}
-
-async fn delete_one_batch(
-    db: &Database,
-    table: &str,
-    filter_sql: &str,
-    cutoff: DateTime<Utc>,
-    limit: u32,
-    exemptions: &[Uuid],
-) -> Result<u64, String>
-    {
-        match db.inner() {
-            crate::dialect::DbInner::Sqlite(pool) => delete_one_batch__impl_sqlite(db, pool, crate::dialect::Dialect::SQLITE, table, filter_sql, cutoff, limit, exemptions).await,
-        }
-    }
-
-    async fn delete_one_batch__impl_sqlite(
-        _db: &Database,
-        pool: &sqlx::SqlitePool,
-        _dialect: crate::dialect::Dialect,
-        table: &str,
-        filter_sql: &str,
-        cutoff: DateTime<Utc>,
-        limit: u32,
-        exemptions: &[Uuid],
-    ) -> Result<u64, String>
-    
-    {
-    let time_col = time_column(table);
-    let safety_cutoff = (Utc::now()
-        - TimeDelta::seconds(crate::alert_evidence_store::EVIDENCE_PIN_SAFETY_WINDOW_SECS))
-    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-
-    // 统一过滤谓词：只豁免“仍有存续引用或处于安全窗内”的证据。
-    let mut filters = format!("{time_col} < ? AND {filter_sql}");
-    // 证据保护的最终防线在 DELETE 语句内再次校验：pin_state 缺失视为受保护，
-    // 且无论 pin_state 计数如何，反向索引存在引用即保护（防止计数漂移导致误删）。
-    if table == "security_event" {
-        filters.push_str(
-            " AND NOT EXISTS (\
-               SELECT 1 FROM evidence_id_map m \
-               LEFT JOIN evidence_pin_state s ON s.pin_id = m.pin_id \
-               WHERE m.evidence_id = security_event.event_id \
-                 AND (s.pin_id IS NULL OR s.ref_count > 0 OR s.zero_since IS NULL \
-                      OR s.zero_since > ? \
-                      OR EXISTS (SELECT 1 FROM alert_evidence_index i WHERE i.pin_id = m.pin_id)))",
-        );
-        filters.push_str(
-            " AND NOT EXISTS (SELECT 1 FROM retention_evidence_pin \
-               WHERE evidence_id = security_event.event_id)",
-        );
-    }
-    // 内存固定集合的豁免列表可能有数千条：用单个 JSON 参数 + json_each 子查询，
-    // 避免拼接数千个 `?` 占位符导致每条 DELETE 的 SQL 规划/比对都极慢。
-    let exemptions_json: Option<String> = if exemptions.is_empty() {
-        None
-    } else {
-        let ids: Vec<String> = exemptions.iter().map(Uuid::to_string).collect();
-        Some(serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string()))
-    };
-    if exemptions_json.is_some() {
-        filters.push_str(" AND event_id NOT IN (SELECT value FROM json_each(?))");
-    }
-
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // 删除批次的统一谓词（在 DELETE 语句内一次性完成候选定位与删除）：
-    // 证据保护的最终防线：pin_state 缺失视为受保护，且无论 pin_state 计数如何，
-    // 反向索引存在引用即保护（防止计数漂移导致误删）。
-    // 不再先 SELECT victim 再重复执行同一谓词 DELETE：
-    // `DELETE ... WHERE rowid IN (SELECT ...) RETURNING ...` 只评估一次谓词，
-    // 并在同一语句内取回被删行（告警墓碑所需字段），把单批扫描成本从 2× 降到 1×，
-    // 同时保留 ORDER BY 的公平顺序。
-    let sql = format!(
-        "DELETE FROM {table} WHERE rowid IN (\
-           SELECT rowid FROM {table} WHERE {filters} \
-           ORDER BY {time_col}, rowid LIMIT ?)\
-         RETURNING {}",
-        match table {
-            "security_event" => "event_id, event_type, payload",
-            _ => "1",
-        }
-    );
-    let mut deleted_alerts = false;
-    let deleted: u64 = if table == "security_event" {
-        let mut query =
-            sqlx::query_as::<_, (String, String, serde_json::Value)>(&sql).bind(cutoff);
-        query = query.bind(&safety_cutoff);
-        if let Some(json) = exemptions_json.as_deref() {
-            query = query.bind(json);
-        }
-        let victims = query
-            .bind(i64::from(limit))
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        for (event_id, event_type, payload) in &victims {
-            if event_type == "alert" {
-                crate::alert_version::tombstone_alert_tx(&mut tx, event_id, payload)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                deleted_alerts = true;
-            }
-        }
-        victims.len() as u64
-    } else {
-        let mut query = sqlx::query(&sql).bind(cutoff);
-        if let Some(json) = exemptions_json.as_deref() {
-            query = query.bind(json);
-        }
-        let result = query
-            .bind(i64::from(limit))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        result.rows_affected()
-    };
-    if deleted_alerts {
-        crate::alert_evidence_store::reconcile_pin_states_tx(&mut tx)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(deleted)
+    Ok(stats.deleted.saturating_sub(before))
 }
 
 #[cfg(test)]

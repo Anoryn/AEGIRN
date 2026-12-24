@@ -362,7 +362,7 @@ impl IntelStore {
         self.iocs = snapshot.iocs;
         self.yara_rules = snapshot.yara_rules;
         self.version = snapshot.version;
-        let _ = self.applied_versions.pop();
+        // 保留 applied_versions：回滚后的旧版本仍视为已应用，防止被再次重放。
         Ok(restored)
     }
 

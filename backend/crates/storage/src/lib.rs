@@ -49,10 +49,12 @@ pub use trust::{filter_trusted_alerts, TrustEntry, TrustKind};
 pub use repositories::{EventRepository, IngestStatRepository, ProcessRepository, ProcessTreeNode};
 pub use retention::{
     evaluate_capacity, is_protected, next_capacity_state, observe_capacity,
-    observe_capacity_and_respond, run_manual_retention, CapacityGuard, CapacityObservation,
-    CapacityState, CycleReport, FailureCounters, ManualRetentionReport, PressureCleanupOutcome,
-    RetentionParams, MANUAL_RETENTION_MAX_ROUNDS, MAX_ROWS_PER_CYCLE,
-    DEFAULT_CRITICAL_RESERVE_PCT, DEFAULT_PRESSURE_PCT, DEFAULT_RECOVERY_PCT, DEFAULT_STRICT_PCT,
+    observe_capacity_and_respond, run_cycle_with_control, run_manual_retention,
+    run_manual_retention_with_control, CapacityGuard, CapacityObservation, CapacityState,
+    CycleReport, FailureCounters, ManualRetentionReport, PressureCleanupOutcome,
+    RetentionControl, RetentionControlSnapshot, RetentionParams, DELETE_BATCH_YIELD_MS,
+    MANUAL_RETENTION_MAX_ROUNDS, MAX_DELETE_TX_ROWS, MAX_ROWS_PER_CYCLE, DEFAULT_CRITICAL_RESERVE_PCT,
+    DEFAULT_PRESSURE_PCT, DEFAULT_RECOVERY_PCT, DEFAULT_STRICT_PCT,
 };
 pub use wal::{FlushPolicy, WalConfig, WalError, WalStatus};
 

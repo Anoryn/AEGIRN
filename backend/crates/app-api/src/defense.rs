@@ -14,6 +14,9 @@ use serde_json::json;
 use aegirn_defense::behavior::{default_rules, BehaviorEngine, BehaviorRule};
 use aegirn_defense::identity::FileIdentity;
 use aegirn_defense::intel::{IntelStore, Ioc};
+use aegirn_defense::minifilter::{
+    MinifilterHandle, MinifilterPolicy, MinifilterReceiverStats, MinifilterStatus,
+};
 use aegirn_defense::ransomware::{BackupStore, CanaryManager, RansomDetector};
 use aegirn_defense::reputation::{ReputationStore, Verdict};
 use aegirn_defense::response::{ResponseOrchestrator, ResponsePolicy};
@@ -49,6 +52,8 @@ pub struct DefenseState {
     pub orchestrator: tokio::sync::Mutex<ResponseOrchestrator>,
     pub response_policy: RwLock<ResponsePolicy>,
     pub wfp: Mutex<Option<WfpEngine>>,
+    /// Minifilter 常驻消息接收器（用户态 FilterGetMessage 循环；None 表示未启动）。
+    pub minifilter: Mutex<Option<MinifilterHandle>>,
     pub intel_public_key_hex: RwLock<Option<String>>,
     pub intel_signing_key_hex: Option<String>,
     pub integrity_manifest: RwLock<Option<IntegrityManifest>>,
@@ -235,6 +240,8 @@ impl DefenseState {
             Arc::new(RwLock::new(intel)),
         );
 
+        let minifilter_policy_path =
+            defense_dir.join(aegirn_defense::minifilter::POLICY_FILE_NAME);
         Ok(DefenseInitReport {
             state: Self {
                 data_root: data_root.clone(),
@@ -250,6 +257,9 @@ impl DefenseState {
                 orchestrator: tokio::sync::Mutex::new(ResponseOrchestrator::new()),
                 response_policy: RwLock::new(response_policy),
                 wfp: Mutex::new(None),
+                minifilter: Mutex::new(Some(MinifilterHandle::start(Some(
+                    minifilter_policy_path,
+                )))),
                 intel_public_key_hex: RwLock::new(intel_public_key_hex),
                 intel_signing_key_hex: signing_key_hex,
                 integrity_manifest: RwLock::new(integrity_manifest),
@@ -259,6 +269,30 @@ impl DefenseState {
             },
             warnings,
         })
+    }
+
+    /// Minifilter 状态：优先返回常驻接收器状态；未启动时回退到一次性端口探测。
+    pub fn minifilter_status(&self) -> MinifilterStatus {
+        let guard = self.minifilter.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(handle) => handle.status(),
+            None => aegirn_defense::minifilter::probe_minifilter(),
+        }
+    }
+
+    /// Minifilter 常驻接收器统计（未启动时返回 None）。
+    pub fn minifilter_stats(&self) -> Option<MinifilterReceiverStats> {
+        let guard = self.minifilter.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().map(|handle| handle.stats())
+    }
+
+    /// 当前 Minifilter 策略（文件缺失时为默认全部放行策略）。
+    pub fn minifilter_policy(&self) -> MinifilterPolicy {
+        aegirn_defense::minifilter::load_policy(
+            &self
+                .defense_dir
+                .join(aegirn_defense::minifilter::POLICY_FILE_NAME),
+        )
     }
 
     pub fn save_reputation(&self) -> Result<(), String> {

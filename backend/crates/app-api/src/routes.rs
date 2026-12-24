@@ -51,7 +51,12 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ("GET", "/api/v1/health") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/metrics") => Some(Permission::ReadHealth),
         ("GET", "/api/v1/maintenance/retention/status") => Some(Permission::ReadHealth),
-        ("POST", "/api/v1/maintenance/retention/run") => Some(Permission::DeleteData),
+        (
+            "POST",
+            "/api/v1/maintenance/retention/run"
+                | "/api/v1/maintenance/retention/pause"
+                | "/api/v1/maintenance/retention/resume",
+        ) => Some(Permission::DeleteData),
         ("DELETE", "/api/v1/risk-events/{event_id}") => Some(Permission::DeleteData),
         ("GET", "/api/v1/pipeline/status" | "/api/v1/pipeline/metrics") => {
             Some(Permission::ReadHealth)
@@ -387,6 +392,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/maintenance/retention/status",
             get(crate::maintenance::retention_status_handler),
+        )
+        .route(
+            "/api/v1/maintenance/retention/pause",
+            post(crate::maintenance::retention_pause_handler),
+        )
+        .route(
+            "/api/v1/maintenance/retention/resume",
+            post(crate::maintenance::retention_resume_handler),
         )
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,

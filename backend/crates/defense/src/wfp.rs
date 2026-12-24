@@ -61,6 +61,40 @@ pub struct WfpFilterInfo {
     pub name: String,
     pub request: WfpBlockRequest,
     pub layer: String,
+    /// 同一次阻断请求创建的过滤器分组标识（仅端口/协议等无 remote_ip 请求会同时创建
+    /// IPv4 与 IPv6 两个过滤器，二者共享同一 group；unblock 任一 ID 会删除整组）。
+    #[serde(default)]
+    pub group: String,
+}
+
+/// WFP 过滤层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WfpLayer {
+    V4,
+    V6,
+}
+
+impl WfpLayer {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::V4 => "ALE_AUTH_CONNECT_V4",
+            Self::V6 => "ALE_AUTH_CONNECT_V6",
+        }
+    }
+}
+
+/// 根据请求决定需要创建的过滤层：
+/// - 指定 `remote_ip`：按地址族只创建对应层（V4 或 V6）；
+/// - 未指定 `remote_ip`：同时创建 IPv4 与 IPv6 两个过滤器，避免仅阻断 IPv4。
+pub fn required_layers(request: &WfpBlockRequest) -> Result<Vec<WfpLayer>, WfpError> {
+    match request.remote_ip.as_deref() {
+        Some(ip_text) => match ip_text.trim().parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => Ok(vec![WfpLayer::V4]),
+            Ok(std::net::IpAddr::V6(_)) => Ok(vec![WfpLayer::V6]),
+            Err(_) => Err(WfpError::Invalid(format!("invalid remote ip: {ip_text}"))),
+        },
+        None => Ok(vec![WfpLayer::V4, WfpLayer::V6]),
+    }
 }
 
 /// WFP 错误。
@@ -149,14 +183,25 @@ impl WfpEngine {
         self.net_events_enabled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// 添加阻断过滤器。返回真实过滤器 ID（来自 `FwpmFilterAdd0`）。
+    /// 添加阻断过滤器（单地址族请求返回 1 个过滤器；无 `remote_ip` 请求同时创建
+    /// IPv4 与 IPv6 两个过滤器，返回全部信息）。兼容旧调用方：仅返回第一个过滤器。
     pub fn block(&self, request: &WfpBlockRequest) -> Result<WfpFilterInfo, WfpError> {
+        let mut filters = self.block_all(request)?;
+        if filters.is_empty() {
+            return Err(WfpError::Invalid("no WFP filter layer selected".into()));
+        }
+        Ok(filters.remove(0))
+    }
+
+    /// 添加阻断过滤器，返回本次创建的全部过滤器信息（按所需地址族，通常 1 或 2 个）。
+    /// 任一地址族创建失败时回滚已创建的过滤器并返回明确错误，绝不返回“部分成功”。
+    pub fn block_all(&self, request: &WfpBlockRequest) -> Result<Vec<WfpFilterInfo>, WfpError> {
         request.validate()?;
         use windows::core::GUID;
-        
         use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
         use std::os::windows::ffi::OsStrExt;
 
+        let layers = required_layers(request)?;
         let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
         // 需要在过滤器添加完成前保持存活的内存（WFP 在调用期间复制条件数据）。
         let mut keep_data: Vec<Vec<u8>> = Vec::new();
@@ -164,11 +209,10 @@ impl WfpEngine {
         #[repr(align(8))]
         struct Aligned16([u8; 16]);
         let mut keep_aligned: Vec<Box<Aligned16>> = Vec::new();
-        let mut layer = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
-        let mut layer_name = "ALE_AUTH_CONNECT_V4".to_string();
 
         if let Some(ip_text) = &request.remote_ip {
             let ip: std::net::IpAddr = ip_text
+                .trim()
                 .parse()
                 .map_err(|_| WfpError::Invalid("invalid remote ip".into()))?;
             match ip {
@@ -199,8 +243,6 @@ impl WfpEngine {
                             Anonymous: FWP_CONDITION_VALUE0_0 { byteArray16: ptr },
                         },
                     });
-                    layer = FWPM_LAYER_ALE_AUTH_CONNECT_V6;
-                    layer_name = "ALE_AUTH_CONNECT_V6".to_string();
                 }
             }
         }
@@ -270,61 +312,117 @@ impl WfpEngine {
             });
         }
 
-        let name = format!("AEGIRN WFP block #{:x}", uuid::Uuid::new_v4().simple());
-        let mut name_wide: Vec<u16> = std::ffi::OsStr::new(&name)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let description = format!("AEGIRN dynamic block filter ({layer_name})");
-        let mut desc_wide: Vec<u16> = std::ffi::OsStr::new(&description)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let base_name = format!("AEGIRN WFP block #{:x}", uuid::Uuid::new_v4().simple());
+        let multi_layer = layers.len() > 1;
+        let mut created: Vec<WfpFilterInfo> = Vec::with_capacity(layers.len());
+        for layer in &layers {
+            let layer_key = match layer {
+                WfpLayer::V4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                WfpLayer::V6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            };
+            let layer_name = layer.name();
+            let name = if multi_layer {
+                format!(
+                    "{base_name} [{}]",
+                    match layer {
+                        WfpLayer::V4 => "v4",
+                        WfpLayer::V6 => "v6",
+                    }
+                )
+            } else {
+                base_name.clone()
+            };
+            let mut name_wide: Vec<u16> = std::ffi::OsStr::new(&name)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let description = format!("AEGIRN dynamic block filter ({layer_name})");
+            let mut desc_wide: Vec<u16> = std::ffi::OsStr::new(&description)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
 
-        let uuid = uuid::Uuid::new_v4();
-        let filter_key = GUID::from_u128(uuid.as_u128());
-        let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
-        filter.filterKey = filter_key;
-        filter.displayData = FWPM_DISPLAY_DATA0 {
-            name: windows::core::PWSTR(name_wide.as_mut_ptr()),
-            description: windows::core::PWSTR(desc_wide.as_mut_ptr()),
-        };
-        filter.flags = FWPM_FILTER_FLAGS(0); // 动态会话：进程退出自动清理，不持久化
-        filter.layerKey = layer;
-        filter.weight = FWP_VALUE0 {
-            r#type: FWP_EMPTY,
-            Anonymous: FWP_VALUE0_0 { uint64: std::ptr::null_mut() },
-        };
-        filter.numFilterConditions = conditions.len() as u32;
-        filter.filterCondition = conditions.as_mut_ptr();
-        filter.action = FWPM_ACTION0 {
-            r#type: FWP_ACTION_BLOCK,
-            Anonymous: unsafe { std::mem::zeroed() },
-        };
-        let mut filter_id: u64 = 0;
-        let status = unsafe { FwpmFilterAdd0(self.handle, &filter, None, Some(&mut filter_id)) };
-        if status != 0 {
-            return Err(map_wfp_error(status, "FwpmFilterAdd0"));
+            let uuid = uuid::Uuid::new_v4();
+            let filter_key = GUID::from_u128(uuid.as_u128());
+            let mut filter: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
+            filter.filterKey = filter_key;
+            filter.displayData = FWPM_DISPLAY_DATA0 {
+                name: windows::core::PWSTR(name_wide.as_mut_ptr()),
+                description: windows::core::PWSTR(desc_wide.as_mut_ptr()),
+            };
+            filter.flags = FWPM_FILTER_FLAGS(0); // 动态会话：进程退出自动清理，不持久化
+            filter.layerKey = layer_key;
+            filter.weight = FWP_VALUE0 {
+                r#type: FWP_EMPTY,
+                Anonymous: FWP_VALUE0_0 { uint64: std::ptr::null_mut() },
+            };
+            filter.numFilterConditions = conditions.len() as u32;
+            filter.filterCondition = conditions.as_mut_ptr();
+            filter.action = FWPM_ACTION0 {
+                r#type: FWP_ACTION_BLOCK,
+                Anonymous: unsafe { std::mem::zeroed() },
+            };
+            let mut filter_id: u64 = 0;
+            let status = unsafe { FwpmFilterAdd0(self.handle, &filter, None, Some(&mut filter_id)) };
+            if status != 0 {
+                // 部分创建失败：回滚已创建的过滤器并明确报告失败（不返回“部分成功”）。
+                for info in &created {
+                    unsafe {
+                        let _ = FwpmFilterDeleteById0(self.handle, info.id);
+                    }
+                }
+                return Err(WfpError::Windows(format!(
+                    "FwpmFilterAdd0 failed for {layer_name} (group {base_name}); partial creation rolled back: 0x{status:08x}"
+                )));
+            }
+            created.push(WfpFilterInfo {
+                id: filter_id,
+                name,
+                request: request.clone(),
+                layer: layer_name.to_string(),
+                group: base_name.clone(),
+            });
         }
-        let info = WfpFilterInfo {
-            id: filter_id,
-            name,
-            request: request.clone(),
-            layer: layer_name,
-        };
-        self.filters.lock().unwrap().push(info.clone());
-        Ok(info)
+        {
+            let mut guard = self.filters.lock().unwrap_or_else(|p| p.into_inner());
+            guard.extend(created.iter().cloned());
+        }
+        Ok(created)
     }
 
-    /// 按过滤器 ID 删除阻断规则。
+    /// 删除阻断规则。若该过滤器属于多地址族分组（无 remote_ip 的端口/协议策略），
+    /// 同时删除同组全部过滤器（IPv4 与 IPv6）。
     pub fn unblock(&self, filter_id: u64) -> Result<(), WfpError> {
         use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFilterDeleteById0;
-        let status = unsafe { FwpmFilterDeleteById0(self.handle, filter_id) };
-        if status != 0 {
-            return Err(map_wfp_error(status, "FwpmFilterDeleteById0"));
+        let ids: Vec<u64> = {
+            let filters = self.filters.lock().unwrap_or_else(|p| p.into_inner());
+            match filters.iter().find(|f| f.id == filter_id) {
+                Some(target) if !target.group.is_empty() => filters
+                    .iter()
+                    .filter(|f| f.group == target.group)
+                    .map(|f| f.id)
+                    .collect(),
+                _ => vec![filter_id],
+            }
+        };
+        let mut first_error: Option<WfpError> = None;
+        for id in ids {
+            let status = unsafe { FwpmFilterDeleteById0(self.handle, id) };
+            if status != 0 {
+                if first_error.is_none() {
+                    first_error = Some(map_wfp_error(status, "FwpmFilterDeleteById0"));
+                }
+                continue;
+            }
+            self.filters
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|f| f.id != id);
         }
-        self.filters.lock().unwrap().retain(|f| f.id != filter_id);
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub fn list(&self) -> Vec<WfpFilterInfo> {
@@ -375,6 +473,10 @@ impl WfpEngine {
         request.validate()?;
         Err(WfpError::Unsupported)
     }
+    pub fn block_all(&self, request: &WfpBlockRequest) -> Result<Vec<WfpFilterInfo>, WfpError> {
+        request.validate()?;
+        Err(WfpError::Unsupported)
+    }
     pub fn unblock(&self, _id: u64) -> Result<(), WfpError> {
         Err(WfpError::Unsupported)
     }
@@ -412,6 +514,35 @@ mod tests {
         .is_ok());
     }
 
+    #[test]
+    fn required_layers_selects_v4_v6_or_both() {
+        let v4 = WfpBlockRequest {
+            remote_ip: Some("203.0.113.9".into()),
+            remote_port: Some(443),
+            protocol: Some("tcp".into()),
+            process_path: None,
+        };
+        assert_eq!(required_layers(&v4).unwrap(), vec![WfpLayer::V4]);
+        let v6 = WfpBlockRequest {
+            remote_ip: Some("2001:db8::1".into()),
+            remote_port: Some(443),
+            protocol: Some("tcp".into()),
+            process_path: None,
+        };
+        assert_eq!(required_layers(&v6).unwrap(), vec![WfpLayer::V6]);
+        let port_only = WfpBlockRequest {
+            remote_ip: None,
+            remote_port: Some(18083),
+            protocol: Some("tcp".into()),
+            process_path: None,
+        };
+        assert_eq!(
+            required_layers(&port_only).unwrap(),
+            vec![WfpLayer::V4, WfpLayer::V6],
+            "port-only policy must cover both IPv4 and IPv6"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn wfp_block_and_unblock_real_api_or_access_denied() {
@@ -428,6 +559,43 @@ mod tests {
                 assert_eq!(engine.list().len(), 1);
                 engine.unblock(info.id).expect("filter delete should succeed");
                 assert!(engine.list().is_empty());
+            }
+            Err(WfpError::AccessDenied) => {
+                // 非管理员测试环境：真实 API 返回拒绝，必须如实体现在错误中。
+            }
+            Err(other) => panic!("unexpected WFP open error: {other}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wfp_port_only_creates_both_families_and_unblock_removes_group() {
+        match WfpEngine::open() {
+            Ok(engine) => {
+                let request = WfpBlockRequest {
+                    remote_ip: None,
+                    remote_port: Some(65001),
+                    protocol: Some("tcp".into()),
+                    process_path: None,
+                };
+                let filters = engine
+                    .block_all(&request)
+                    .expect("port-only block should create IPv4 and IPv6 filters");
+                assert_eq!(filters.len(), 2, "port-only policy must create both families");
+                let layers: Vec<&str> = filters.iter().map(|f| f.layer.as_str()).collect();
+                assert!(layers.contains(&"ALE_AUTH_CONNECT_V4"));
+                assert!(layers.contains(&"ALE_AUTH_CONNECT_V6"));
+                assert!(filters.iter().all(|f| !f.group.is_empty()));
+                assert_eq!(filters[0].group, filters[1].group);
+                assert_eq!(engine.list().len(), 2);
+                // 通过任一 filter id 删除都应移除同组两个过滤器。
+                engine
+                    .unblock(filters[0].id)
+                    .expect("group unblock should succeed");
+                assert!(
+                    engine.list().is_empty(),
+                    "unblocking one id must remove both IPv4 and IPv6 filters"
+                );
             }
             Err(WfpError::AccessDenied) => {
                 // 非管理员测试环境：真实 API 返回拒绝，必须如实体现在错误中。

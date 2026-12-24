@@ -21,7 +21,7 @@ use serde::Serialize;
 
 use aegirn_config::ResolvedPaths;
 use aegirn_storage::{
-    CapacityGuard, EvidencePinSet, RetentionParams, MAX_ROWS_PER_CYCLE,
+    CapacityGuard, EvidencePinSet, RetentionControl, RetentionParams, MAX_ROWS_PER_CYCLE,
     MANUAL_RETENTION_MAX_ROUNDS,
 };
 
@@ -43,6 +43,8 @@ pub struct ManualRetentionControl {
     pub params: RetentionParams,
     pub paths: ResolvedPaths,
     pub other_storage_probe: OtherStorageProbe,
+    /// 与自动周期任务共享的暂停/恢复控制块。
+    pub retention_control: Arc<RetentionControl>,
     /// 串行标志：true 表示已有触发在执行。
     pub running: Arc<AtomicBool>,
     /// 最近一次触发结果（JSON 序列化的报告，含 rounds/cycles/total_deleted）。
@@ -50,6 +52,7 @@ pub struct ManualRetentionControl {
 }
 
 impl ManualRetentionControl {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<aegirn_storage::Database>,
         guard: Arc<CapacityGuard>,
@@ -57,6 +60,7 @@ impl ManualRetentionControl {
         params: RetentionParams,
         paths: ResolvedPaths,
         other_storage_probe: OtherStorageProbe,
+        retention_control: Arc<RetentionControl>,
     ) -> Self {
         Self {
             db,
@@ -65,6 +69,7 @@ impl ManualRetentionControl {
             params,
             paths,
             other_storage_probe,
+            retention_control,
             running: Arc::new(AtomicBool::new(false)),
             last_report: Arc::new(tokio::sync::Mutex::new(None)),
         }
@@ -117,7 +122,7 @@ pub async fn retention_run_handler(State(state): State<AppState>) -> Response {
             }
         };
         let other_bytes = (control.other_storage_probe)();
-        let report = aegirn_storage::run_manual_retention(
+        let report = aegirn_storage::run_manual_retention_with_control(
             &control.db,
             &control.guard,
             &control.params,
@@ -125,6 +130,7 @@ pub async fn retention_run_handler(State(state): State<AppState>) -> Response {
             disk_free,
             other_bytes,
             MANUAL_RUN_MAX_ROUNDS,
+            Some(control.retention_control.as_ref()),
         )
         .await;
         tracing::info!(
@@ -157,8 +163,11 @@ pub async fn retention_run_handler(State(state): State<AppState>) -> Response {
 #[derive(Serialize)]
 struct RetentionStatusResponse {
     running: bool,
+    paused: bool,
     max_rounds_per_trigger: u32,
     max_rows_per_round: u64,
+    max_delete_tx_rows: u32,
+    control_stats: aegirn_storage::RetentionControlSnapshot,
     last_report: Option<serde_json::Value>,
 }
 
@@ -173,9 +182,54 @@ pub async fn retention_status_handler(State(state): State<AppState>) -> Response
     let last_report = control.last_report.lock().await.clone();
     Json(RetentionStatusResponse {
         running: control.running.load(Ordering::Acquire),
+        paused: control.retention_control.is_paused(),
         max_rounds_per_trigger: MANUAL_RUN_MAX_ROUNDS,
         max_rows_per_round: MAX_ROWS_PER_CYCLE,
+        max_delete_tx_rows: aegirn_storage::MAX_DELETE_TX_ROWS,
+        control_stats: control.retention_control.snapshot(),
         last_report,
+    })
+    .into_response()
+}
+
+#[derive(Serialize)]
+struct RetentionControlResponse {
+    paused: bool,
+    message: &'static str,
+}
+
+/// POST /api/v1/maintenance/retention/pause
+/// 暂停自动与人工保留清理（当前有界写事务提交后生效，不持有写锁等待）。
+pub async fn retention_pause_handler(State(state): State<AppState>) -> Response {
+    let Some(control) = state.manual_retention.clone() else {
+        return ApiFailure::unavailable(
+            ErrorCode::MonitorUnavailable,
+            "manual retention control is not configured",
+        )
+        .into_response();
+    };
+    control.retention_control.pause();
+    Json(RetentionControlResponse {
+        paused: true,
+        message: "retention paused at the next batch boundary",
+    })
+    .into_response()
+}
+
+/// POST /api/v1/maintenance/retention/resume
+/// 恢复自动与人工保留清理，从暂停时的游标/预算继续。
+pub async fn retention_resume_handler(State(state): State<AppState>) -> Response {
+    let Some(control) = state.manual_retention.clone() else {
+        return ApiFailure::unavailable(
+            ErrorCode::MonitorUnavailable,
+            "manual retention control is not configured",
+        )
+        .into_response();
+    };
+    control.retention_control.resume();
+    Json(RetentionControlResponse {
+        paused: false,
+        message: "retention resumed",
     })
     .into_response()
 }

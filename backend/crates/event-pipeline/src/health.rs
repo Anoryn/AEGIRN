@@ -22,6 +22,13 @@ pub struct PipelineState {
     pub(crate) consumers_backing_off: AtomicU64,
     /// 当前队列长度（入队 - 出队），用于监控积压。
     pub queue_len: AtomicU64,
+    /// 累计成功出队事件数（调度器消费计数）。
+    pub dequeued: AtomicU64,
+    /// 进程启动以来队列深度峰值（入队时更新）。
+    pub peak_depth: AtomicU64,
+    /// 当前非空队列最早一批入队的 Unix 毫秒时间戳（0 = 队列为空/无样本）。
+    /// 队列从空变为非空时记录，出队至空时清零；非空期间为最早在队事件年龄上界。
+    pub oldest_enqueued_ms: AtomicI64,
     /// 背压丢弃的事件数（M6）。
     pub dropped: AtomicU64,
     /// 高危事件保护失败次数（M6：满载时受保护事件也无法入队）。

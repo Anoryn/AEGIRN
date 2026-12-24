@@ -64,6 +64,9 @@ pub use etw::session_exists_named;
 pub use file_collector::{HashBlacklist, WindowsFileCollector};
 #[cfg(windows)]
 pub use network_collector::WindowsNetworkCollector;
+/// 按 PID 解析进程映像 Win32 路径（供 V2 反勒索桥接补全进程身份）。
+#[cfg(windows)]
+pub use paths::resolve_image_path;
 #[cfg(windows)]
 pub use registry_collector::{RegistryCollectorStatus, WindowsRegistryCollector};
 #[cfg(not(windows))]

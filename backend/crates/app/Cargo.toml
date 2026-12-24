@@ -24,6 +24,7 @@ aegirn-event-model.workspace = true
 async-trait.workspace = true
 aegirn-collector-core.workspace = true
 aegirn-collector-windows.workspace = true
+aegirn-defense.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
@@ -36,6 +37,8 @@ windows-service = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
+sqlx.workspace = true
+serde.workspace = true
 uuid.workspace = true
 criterion = "0.5.1"
 async-trait.workspace = true

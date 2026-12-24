@@ -33,7 +33,67 @@ pub struct LegacyMarkReport {
 /// 扫描全部引用束，把“引用了已不存在的源事件”的告警登记为 legacy（幂等）。
 ///
 /// 仅写入独立 legacy 表；不会修改或删除任何告警/证据/引用。
+///
+/// 快路径：先只读检查是否存在“尚未标记的孤儿告警”。生产健康库没有新孤儿时
+/// 全程不获取 SQLite 写锁（旧实现先 BEGIN IMMEDIATE 再扫描全部引用束，会在
+/// 每次对账轮次持写锁数秒，阻塞实时事件提交）。
 pub async fn classify_legacy_orphans(pool: &SqlitePool) -> Result<LegacyMarkReport, sqlx::Error> {
+    let mut read_tx = pool.begin().await?;
+    let missing_pin_rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT m.pin_id FROM evidence_id_map m \
+         LEFT JOIN security_event e ON e.event_id = m.evidence_id \
+         WHERE e.event_id IS NULL",
+    )
+    .fetch_all(&mut *read_tx)
+    .await?;
+    let missing_pins: HashSet<u32> = missing_pin_rows
+        .into_iter()
+        .filter_map(|pin| u32::try_from(pin).ok())
+        .collect();
+    let bundles: Vec<(String, DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
+        "SELECT alert_id, alert_time, evidence_ids FROM alert_evidence_ref_v2",
+    )
+    .fetch_all(&mut *read_tx)
+    .await?;
+    let existing: HashSet<String> = sqlx::query_scalar("SELECT alert_id FROM alert_evidence_legacy")
+        .fetch_all(&mut *read_tx)
+        .await?
+        .into_iter()
+        .collect();
+    let mut orphans_detected = 0u64;
+    let mut has_pending = false;
+    for (alert_id, _, blob) in &bundles {
+        let Ok(pins) = decode_pin_ids(blob) else {
+            continue;
+        };
+        let missing_count = pins.iter().filter(|pin| missing_pins.contains(pin)).count();
+        if missing_count == 0 {
+            continue;
+        }
+        orphans_detected += 1;
+        if !existing.contains(alert_id) {
+            has_pending = true;
+        }
+    }
+    let total_existing = existing.len() as u64;
+    if !has_pending {
+        read_tx.commit().await?;
+        return Ok(LegacyMarkReport {
+            newly_marked: 0,
+            total_legacy: total_existing,
+            orphans_detected,
+            bundles_scanned: bundles.len() as u64,
+        });
+    }
+    drop(read_tx);
+    classify_legacy_orphans_locked(pool).await
+}
+
+/// 写路径：确有新孤儿需要标记时才获取 `BEGIN IMMEDIATE`，重新在写事务内
+/// 读取/判定并幂等插入（与旧实现一致，避免读后写竞态）。
+async fn classify_legacy_orphans_locked(
+    pool: &SqlitePool,
+) -> Result<LegacyMarkReport, sqlx::Error> {
     // 读后需要写入 legacy 表：必须用 BEGIN IMMEDIATE 预先取得写锁，
     // 否则并发写入提交后升级事务会立即 SQLITE_BUSY_SNAPSHOT（code 517）。
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;

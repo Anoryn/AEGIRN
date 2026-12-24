@@ -140,7 +140,7 @@
   "maintenance": {
     "enabled": true,
     "interval_sec": 300,
-    "delete_batch_size": 2000,
+    "delete_batch_size": 500,
     "max_batches_per_cycle": 200,
     "event_retention_days": 1,
     "event_retention_hours": 1,

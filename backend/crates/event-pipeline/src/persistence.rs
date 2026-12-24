@@ -80,6 +80,8 @@ pub struct LanePersistMetrics {
     pub persist_failures: u64,
     /// 从入队到提交成功的延迟（含排队与组批等待）。
     pub persist_latency: Option<LatencySnapshot>,
+    /// 该 lane 所在批次等待 SQLite 写锁的耗时分布（含清理让位等待）。
+    pub write_lock_wait: Option<LatencySnapshot>,
 }
 
 /// 调度器统计。
@@ -181,9 +183,18 @@ fn lane_health_of(
 ) -> crate::isolation::LaneHealth {
     use crate::isolation::LaneHealth;
     use crate::queue::{depth_of, utilization_of};
+    let depth = depth_of(state);
+    let oldest_enqueued_ms = state
+        .oldest_enqueued_ms
+        .load(Relaxed);
+    let oldest_event_age_ms = if depth > 0 && oldest_enqueued_ms > 0 {
+        Some((Utc::now().timestamp_millis() - oldest_enqueued_ms).max(0) as u64)
+    } else {
+        None
+    };
     LaneHealth {
         lane: lane.as_str().to_string(),
-        depth: depth_of(state),
+        depth,
         capacity,
         weight,
         utilization_pct: utilization_of(state, capacity),
@@ -191,6 +202,9 @@ fn lane_health_of(
         received: state.received.load(Relaxed),
         enqueued: state.enqueued.load(Relaxed),
         dropped: state.dropped.load(Relaxed),
+        dequeued: state.dequeued.load(Relaxed),
+        peak_depth: state.peak_depth.load(Relaxed) as usize,
+        oldest_event_age_ms,
         protection_failures: state.protection_failures.load(Relaxed),
         backpressure: state.watermark.metrics(),
     }
@@ -325,6 +339,7 @@ impl SchedulerCounters {
                     persisted: counters.persisted.load(Relaxed),
                     persist_failures: counters.failures.load(Relaxed),
                     persist_latency: counters.latency.snapshot(),
+                    write_lock_wait: counters.write_lock_wait.snapshot(),
                 })
                 .collect(),
         }
@@ -336,6 +351,7 @@ struct LaneCounters {
     persisted: AtomicU64,
     failures: AtomicU64,
     latency: LatencyHistogram,
+    write_lock_wait: LatencyHistogram,
 }
 
 struct LaneReader {
@@ -695,7 +711,11 @@ impl PersistenceScheduler {
                     match reader.rx.try_recv() {
                         Ok(queued) => {
                             // 出队即从深度中扣除（与旧消费者循环的行为一致）。
-                            reader.state.queue_len.fetch_sub(1, Relaxed);
+                            let previous = reader.state.queue_len.fetch_sub(1, Relaxed);
+                            if previous <= 1 {
+                                reader.state.oldest_enqueued_ms.store(0, Relaxed);
+                            }
+                            reader.state.dequeued.fetch_add(1, Relaxed);
                             batch.push(PendingEvent {
                                 lane: reader.lane,
                                 event: queued.event,
@@ -1149,10 +1169,15 @@ impl PersistenceScheduler {
         self.counters
             .events_quarantined
             .fetch_add(outcome.quarantined, Relaxed);
+        // 写锁等待来自本次 commit 的真实测量（仅真实提交产生样本；重试/暂存不计成功）。
+        let lock_wait = self.sink.take_write_lock_wait();
         for (lane, received_at) in metadata {
             let counters = self.lane_counters(*lane);
             counters.persisted.fetch_add(1, Relaxed);
             counters.latency.record(received_at.elapsed());
+            if let Some(wait) = lock_wait {
+                counters.write_lock_wait.record(wait);
+            }
         }
     }
 

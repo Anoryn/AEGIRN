@@ -3,6 +3,7 @@
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::extract::{Extension, Path, Query, State};
@@ -121,8 +122,8 @@ pub(crate) async fn response_policy_put(
 // 真实系统动作执行器
 // ---------------------------------------------------------------------------
 
-struct AppResponseExecutor {
-    state: AppState,
+pub(crate) struct AppResponseExecutor {
+    pub(crate) state: AppState,
 }
 
 fn ensure_wfp(defense: &DefenseState) -> Result<std::sync::MutexGuard<'_, Option<WfpEngine>>, String> {
@@ -375,7 +376,7 @@ impl ResponseExecutor for AppResponseExecutor {
     }
 }
 
-async fn persist_outcomes(
+pub(crate) async fn persist_outcomes(
     db: &SqlitePool,
     threat_event_id: Option<&str>,
     plan: &ResponsePlan,
@@ -384,10 +385,36 @@ async fn persist_outcomes(
 ) -> Result<(), String> {
     let now = Utc::now().to_rfc3339();
     let mut first_action_id: Option<String> = None;
+    let mut any_pending = false;
+    let mut any_success = false;
+    let mut any_failed = false;
     for outcome in outcomes {
         let id = Uuid::new_v4().to_string();
-        if outcome.status == "succeeded" && first_action_id.is_none() {
+        // 幂等跳过（本进程内此前已成功执行）按 succeeded 落库并带回原结果引用，
+        // 否则重启后数据库幂等检查会把该动作当作未成功而重复执行。
+        let idempotent_skip = outcome.status == "skipped"
+            && outcome.error.as_deref() == Some(aegirn_defense::response::IDEMPOTENT_SKIP_REASON);
+        let persisted_status = if idempotent_skip {
+            "succeeded"
+        } else {
+            outcome.status.as_str()
+        };
+        let persisted_error = if idempotent_skip {
+            None
+        } else {
+            outcome.error.as_deref()
+        };
+        if persisted_status == "succeeded" && first_action_id.is_none() {
             first_action_id = Some(id.clone());
+        }
+        if persisted_status == "succeeded" {
+            any_success = true;
+        }
+        if outcome.status == "pending_confirmation" {
+            any_pending = true;
+        }
+        if outcome.status == "failed" {
+            any_failed = true;
         }
         let policy_level = plan
             .actions
@@ -395,20 +422,24 @@ async fn persist_outcomes(
             .find(|a| a.action_type == outcome.action_type && a.target == outcome.target)
             .map(|a| a.policy_level.clone())
             .unwrap_or_else(|| "manual".to_string());
+        // 幂等键唯一：同一威胁+动作+目标重复处理（例如自动响应 worker 与人工响应
+        // 交叉、或重启后重试）时更新既有记录而不是触发 UNIQUE 冲突。
+        // 已成功（succeeded）的记录不得被 pending_confirmation 或 attempts=0 的幂等跳过
+        // 覆盖为未成功状态（避免成功记录被降级、进而导致重启后重复执行危险动作）。
         sqlx::query(
-            "INSERT INTO response_action (id, threat_event_id, action_type, target, policy_level, status, idempotency_key, attempts, max_attempts, result, rollback_of, error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+            "INSERT INTO response_action (id, threat_event_id, action_type, target, policy_level, status, idempotency_key, attempts, max_attempts, result, rollback_of, error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?) ON CONFLICT(idempotency_key) DO UPDATE SET status = CASE WHEN response_action.status = 'succeeded' AND (excluded.status = 'pending_confirmation' OR excluded.attempts = 0) THEN response_action.status ELSE excluded.status END, attempts = CASE WHEN response_action.status = 'succeeded' AND (excluded.status = 'pending_confirmation' OR excluded.attempts = 0) THEN response_action.attempts ELSE excluded.attempts END, max_attempts = excluded.max_attempts, result = CASE WHEN response_action.status = 'succeeded' AND (excluded.status = 'pending_confirmation' OR excluded.attempts = 0) THEN response_action.result ELSE excluded.result END, error = CASE WHEN response_action.status = 'succeeded' AND (excluded.status = 'pending_confirmation' OR excluded.attempts = 0) THEN response_action.error ELSE excluded.error END, updated_at = excluded.updated_at",
         )
         .bind(&id)
         .bind(threat_event_id)
         .bind(outcome.action_type.as_str())
         .bind(&outcome.target)
         .bind(&policy_level)
-        .bind(&outcome.status)
+        .bind(persisted_status)
         .bind(&outcome.idempotency_key)
         .bind(outcome.attempts as i64)
         .bind((1 + policy.max_retries.min(5)) as i64)
         .bind(&outcome.result)
-        .bind(&outcome.error)
+        .bind(persisted_error)
         .bind(&now)
         .bind(&now)
         .execute(db)
@@ -416,9 +447,6 @@ async fn persist_outcomes(
         .map_err(|e| e.to_string())?;
     }
     if let Some(threat_id) = threat_event_id {
-        let any_pending = outcomes.iter().any(|o| o.status == "pending_confirmation");
-        let any_success = outcomes.iter().any(|o| o.status == "succeeded");
-        let any_failed = outcomes.iter().any(|o| o.status == "failed");
         let state_text = if any_pending {
             "planned"
         } else if any_failed {
@@ -1037,7 +1065,7 @@ pub(crate) async fn selfprotect_status(State(state): State<AppState>) -> Result<
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    let minifilter = aegirn_defense::minifilter::probe_minifilter();
+    let minifilter = defense.minifilter_status();
     Ok(Json(json!({
         "integrity": {
             "initialized": manifest_meta.is_some(),
@@ -1054,6 +1082,8 @@ pub(crate) async fn selfprotect_status(State(state): State<AppState>) -> Result<
             "heartbeat_ok": minifilter.heartbeat_ok,
             "status": if minifilter.loaded { "loaded" } else { "not_loaded" },
             "detail": minifilter.detail,
+            "receiver": defense.minifilter_stats(),
+            "policy": defense.minifilter_policy(),
         },
     })))
 }
@@ -1196,12 +1226,15 @@ pub(crate) async fn wfp_block(
         guard
             .as_ref()
             .ok_or_else(|| "WFP engine unavailable".to_string())
-            .and_then(|engine| engine.block(&request).map_err(|e| e.to_string()))
+            .and_then(|engine| engine.block_all(&request).map_err(|e| e.to_string()))
     };
     match result {
-        Ok(info) => {
+        Ok(filters) => {
+            let primary = filters.first().cloned();
             audit_finish(&state, &request_id.0, action, &target, "success").await?;
-            Ok(Json(json!({ "filter": info })))
+            // 保留既有 `filter` 字段兼容单地址族调用方，同时返回 `filters` 全部过滤器
+            // （无 remote_ip 的端口/协议策略会同时创建 IPv4 与 IPv6 两个过滤器）。
+            Ok(Json(json!({ "filter": primary, "filters": filters })))
         }
         Err(error) => {
             tracing::warn!(%error, action, "WFP block failed");
@@ -1335,7 +1368,7 @@ pub(crate) async fn protection_status(State(state): State<AppState>) -> Result<J
     .ok()
     .flatten();
     let protection_flags = state.protection.as_ref().map(|p| p.snapshot());
-    let minifilter = aegirn_defense::minifilter::probe_minifilter();
+    let minifilter = defense.minifilter_status();
     let driver_status = if minifilter.loaded { "loaded" } else { "not_loaded" };
 
     Ok(Json(json!({
@@ -1352,4 +1385,165 @@ pub(crate) async fn protection_status(State(state): State<AppState>) -> Result<J
             "intel_last_release": last_intel.map(|(version, installed_at)| json!({"version": version, "installed_at": installed_at})),
         }
     })))
+}
+
+// ---------------------------------------------------------------------------
+// 后台自动响应 worker（受策略控制）
+// ---------------------------------------------------------------------------
+
+/// 自动响应 worker 轮询间隔。
+const AUTO_RESPONSE_INTERVAL: Duration = Duration::from_secs(3);
+/// 每轮最多处理的待处理事件数（有界）。
+const AUTO_RESPONSE_BATCH: i64 = 10;
+/// 仅处理最近 1 小时内产生且仍为 `pending` 的事件，避免策略开启后追溯执行历史事件。
+const AUTO_RESPONSE_MAX_EVENT_AGE_SECS: i64 = 3600;
+
+/// 策略闸门：全局开关与自动响应 worker 开关同时打开才允许后台消费待处理事件。
+/// 默认策略 `auto_respond_enabled = false`，必须显式配置开启。
+pub(crate) fn auto_response_policy_gate(policy: &ResponsePolicy) -> bool {
+    policy.enabled && policy.auto_respond_enabled
+}
+
+/// 启动后台自动响应任务。事件由各检测模块写入 `threat_event`（`response_state = 'pending'`），
+/// 本任务按策略消费：仅执行 `plan()` 判定为自动可执行（`policy_level = automatic` 且
+/// `requires_confirmation = false`）的动作；需确认的高风险动作只记录为 `pending_confirmation`。
+/// 服务重启后未处理事件仍在库中，会继续被下一轮消费；已成功动作按幂等键跳过。
+pub fn spawn_auto_response_worker(
+    state: AppState,
+    mut shutdown: tokio::sync::broadcast::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(AUTO_RESPONSE_INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown.recv() => {
+                    tracing::info!(action = "response.worker_stopped", "auto response worker stopped");
+                    break;
+                }
+                _ = timer.tick() => {
+                    if let Err(error) = auto_response_cycle(&state).await {
+                        tracing::warn!(%error, action = "response.worker_cycle_failed", "auto response worker cycle failed");
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn auto_response_cycle(state: &AppState) -> Result<(), String> {
+    let Some(defense) = state.defense.clone() else {
+        return Ok(());
+    };
+    let policy = defense
+        .response_policy
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if !auto_response_policy_gate(&policy) {
+        return Ok(());
+    }
+    let Some(pool) = state
+        .database
+        .as_ref()
+        .and_then(|db| db.sqlite_pool())
+    else {
+        return Ok(());
+    };
+    let cutoff =
+        (Utc::now() - chrono::Duration::seconds(AUTO_RESPONSE_MAX_EVENT_AGE_SECS)).to_rfc3339();
+    let rows: Vec<ThreatRow> = sqlx::query_as::<_, ThreatRow>(
+        "SELECT id, dedup_key, event_time, created_at, source_module, threat_type, severity, risk_score, message, status, acknowledged_at, acknowledged_by, file_identity, process_identity, network_info, mitre_attack, rule_id, evidence_refs, response_state, response_action_id, updated_at FROM threat_event WHERE response_state = 'pending' AND status = 'open' AND created_at >= ? ORDER BY created_at ASC LIMIT ?",
+    )
+    .bind(&cutoff)
+    .bind(AUTO_RESPONSE_BATCH)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let executor = AppResponseExecutor {
+        state: state.clone(),
+    };
+    for row in rows {
+        let event = match threat_row_to_event(&row) {
+            Ok(event) => event,
+            Err(error) => {
+                tracing::warn!(%error, threat_event_id = %row.id, "auto response skipped invalid threat event");
+                continue;
+            }
+        };
+        let plan = {
+            let orchestrator = defense.orchestrator.lock().await;
+            orchestrator.plan(&policy, &event, false)
+        };
+        // 数据库幂等：服务重启后内存幂等缓存为空，已成功执行过的动作必须跳过。
+        let mut effective = plan.clone();
+        let mut actions = Vec::with_capacity(plan.actions.len());
+        for action in plan.actions.iter() {
+            let key = aegirn_defense::response::idempotency_key(
+                &plan.threat_event_id,
+                action.action_type,
+                &action.target,
+            );
+            let already_succeeded: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM response_action WHERE idempotency_key = ? AND status = 'succeeded'",
+            )
+            .bind(&key)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
+            if already_succeeded == 0 {
+                actions.push(action.clone());
+            }
+        }
+        if actions.is_empty() {
+            let _ = sqlx::query(
+                "UPDATE threat_event SET response_state = 'responded', updated_at = ? WHERE id = ? AND response_state = 'pending'",
+            )
+            .bind(Utc::now().to_rfc3339())
+            .bind(&row.id)
+            .execute(pool)
+            .await;
+            continue;
+        }
+        effective.actions = actions;
+        let outcomes = {
+            let mut orchestrator = defense.orchestrator.lock().await;
+            orchestrator.execute(&effective, &executor, &policy).await
+        };
+        if let Err(error) =
+            persist_outcomes(pool, Some(&row.id), &effective, &outcomes, &policy).await
+        {
+            tracing::error!(%error, threat_event_id = %row.id, "auto response outcomes persist failed");
+            continue;
+        }
+        tracing::info!(
+            threat_event_id = %row.id,
+            risk_score = event.risk_score,
+            actions = outcomes.len(),
+            succeeded = outcomes.iter().filter(|o| o.status == "succeeded").count(),
+            pending_confirmation = outcomes.iter().filter(|o| o.status == "pending_confirmation").count(),
+            failed = outcomes.iter().filter(|o| o.status == "failed").count(),
+            "auto response worker handled threat event"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod auto_response_tests {
+    use super::*;
+
+    #[test]
+    fn auto_response_worker_requires_explicit_opt_in() {
+        let mut policy = ResponsePolicy::default();
+        assert!(!auto_response_policy_gate(&policy));
+        policy.auto_respond_enabled = true;
+        policy.enabled = false;
+        assert!(!auto_response_policy_gate(&policy));
+        policy.enabled = true;
+        assert!(auto_response_policy_gate(&policy));
+    }
 }

@@ -6,7 +6,6 @@
 //! 能力：自动/人工响应、风险评分门槛、高风险操作显式授权、幂等键、超时、失败重试、
 //! 回滚与结构化结果（供 API 层写入 `response_action` 审计表）。
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -86,6 +85,10 @@ impl ActionType {
 pub struct ResponsePolicy {
     /// 总开关；关闭时仅记录事件与告警，不执行任何主动操作。
     pub enabled: bool,
+    /// 后台自动响应 worker 开关。默认关闭：必须通过策略显式配置为 true
+    /// 才会由后台任务消费 `threat_event` 中待处理事件并执行自动动作。
+    #[serde(default)]
+    pub auto_respond_enabled: bool,
     pub auto_terminate: bool,
     pub auto_quarantine: bool,
     pub auto_block_network: bool,
@@ -104,6 +107,7 @@ impl Default for ResponsePolicy {
     fn default() -> Self {
         Self {
             enabled: true,
+            auto_respond_enabled: false,
             auto_terminate: true,
             auto_quarantine: true,
             auto_block_network: true,
@@ -166,6 +170,10 @@ impl ResponsePlan {
     }
 }
 
+/// `execute` 幂等跳过时的固定原因文本：表示该动作此前已在本进程内成功执行。
+/// 持久化层据此把 skipped 记录按 succeeded 落库，避免重启后重复执行危险动作。
+pub const IDEMPOTENT_SKIP_REASON: &str = "already completed (idempotent skip)";
+
 /// 计算幂等键：相同威胁 + 动作 + 目标只执行一次。
 pub fn idempotency_key(threat_event_id: &str, action: ActionType, target: &str) -> String {
     let mut hasher = Sha256::new();
@@ -204,10 +212,10 @@ pub trait ResponseExecutor: Send + Sync {
     ) -> Result<(), String>;
 }
 
-/// 响应编排器：持有已成功动作的幂等缓存。
+/// 响应编排器：持有已成功动作的幂等缓存（幂等键 → 执行结果引用）。
 #[derive(Debug, Default)]
 pub struct ResponseOrchestrator {
-    completed: HashSet<String>,
+    completed: std::collections::HashMap<String, String>,
 }
 
 impl ResponseOrchestrator {
@@ -375,7 +383,7 @@ impl ResponseOrchestrator {
         let mut outcomes = Vec::new();
         for action in &plan.actions {
             let key = idempotency_key(&plan.threat_event_id, action.action_type, &action.target);
-            if self.completed.contains(&key) {
+            if let Some(previous_result) = self.completed.get(&key) {
                 outcomes.push(ActionOutcome {
                     threat_event_id: plan.threat_event_id.clone(),
                     action_type: action.action_type,
@@ -383,8 +391,8 @@ impl ResponseOrchestrator {
                     idempotency_key: key,
                     status: "skipped".to_string(),
                     attempts: 0,
-                    result: None,
-                    error: Some("already completed (idempotent skip)".to_string()),
+                    result: Some(previous_result.clone()),
+                    error: Some(IDEMPOTENT_SKIP_REASON.to_string()),
                 });
                 continue;
             }
@@ -425,7 +433,7 @@ impl ResponseOrchestrator {
             }
             match (result_ref, last_error) {
                 (Some(result), _) => {
-                    self.completed.insert(key.clone());
+                    self.completed.insert(key.clone(), result.clone());
                     outcomes.push(ActionOutcome {
                         threat_event_id: plan.threat_event_id.clone(),
                         action_type: action.action_type,
@@ -474,7 +482,7 @@ impl ResponseOrchestrator {
     }
 
     pub fn is_completed(&self, key: &str) -> bool {
-        self.completed.contains(key)
+        self.completed.contains_key(key)
     }
 }
 
@@ -640,9 +648,11 @@ mod tests {
         let executor = MockExecutor::new(0);
         let outcomes = orchestrator.execute(&plan, &executor, &policy).await;
         assert_eq!(outcomes.iter().filter(|o| o.status == "succeeded").count(), 2);
+        // score=30 且非勒索：不生成 QuarantineFile，仅 TerminateProcess + BlockNetwork 需确认。
+        assert_eq!(plan.actions.iter().filter(|a| a.action_type.is_high_risk()).count(), 2);
         assert_eq!(
             outcomes.iter().filter(|o| o.status == "pending_confirmation").count(),
-            3
+            2
         );
         assert_eq!(executor.calls.load(Ordering::SeqCst), 2, "high-risk actions must not run");
     }
@@ -689,6 +699,17 @@ mod tests {
         assert_eq!(outcomes[0].status, "failed");
         assert_eq!(outcomes[0].attempts, 3);
         assert!(!orchestrator.is_completed(&outcomes[0].idempotency_key));
+    }
+
+    #[test]
+    fn auto_respond_worker_is_disabled_by_default_and_serde_compatible() {
+        let policy = ResponsePolicy::default();
+        assert!(!policy.auto_respond_enabled, "background auto response must default to off");
+        let legacy: ResponsePolicy = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.auto_respond_enabled, "missing field must deserialize as disabled");
+        let enabled: ResponsePolicy =
+            serde_json::from_str(r#"{"auto_respond_enabled": true}"#).unwrap();
+        assert!(enabled.auto_respond_enabled);
     }
 
     #[test]

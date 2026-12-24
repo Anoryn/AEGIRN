@@ -55,6 +55,12 @@ pub trait BatchEventSink: Send + Sync {
         events: &[UnifiedEvent],
     ) -> AEGIRNResult<BatchPersistOutcome>;
 
+    /// 最近一次 commit 等待 SQLite 写锁的耗时（由存储实现上报，供逐 lane 指标）。
+    /// 默认实现返回 None（测试替身/无数据库 sink 不产生写锁等待样本）。
+    fn take_write_lock_wait(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     fn name(&self) -> &'static str {
         "batch-sink"
     }

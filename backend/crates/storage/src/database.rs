@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::sync::watch;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -19,12 +22,145 @@ use crate::dialect::{Backend, DbInner, Dialect};
 /// 检查点时按此值截断 WAL，不删除未提交数据。
 pub const DEFAULT_SQLITE_WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
+/// 写锁优先闸门：实时安全事件写入优先于后台清理（retention）。
+///
+/// SQLite 只有单写者。后台清理若与实时批量提交同时争锁，实时链路会被拖慢。
+/// 该闸门是**进程内协作**机制（不改变 SQLite 锁语义、不关闭 WAL/同步持久性）：
+/// - 实时写入（批量提交等安全事件写入）持有 `realtime` 计数；
+/// - 清理任务进入写事务前登记 `maintenance_waiting`，等待当前实时写在途事务完成；
+/// - 等待期间新实时写让位（不再插队），保证清理获得**有界**的一次写事务机会；
+/// - 清理释放后立即唤醒实时写，实时写只承受单个有界清理事务的等待。
+/// - 清理任务本身按小批次执行并在批间休眠，因此不会永久占用写通道。
+struct WriteGate {
+    state: Mutex<WriteGateState>,
+    changed: watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct WriteGateState {
+    realtime_active: usize,
+    maintenance_active: bool,
+    maintenance_waiting: bool,
+}
+
+impl std::fmt::Debug for WriteGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriteGate")
+    }
+}
+
+impl WriteGate {
+    fn new() -> Arc<Self> {
+        let (changed, _) = watch::channel(0u64);
+        Arc::new(Self {
+            state: Mutex::new(WriteGateState::default()),
+            changed,
+        })
+    }
+
+    fn notify(&self) {
+        self.changed
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+}
+
+/// 写闸门守卫：drop 时释放对应计数并唤醒等待者。
+pub struct WriteGuard {
+    gate: Arc<WriteGate>,
+    maintenance: bool,
+}
+
+impl std::fmt::Debug for WriteGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteGuard")
+            .field("maintenance", &self.maintenance)
+            .finish()
+    }
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if self.maintenance {
+                state.maintenance_active = false;
+            } else {
+                state.realtime_active = state.realtime_active.saturating_sub(1);
+            }
+        }
+        self.gate.notify();
+    }
+}
+
+impl Database {
+    /// 获取实时写优先守卫（批量事件提交与安全事件投影）。
+    pub async fn realtime_write_guard(&self) -> WriteGuard {
+        let mut changed = self.write_gate.changed.subscribe();
+        loop {
+            {
+                let mut state = self
+                    .write_gate
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if !state.maintenance_active && !state.maintenance_waiting {
+                    state.realtime_active += 1;
+                    return WriteGuard {
+                        gate: self.write_gate.clone(),
+                        maintenance: false,
+                    };
+                }
+            }
+            if changed.changed().await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    /// 获取后台清理写守卫（低优先级、有界事务专用）。
+    ///
+    /// 登记等待后不再允许新的实时写插队；等待当前实时写在途事务完成后独占执行
+    /// 一个短事务。调用方必须在持有守卫期间只执行单批有界写事务并尽快释放。
+    pub async fn maintenance_write_guard(&self) -> WriteGuard {
+        let mut changed = self.write_gate.changed.subscribe();
+        loop {
+            {
+                let mut state = self
+                    .write_gate
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if !state.maintenance_active {
+                    if state.realtime_active == 0 {
+                        state.maintenance_active = true;
+                        state.maintenance_waiting = false;
+                        return WriteGuard {
+                            gate: self.write_gate.clone(),
+                            maintenance: true,
+                        };
+                    }
+                    state.maintenance_waiting = true;
+                }
+            }
+            if changed.changed().await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
 /// SQLite 数据库连接池和用于容量统计的文件路径。
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: SqlitePool,
     /// SQLite 文件绝对路径，用于容量与磁盘统计。
     sqlite_path: PathBuf,
+    /// 进程内实时/清理写优先级闸门。
+    write_gate: Arc<WriteGate>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -66,8 +202,10 @@ pub struct SchemaSize {
 impl Database {
     /// 建立 SQLite 连接池并执行生产 PRAGMA。
     ///
-    /// PRAGMA 在**每个连接**上生效：通过 `after_connect` 回调设置，避免
-    /// 多连接场景下只有首连接启用 WAL / foreign_keys。
+    /// 连接级 PRAGMA（synchronous/foreign_keys/busy_timeout/journal_size_limit）在
+    /// `after_connect` 设置；数据库级持久 PRAGMA（journal_mode=WAL / auto_vacuum）
+    /// 只在建池前用一次性连接设置，避免每个新连接执行 `PRAGMA journal_mode=WAL`
+    /// 时等待独占锁（大库 + 持续写入下会触发 10s busy_timeout，阻塞启动）。
     pub async fn connect_sqlite(path: &Path, busy_timeout_ms: u64) -> AEGIRNResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
@@ -78,23 +216,85 @@ impl Database {
             })?;
         }
         let timeout = Duration::from_millis(busy_timeout_ms.max(100));
+        // 一次性连接：仅设置数据库级持久 PRAGMA（WAL 与 incremental auto_vacuum 写入
+        // 数据库头，后续连接自动继承），不设置每连接选项，避免触发锁等待。
+        {
+            use sqlx::Connection;
+            let init_options = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .busy_timeout(timeout);
+            let mut connection = sqlx::SqliteConnection::connect_with(&init_options)
+                .await
+                .map_err(|e| {
+                    AEGIRNError::Database(format!(
+                        "cannot open SQLite {} for initialization: {}",
+                        path.display(),
+                        sanitize_db_error(&e)
+                    ))
+                })?;
+            // 仅在模式不匹配时设置（写型 PRAGMA 会取写锁；已是目标模式时只读查询，避免阻塞）。
+            // 顺序要求：auto_vacuum 必须在首次创建 WAL/表之前设置，否则不会生效。
+            let auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+                .fetch_one(&mut connection)
+                .await
+                .map_err(|e| {
+                    AEGIRNError::Database(format!(
+                        "cannot read SQLite auto_vacuum: {}",
+                        sanitize_db_error(&e)
+                    ))
+                })?;
+            if auto_vacuum != 2 {
+                sqlx::query("PRAGMA auto_vacuum=INCREMENTAL")
+                    .execute(&mut connection)
+                    .await
+                    .map_err(|e| {
+                        AEGIRNError::Database(format!(
+                            "cannot initialize SQLite auto_vacuum: {}",
+                            sanitize_db_error(&e)
+                        ))
+                    })?;
+            }
+            let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&mut connection)
+                .await
+                .map_err(|e| {
+                    AEGIRNError::Database(format!(
+                        "cannot read SQLite journal_mode: {}",
+                        sanitize_db_error(&e)
+                    ))
+                })?;
+            if !journal_mode.eq_ignore_ascii_case("wal") {
+                sqlx::query("PRAGMA journal_mode=WAL")
+                    .execute(&mut connection)
+                    .await
+                    .map_err(|e| {
+                        AEGIRNError::Database(format!(
+                            "cannot initialize SQLite journal_mode=WAL: {}",
+                            sanitize_db_error(&e)
+                        ))
+                    })?;
+            }
+            connection.close().await.map_err(|e| {
+                AEGIRNError::Database(format!(
+                    "cannot close SQLite initialization connection: {}",
+                    sanitize_db_error(&e)
+                ))
+            })?;
+        }
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .busy_timeout(timeout)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
-            .foreign_keys(true)
-            .auto_vacuum(sqlx::sqlite::SqliteAutoVacuum::Incremental);
+            .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .acquire_timeout(timeout.max(Duration::from_secs(1)))
             .after_connect(move |connection, _meta| {
                 let busy = busy_timeout_ms.max(100) as i64;
                 Box::pin(async move {
-                    sqlx::query("PRAGMA journal_mode=WAL")
-                        .execute(&mut *connection)
-                        .await?;
+                    // 仅连接级 PRAGMA（不取数据库级独占锁，可并发执行）。
                     sqlx::query("PRAGMA synchronous=NORMAL")
                         .execute(&mut *connection)
                         .await?;
@@ -184,6 +384,7 @@ impl Database {
         Ok(Self {
             pool,
             sqlite_path: path.to_path_buf(),
+            write_gate: WriteGate::new(),
         })
     }
 
@@ -302,15 +503,35 @@ impl Database {
         if mode != 2 {
             return Ok(0);
         }
-        let before: i64 = sqlx::query_scalar("PRAGMA page_count").fetch_one(&mut *connection).await?;
-        let free: i64 = sqlx::query_scalar("PRAGMA freelist_count").fetch_one(&mut *connection).await?;
-        if free == 0 {
-            return Ok(0);
+        // 分小批回收空闲页：单次 incremental_vacuum(16384) 会持写锁数秒到十余秒，
+        // 阻塞持久化写入；改为多次小块（每块 256 页，最多 16 块 = 4096 页）并在
+        // 块间短暂让出。每块走后台清理写闸门，不抢占实时事件提交。
+        let mut reclaimed_pages: i64 = 0;
+        for _ in 0..16 {
+            let free: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+                .fetch_one(&mut *connection)
+                .await?;
+            if free <= 0 {
+                break;
+            }
+            let guard = self.maintenance_write_guard().await;
+            let pages_before: i64 = sqlx::query_scalar("PRAGMA page_count")
+                .fetch_one(&mut *connection)
+                .await?;
+            sqlx::query("PRAGMA incremental_vacuum(256)")
+                .execute(&mut *connection)
+                .await?;
+            let pages_after: i64 = sqlx::query_scalar("PRAGMA page_count")
+                .fetch_one(&mut *connection)
+                .await?;
+            reclaimed_pages += (pages_before - pages_after).max(0);
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        sqlx::query("PRAGMA incremental_vacuum(16384)").execute(&mut *connection).await?;
-        let after: i64 = sqlx::query_scalar("PRAGMA page_count").fetch_one(&mut *connection).await?;
-        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size").fetch_one(&mut *connection).await?;
-        Ok((before - after).max(0) as u64 * page_size as u64)
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+            .fetch_one(&mut *connection)
+            .await?;
+        Ok(reclaimed_pages.max(0) as u64 * page_size as u64)
     }
 
     /// 数据库实际写入卷的剩余空间（字节）。
@@ -402,6 +623,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(limit, DEFAULT_SQLITE_WAL_SIZE_LIMIT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn new_pool_connection_does_not_run_locking_pragma() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conn-pragma.db");
+        let db = Database::connect_sqlite(&path, 500).await.unwrap();
+        let pool = db.sqlite_pool().unwrap();
+        let mut conn1 = pool.acquire().await.unwrap();
+        sqlx::query("CREATE TABLE IF NOT EXISTS t_lock(x INTEGER)")
+            .execute(&mut *conn1)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn1).await.unwrap();
+        sqlx::query("INSERT INTO t_lock VALUES(1)")
+            .execute(&mut *conn1)
+            .await
+            .unwrap();
+        // 旧实现每个新连接执行 PRAGMA journal_mode=WAL，会等待写锁直到 busy_timeout；
+        // 现在连接级 after_connect 只执行非锁定 PRAGMA，应能立即建立连接。
+        let started = std::time::Instant::now();
+        let conn2 = pool
+            .acquire()
+            .await
+            .expect("new connection must not block on journal_mode PRAGMA");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "new connection blocked on locking PRAGMA: {elapsed:?}"
+        );
+        drop(conn2);
+        sqlx::query("ROLLBACK").execute(&mut *conn1).await.unwrap();
+        drop(conn1);
+        db.close().await;
     }
 
     #[test]

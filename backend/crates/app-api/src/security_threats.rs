@@ -421,20 +421,29 @@ pub(crate) async fn behavior_toggle(
     let action = "defense.behavior.toggle";
     let target = format!("behavior:{}", request.id);
     audit_begin(&state, &request_id.0, action, &target).await?;
-    let found = {
+    // 仅更新引擎当前生效的规则版本，避免把同 id 的历史版本一并启用
+    // （重启后 `WHERE enabled = 1` 可能加载到旧版本定义）。
+    let version = {
         let mut engine = defense.behavior.lock().unwrap_or_else(|p| p.into_inner());
-        engine.set_enabled(&request.id, request.enabled)
+        if engine.set_enabled(&request.id, request.enabled) {
+            engine.rule(&request.id).map(|rule| rule.version.clone())
+        } else {
+            None
+        }
     };
-    if !found {
+    let Some(version) = version else {
         finish_failure(&state, &request_id.0, action, &target, "not_found").await;
         return Err(ApiFailure::new(ErrorCode::NotFound, "behavior rule not found"));
-    }
-    if let Err(error) = sqlx::query("UPDATE behavior_rule SET enabled = ?, updated_at = ? WHERE id = ?")
-        .bind(if request.enabled { 1_i64 } else { 0_i64 })
-        .bind(Utc::now().to_rfc3339())
-        .bind(&request.id)
-        .execute(db)
-        .await
+    };
+    if let Err(error) = sqlx::query(
+        "UPDATE behavior_rule SET enabled = ?, updated_at = ? WHERE id = ? AND version = ?",
+    )
+    .bind(if request.enabled { 1_i64 } else { 0_i64 })
+    .bind(Utc::now().to_rfc3339())
+    .bind(&request.id)
+    .bind(&version)
+    .execute(db)
+    .await
     {
         tracing::error!(%error, action, "failed to persist behavior rule toggle");
         finish_failure(&state, &request_id.0, action, &target, "failed").await;
