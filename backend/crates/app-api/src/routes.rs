@@ -135,6 +135,9 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
             | "/api/v1/behavior/rules/delete",
         ) => Some(Permission::ManagePolicies),
         ("POST", "/api/v1/behavior/replay") => Some(Permission::ReadAlerts),
+        ("POST", "/api/v1/behavior/evaluate" | "/api/v1/ransomware/observe") => {
+            Some(Permission::ManagePolicies)
+        }
         ("GET", "/api/v1/ransomware/status" | "/api/v1/ransomware/backups") => {
             Some(Permission::ReadFiles)
         }
@@ -296,6 +299,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/behavior/rules/toggle", post(crate::security_threats::behavior_toggle))
         .route("/api/v1/behavior/rules/delete", post(crate::security_threats::behavior_delete))
         .route("/api/v1/behavior/replay", post(crate::security_threats::behavior_replay))
+        .route("/api/v1/behavior/evaluate", post(crate::security_threats::behavior_evaluate))
+        .route("/api/v1/ransomware/observe", post(crate::security_threats::ransomware_observe))
         .route("/api/v1/ransomware/status", get(crate::security_threats::ransomware_status))
         .route(
             "/api/v1/ransomware/backups",

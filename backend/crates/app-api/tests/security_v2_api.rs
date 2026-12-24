@@ -513,3 +513,58 @@ async fn system_tools_and_audit_return_real_windows_data() {
     let (status, _) = post(&router, "/api/v1/tools/junk-clean", json!({ "confirm": false })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "cleanup must require explicit confirm");
 }
+
+#[tokio::test]
+async fn online_behavior_and_ransomware_evaluation_persist_threat_events() {
+    let (router, _dir, _db) = make_app().await;
+    // 行为在线评估：多信号 PowerShell 事件触发并落库。
+    let now = chrono::Utc::now().to_rfc3339();
+    let event = json!({
+        "event_id": "live-1",
+        "timestamp": now,
+        "kind": "process_start",
+        "process": {
+            "pid": 2222, "name": "powershell.exe",
+            "path": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            "command_line": "powershell.exe -enc AAAA -w hidden",
+            "parent_pid": 1111, "parent_path": "C:\\Windows\\System32\\cmd.exe", "user": "live"
+        },
+        "target": null, "action": null,
+        "command_line": "powershell.exe -enc AAAA -w hidden",
+        "extra": {}
+    });
+    let (status, body) = post(&router, "/api/v1/behavior/evaluate", json!({ "event": event })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["hits"].as_array().unwrap().iter().any(|h| h["rule_id"] == "beh.powershell_abuse"), "{body}");
+    assert_eq!(body["threat_event_ids"].as_array().unwrap().len(), 1);
+
+    // 相同事件在冷却期内重放：不会再次触发告警，威胁事件记录保持 1 条。
+    let (status, body) = post(&router, "/api/v1/behavior/evaluate", json!({ "event": event })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["threat_event_ids"].as_array().unwrap().len() <= 1);
+    let (_, threats) = get(&router, "/api/v1/threats?source=behavior").await;
+    assert_eq!(threats["total"], 1, "duplicate event must be deduped: {threats}");
+
+    // 反勒索在线观察：单次写入不判定；连续高熵写入多信号触发。
+    let ts = chrono::Utc::now();
+    let mut last = Value::Null;
+    for i in 0..20 {
+        let activity = json!({
+            "timestamp": (ts + chrono::Duration::milliseconds(i * 100)).to_rfc3339(),
+            "pid": 3333, "process_name": "encryptor.exe",
+            "process_path": "C:\\Users\\Public\\encryptor.exe",
+            "path": format!("C:\\docs\\doc{i}.docx"),
+            "op": "write", "entropy": 7.95, "previous_entropy": 3.0, "bytes": 4096
+        });
+        let (status, body) = post(&router, "/api/v1/ransomware/observe", json!({ "activity": activity })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if i == 0 {
+            assert_eq!(body["verdict"]["malicious"], false, "single write must not trigger");
+        }
+        last = body;
+    }
+    assert_eq!(last["verdict"]["malicious"], true, "combined signals must trigger: {last}");
+    assert_eq!(last["threat_event_ids"].as_array().unwrap().len(), 1);
+    let (_, ransomware_threats) = get(&router, "/api/v1/threats?source=ransomware").await;
+    assert_eq!(ransomware_threats["total"], 1, "{ransomware_threats}");
+}

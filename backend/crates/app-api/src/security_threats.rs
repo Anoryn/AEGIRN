@@ -767,3 +767,125 @@ pub(crate) async fn ransomware_canary_check(
     audit_finish(&state, &request_id.0, action, target, "success").await?;
     Ok(Json(json!({ "alerts": alerts, "threat_event_ids": event_ids })))
 }
+
+// ---------------------------------------------------------------------------
+// 在线事件评估入口（供采集器/文件防护运行时投递行为与文件活动）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BehaviorEvaluateRequest {
+    event: BehaviorEvent,
+}
+
+/// POST /api/v1/behavior/evaluate
+///
+/// 对单条实时行为事件执行规则引擎评估，命中即写入统一威胁事件（幂等键 = 规则 + 事件 ID）。
+pub(crate) async fn behavior_evaluate(
+    State(state): State<AppState>,
+    Json(request): Json<BehaviorEvaluateRequest>,
+) -> Result<Json<Value>, ApiFailure> {
+    let defense = defense(&state)?;
+    let db = pool(&state)?;
+    let event = request.event;
+    if event.event_id.trim().is_empty() || event.kind.trim().is_empty() || event.process.name.trim().is_empty() {
+        return Err(ApiFailure::invalid("behavior event requires event_id, kind and process.name"));
+    }
+    if event.event_id.len() > 256 || event.kind.len() > 64 {
+        return Err(ApiFailure::invalid("behavior event field too long"));
+    }
+    let hits = {
+        let mut engine = defense.behavior.lock().unwrap_or_else(|p| p.into_inner());
+        engine.evaluate(&event)
+    };
+    let mut threat_event_ids = Vec::new();
+    for hit in &hits {
+        let mut threat = ThreatEvent::new(
+            aegirn_defense::model::SourceModule::Behavior,
+            "behavior_anomaly",
+            hit.severity,
+            hit.risk_score,
+            format!("{} (rule {}, matched {})", hit.reason, hit.rule_id, hit.matched_count),
+        )
+        .with_rule(hit.rule_id.clone())
+        .with_mitre(hit.mitre_attack.clone())
+        .with_process(event.process.clone())
+        .with_dedup_key(format!("behavior:{}:{}", hit.rule_id, event.event_id))
+        .with_evidence(format!("behavior_event:{}", event.event_id));
+        threat.event_time = hit.detected_at;
+        match crate::defense::insert_threat_event(db, &threat).await {
+            Ok(id) => threat_event_ids.push(id),
+            Err(error) => {
+                tracing::error!(%error, rule_id = %hit.rule_id, "failed to persist behavior threat event");
+                return Err(ApiFailure::unavailable(ErrorCode::Database, "behavior hit could not be persisted"));
+            }
+        }
+    }
+    Ok(Json(json!({ "hits": hits, "threat_event_ids": threat_event_ids })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RansomObserveRequest {
+    activity: aegirn_defense::ransomware::FileActivity,
+}
+
+/// POST /api/v1/ransomware/observe
+///
+/// 投递一条实时文件活动到反勒索检测器；仅在多信号综合评分达阈值时写入威胁事件。
+pub(crate) async fn ransomware_observe(
+    State(state): State<AppState>,
+    Json(request): Json<RansomObserveRequest>,
+) -> Result<Json<Value>, ApiFailure> {
+    let defense = defense(&state)?;
+    let db = pool(&state)?;
+    let activity = request.activity;
+    if activity.path.trim().is_empty() || activity.process_name.trim().is_empty() {
+        return Err(ApiFailure::invalid("file activity requires path and process_name"));
+    }
+    let verdict = {
+        let mut detector = defense.ransom.lock().unwrap_or_else(|p| p.into_inner());
+        detector.observe(activity.clone())
+    };
+    let mut threat_event_ids = Vec::new();
+    if verdict.malicious {
+        let process = aegirn_defense::model::ProcessIdentity {
+            pid: activity.pid,
+            name: activity.process_name.clone(),
+            path: activity.process_path.clone(),
+            command_line: None,
+            parent_pid: None,
+            parent_path: None,
+            user: None,
+        };
+        let bucket = activity.timestamp.timestamp() / 30;
+        let threat = ThreatEvent::new(
+            aegirn_defense::model::SourceModule::Ransomware,
+            "ransomware_behavior",
+            Severity::Critical,
+            verdict.score,
+            format!(
+                "ransomware behavior suspected for {} (score {}): {}",
+                activity.process_name,
+                verdict.score,
+                verdict.signals.iter().map(|s| s.kind.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        )
+        .with_rule("ransomware.behavior")
+        .with_mitre(verdict.mitre_attack.clone())
+        .with_process(process)
+        .with_dedup_key(format!(
+            "ransomware:{}:{}:{}",
+            activity.pid, activity.process_name, bucket
+        ))
+        .with_evidence(format!("file_activity:{}", activity.path));
+        match crate::defense::insert_threat_event(db, &threat).await {
+            Ok(id) => threat_event_ids.push(id),
+            Err(error) => {
+                tracing::error!(%error, "failed to persist ransomware threat event");
+                return Err(ApiFailure::unavailable(ErrorCode::Database, "ransomware hit could not be persisted"));
+            }
+        }
+    }
+    Ok(Json(json!({ "verdict": verdict, "threat_event_ids": threat_event_ids })))
+}

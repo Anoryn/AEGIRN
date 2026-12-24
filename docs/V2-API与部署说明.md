@@ -61,6 +61,7 @@
 | POST | `/api/v1/behavior/rules/toggle` | ManagePolicies | `{ "id", "enabled" }` |
 | POST | `/api/v1/behavior/rules/delete` | ManagePolicies | 删除规则 |
 | POST | `/api/v1/behavior/replay` | ReadAlerts | `{ "rule"?, "events": [...] }` 规则回放测试 |
+| POST | `/api/v1/behavior/evaluate` | ManagePolicies | 单条实时行为事件在线评估，命中写入统一威胁事件（幂等） |
 
 ### 2.3 反勒索
 
@@ -70,6 +71,7 @@
 | GET/POST | `/api/v1/ransomware/backups` | ReadFiles / QuarantineFile | 备份列表 / 创建版本化备份 |
 | POST | `/api/v1/ransomware/restore` | QuarantineFile | `{ "backup_id" }` 校验 SHA-256 后恢复 |
 | POST | `/api/v1/ransomware/canary/check` | QuarantineFile | 校验诱捕文件并生成威胁事件 |
+| POST | `/api/v1/ransomware/observe` | ManagePolicies | 投递实时文件活动执行反勒索组合评分，恶意时生成威胁事件 |
 
 ### 2.4 自动响应、情报、自保护、WFP
 
