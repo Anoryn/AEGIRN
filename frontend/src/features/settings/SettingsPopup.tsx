@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { CSSProperties } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { AegirnModal, Btn, kv, useNotice } from '../shell/ui';
+import { AegirnModal, Btn, useNotice } from '../shell/ui';
 import { Icon } from '../../lib/icons';
 import { ApiError } from '../../services/http';
 import { updateProtectionPolicy } from '../../services/protection';
@@ -26,21 +25,6 @@ const TABS: Array<{
   { key: 'privacy', label: '隐私与数据', icon: 'lock', title: '隐私与数据', subtitle: '数据留在这台设备上' },
   { key: 'extra', label: '扩展功能', icon: 'spark', title: '扩展功能', subtitle: '保留功能入口' },
 ];
-
-const EXTRA_ROW_STYLE: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: 10,
-  width: '100%',
-  padding: '10px 8px',
-  border: 0,
-  borderBottom: '1px solid var(--line)',
-  background: 'transparent',
-  color: 'var(--fg)',
-  fontSize: 13,
-  textAlign: 'left',
-  cursor: 'pointer',
-};
 
 const CAPACITY_STATE_LABEL: Record<CapacityMetrics['state'], string> = {
   normal: '正常',
@@ -199,7 +183,8 @@ export default function SettingsPopup({
     <AegirnModal title="AEGIRN 设置" onClose={onClose} className="aegirn-modal settings-popup">
       <div className="settings-layout">
         <nav className="settings-nav" aria-label="设置分类">
-          <div className="settings-nav-title">设置</div>
+          <div className="settings-nav-brand">AEGIRN</div>
+          <div className="settings-nav-title">设置分类</div>
           {TABS.map((item) => {
             const isActive = item.key === active;
             return (
@@ -227,77 +212,87 @@ export default function SettingsPopup({
             {active === 'protect' && (
               <>
                 {policy?.paused && (
-                  <p role="status">防护已暂停（可在系统托盘恢复）</p>
+                  <div className="settings-status tone-warn" role="status">防护已暂停（可在系统托盘恢复）</div>
                 )}
-                {loading && <p role="status">策略读取中…</p>}
+                {loading && <div className="settings-status tone-info" role="status">策略读取中…</div>}
                 {policyQuery.error && (
-                  <p role="alert">策略接口不可用：{describeError(policyQuery.error)}</p>
+                  <div className="settings-status tone-error" role="alert">策略接口不可用：{describeError(policyQuery.error)}</div>
                 )}
                 {submitError && (
-                  <p role="alert" style={{ color: 'var(--sp-warn-fg)' }}>{submitError}</p>
+                  <div className="settings-status tone-error" role="alert">{submitError}</div>
                 )}
-                {ROWS.map((row) => {
-                  const on = policy ? policy[row.field] : null;
-                  const isBusy = busy === row.field;
-                  const confirming = pendingOff === row.field && policy !== undefined;
-                  return (
-                    <div className="settings-policy-row" key={row.field}>
-                      <Icon name={row.icon} size={18} color={on === false ? '#848890' : '#c1fa71'} />
-                      <div className="settings-policy-info">
-                        <h4>{row.label}</h4>
-                        <p>
-                          {row.desc}
-                          {on === null ? (loading ? ' · 策略读取中' : ' · 策略接口不可用') : ''}
-                        </p>
-                        {confirming && (
-                          <div
-                            className="settings-policy-confirm"
-                            role="group"
-                            aria-label={`确认关闭${row.label}`}
-                          >
+                <div className="settings-section">
+                  <div className="settings-section-head">
+                    <h4>防护开关</h4>
+                    <small>关闭前会二次确认，避免误操作</small>
+                  </div>
+                  <div className="settings-policy-list">
+                    {ROWS.map((row) => {
+                      const on = policy ? policy[row.field] : null;
+                      const isBusy = busy === row.field;
+                      const confirming = pendingOff === row.field && policy !== undefined;
+                      return (
+                        <div className="settings-policy-row" key={row.field}>
+                          <span className="settings-policy-icon">
+                            <Icon name={row.icon} size={18} color={on === false ? '#848890' : '#c1fa71'} />
+                          </span>
+                          <div className="settings-policy-info">
+                            <h4>{row.label}</h4>
                             <p>
-                              关闭「{row.label}」后：{row.impact} 确定要关闭吗？
+                              {row.desc}
+                              {on === null ? (loading ? ' · 策略读取中' : ' · 策略接口不可用') : ''}
                             </p>
-                            <div className="actions">
-                              <Btn
-                                variant="danger"
-                                onClick={() => void submit(row.field, false)}
-                                disabled={busy !== null}
+                            {confirming && (
+                              <div
+                                className="settings-policy-confirm"
+                                role="group"
+                                aria-label={`确认关闭${row.label}`}
                               >
-                                确认关闭
-                              </Btn>
-                              <Btn onClick={() => setPendingOff(null)} disabled={busy !== null}>
-                                取消
-                              </Btn>
-                            </div>
+                                <p>
+                                  关闭「{row.label}」后：{row.impact} 确定要关闭吗？
+                                </p>
+                                <div className="settings-policy-confirm-actions">
+                                  <Btn
+                                    variant="danger"
+                                    onClick={() => void submit(row.field, false)}
+                                    disabled={busy !== null}
+                                  >
+                                    确认关闭
+                                  </Btn>
+                                  <Btn onClick={() => setPendingOff(null)} disabled={busy !== null}>
+                                    取消
+                                  </Btn>
+                                </div>
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-label={row.label}
-                        aria-checked={on === true}
-                        aria-busy={isBusy || undefined}
-                        disabled={disabled}
-                        aria-disabled={disabled ? 'true' : undefined}
-                        className={`switch${on === true ? ' on' : ''}`}
-                        title={
-                          !policy
-                            ? loading
-                              ? '策略读取中'
-                              : '策略接口不可用'
-                            : on
-                              ? `关闭${row.label}`
-                              : `开启${row.label}`
-                        }
-                        onClick={() => handleToggle(row.field)}
-                      />
-                    </div>
-                  );
-                })}
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-label={row.label}
+                            aria-checked={on === true}
+                            aria-busy={isBusy || undefined}
+                            disabled={disabled}
+                            aria-disabled={disabled ? 'true' : undefined}
+                            className={`switch${on === true ? ' on' : ''}`}
+                            title={
+                              !policy
+                                ? loading
+                                  ? '策略读取中'
+                                  : '策略接口不可用'
+                                : on
+                                  ? `关闭${row.label}`
+                                  : `开启${row.label}`
+                            }
+                            onClick={() => handleToggle(row.field)}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
                 {policyQuery.error && (
-                  <div className="actions" style={{ marginTop: 0 }}>
+                  <div className="actions">
                     <Btn onClick={() => void policyQuery.refetch()} disabled={policyQuery.isFetching}>
                       重试读取
                     </Btn>
@@ -308,42 +303,83 @@ export default function SettingsPopup({
 
             {active === 'health' && (
               <>
-                <p className="settings-os-line" style={{ margin: '0 0 4px' }}>
+                <p className="settings-os-line">
                   {osVersion ?? 'Windows'}{version ? ` · ${version}` : ''}　·　主机名：接口未提供
                 </p>
-                {kv('AegirnService', serviceLabel)}
-                {kv('运行身份', '服务 SYSTEM · 界面普通用户')}
-                {kv('ETW 采集', healthData ? `${(healthData.modules ?? []).filter((m) => m.status === 'healthy').length} / ${(healthData.modules ?? []).length} 模块在线` : '不可用')}
-                {kv('事件管道', healthData?.pipeline ? healthData.pipeline.status : '不可用')}
-                {kv('本地 API', '127.0.0.1:8787 · 令牌鉴权')}
-                {kv('资源占用', 'CPU / 内存：接口未提供')}
-                <ServiceHealthChecks />
-                <p className="settings-note" style={{ margin: '4px 0 0' }}>
-                  缺少的接口：主机名与进程资源占用查询。
-                </p>
+                <div className="settings-health-layout">
+                  <div className="settings-section">
+                    <div className="settings-section-head"><h4>运行概览</h4></div>
+                    <div className="settings-info-grid settings-info-grid-single">
+                      <div className="settings-info-card">
+                        <span className="settings-info-label">AegirnService</span>
+                        <span className="settings-info-value">{serviceLabel}</span>
+                      </div>
+                      <div className="settings-info-card">
+                        <span className="settings-info-label">运行身份</span>
+                        <span className="settings-info-value">服务 SYSTEM · 界面普通用户</span>
+                      </div>
+                      <div className="settings-info-card">
+                        <span className="settings-info-label">ETW 采集</span>
+                        <span className="settings-info-value">{healthData ? `${(healthData.modules ?? []).filter((m) => m.status === 'healthy').length} / ${(healthData.modules ?? []).length} 模块在线` : '不可用'}</span>
+                      </div>
+                      <div className="settings-info-card">
+                        <span className="settings-info-label">事件管道</span>
+                        <span className="settings-info-value">{healthData?.pipeline ? healthData.pipeline.status : '不可用'}</span>
+                      </div>
+                      <div className="settings-info-card">
+                        <span className="settings-info-label">本地 API</span>
+                        <span className="settings-info-value">127.0.0.1:8787 · 令牌鉴权</span>
+                      </div>
+                      <div className="settings-info-card">
+                        <span className="settings-info-label">资源占用</span>
+                        <span className="settings-info-value">CPU / 内存：接口未提供</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="settings-section">
+                    <div className="settings-section-head"><h4>服务健康自检</h4></div>
+                    <ServiceHealthChecks />
+                  </div>
+                </div>
+                <p className="settings-note">缺少的接口：主机名与进程资源占用查询。</p>
               </>
             )}
 
             {active === 'storage' && (
-              <>
-                {kv('SQLite 默认路径', '<data_root>\\var\\aegirn.db')}
-                {kv('容量上限与已用', capacityText ?? '容量数据不可用（监控快照未提供）')}
-                {kv('容量状态', capacity
-                  ? `${CAPACITY_STATE_LABEL[capacity.state] ?? capacity.state}${capacity.protecting ? ' · 保护中' : ''}`
-                  : '不可用')}
-              </>
+              <div className="settings-info-grid settings-info-grid-single">
+                <div className="settings-info-card">
+                  <span className="settings-info-label">SQLite 默认路径</span>
+                  <span className="settings-info-value">{'<data_root>\\var\\aegirn.db'}</span>
+                </div>
+                <div className="settings-info-card">
+                  <span className="settings-info-label">容量上限 / 已用</span>
+                  <span className="settings-info-value">{capacityText ?? '容量数据不可用（监控快照未提供）'}</span>
+                </div>
+                <div className="settings-info-card">
+                  <span className="settings-info-label">容量状态</span>
+                  <span className="settings-info-value">{capacity
+                    ? `${CAPACITY_STATE_LABEL[capacity.state] ?? capacity.state}${capacity.protecting ? ' · 保护中' : ''}`
+                    : '不可用'}</span>
+                </div>
+              </div>
             )}
 
             {active === 'privacy' && (
               <>
-                <p>
-                  采集（ETW）、规则检测、行为关联与证据存储均在本机 AegirnService 与本地数据库中完成；
-                  界面通过 127.0.0.1 本机 API（令牌鉴权）读取数据，不连接云端服务。
-                </p>
-                <p>
-                  外观、提醒阅览状态等偏好保存在本应用 WebView 的本地存储中。
-                  服务与诊断日志仅写入本机日志目录。隔离文件的恢复与删除由服务端执行并校验 SHA-256。
-                </p>
+                <div className="settings-privacy-card">
+                  <h4>本机处理</h4>
+                  <p>
+                    采集（ETW）、规则检测、行为关联与证据存储均在本机 AegirnService 与本地数据库中完成；
+                    界面通过 127.0.0.1 本机 API（令牌鉴权）读取数据，不连接云端服务。
+                  </p>
+                </div>
+                <div className="settings-privacy-card">
+                  <h4>本地偏好与日志</h4>
+                  <p>
+                    外观、提醒阅览状态等偏好保存在本应用 WebView 的本地存储中。
+                    服务与诊断日志仅写入本机日志目录。隔离文件的恢复与删除由服务端执行并校验 SHA-256。
+                  </p>
+                </div>
               </>
             )}
 
@@ -352,30 +388,24 @@ export default function SettingsPopup({
                 <button
                   type="button"
                   className="settings-extra-row"
-                  style={EXTRA_ROW_STYLE}
                   onClick={() => onOpenView(5)}
                 >
-                  <Icon name="spark" size={16} color="var(--hi)" />
-                  <span style={{ flex: 1 }}>
+                  <span className="settings-extra-icon"><Icon name="spark" size={16} color="var(--hi)" /></span>
+                  <span className="settings-extra-text">
                     态势大屏
-                    <small style={{ display: 'block', marginTop: 2, fontSize: 11, color: 'var(--mut)' }}>
-                      行为关联图谱与高危时间线（保留功能）
-                    </small>
+                    <small>行为关联图谱与高危时间线（保留功能）</small>
                   </span>
                   <Icon name="right" size={14} />
                 </button>
                 <button
                   type="button"
                   className="settings-extra-row"
-                  style={EXTRA_ROW_STYLE}
                   onClick={() => onOpenView(6)}
                 >
-                  <Icon name="spark" size={16} color="var(--hi)" />
-                  <span style={{ flex: 1 }}>
+                  <span className="settings-extra-icon"><Icon name="spark" size={16} color="var(--hi)" /></span>
+                  <span className="settings-extra-text">
                     智能安全
-                    <small style={{ display: 'block', marginTop: 2, fontSize: 11, color: 'var(--mut)' }}>
-                      本机个人画像与分析历史（保留功能）
-                    </small>
+                    <small>本机个人画像与分析历史（保留功能）</small>
                   </span>
                   <Icon name="right" size={14} />
                 </button>
@@ -384,6 +414,7 @@ export default function SettingsPopup({
           </div>
 
           <div className="settings-pane-foot">
+            <span className="settings-foot-hint">所有设置仅保存在本机</span>
             <Btn variant="lime" icon="check" onClick={onClose}>完成</Btn>
           </div>
         </div>

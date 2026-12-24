@@ -203,10 +203,11 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .aegirn-modal .wide .grow{min-width:130px}
 .aegirn-modal.wide-modal .ant-modal-content{width:min(560px,94vw)}
 .aegirn-modal .btn{min-height:33px}
-.switch{border-radius:15px;width:37px;height:20px;position:relative;background:#53565e;flex-shrink:0}
-.switch:after{content:'';position:absolute;width:14px;height:14px;border-radius:50%;background:#dcdfe6;left:3px;transition:left .18s}
+.switch{border:0;padding:0;cursor:pointer;border-radius:15px;width:38px;height:22px;position:relative;background:#53565e;flex-shrink:0;transition:background .18s}
+.switch:after{content:'';position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#dcdfe6;transition:left .18s,background .18s}
 .switch.on{background:var(--hi)}
-.switch.on:after{background:#1a2415;left:20px}
+.switch.on:after{background:#1a2415;left:19px}
+.switch:disabled{opacity:.55;cursor:not-allowed}
 .field{display:grid;gap:6px;margin:16px 0;font-size:13px}
 .field select,.field input{width:100%}
 .menuBtn{display:flex;align-items:center;justify-content:flex-start;width:100%;min-height:58px;text-align:left;gap:13px;padding:9px 12px;border:1px solid #ffffff10;border-radius:9px;background:#ffffff03;color:var(--fg);transition:background .16s,border-color .16s}
@@ -304,27 +305,37 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .diagnostics-modal .service-checks li p{margin:1px 0 0!important;font-size:11px;line-height:1.45}
 .diagnostics-modal .diagnostics-actions{margin-top:12px;justify-content:flex-end}
 
-/* ---------- 紧凑双栏设置弹窗（360安全卫士 / 火绒安全风格） ---------- */
-/* 仅作用于 .aegirn-modal.settings-popup；固定 1080x720 窗口内切换标签/开关均无滚动条 */
+/* ---------- 双栏设置弹窗（360安全卫士 / 火绒安全风格） ---------- */
+/* 仅作用于 .aegirn-modal.settings-popup；860x620 固定尺寸，1080x720 窗口内各标签无滚动条 */
 .aegirn-modal.settings-popup {
   --sp-nav-bg: #14161a;
-  --sp-nav-fg: #aeb4be;
+  --sp-nav-fg: #adb3bd;
   --sp-nav-hover: #ffffff0b;
+  --sp-card-bg: #ffffff06;
+  --sp-card-border: #ffffff10;
+  --sp-accent-bg: rgba(193, 250, 113, .11);
+  --sp-accent-border: rgba(193, 250, 113, .22);
   --sp-warn-bg: #ffc17012;
   --sp-warn-border: #ffc17030;
   --sp-warn-fg: var(--warn);
-  /* 覆盖 rc-dialog 内联 width:520px，保证 780px 弹窗水平居中 */
-  width: 780px !important;
+  --sp-error-bg: #ff8a8a12;
+  --sp-error-border: #ff8a8a30;
+  --sp-error-fg: var(--danger);
+  --sp-info-bg: #7bd7ff12;
+  --sp-info-border: #7bd7ff30;
+  --sp-info-fg: var(--file);
+  /* 覆盖 rc-dialog 内联 width:520px，保证 860px 弹窗水平居中 */
+  width: 860px !important;
   max-width: 94vw;
   top: 0;
   padding-bottom: 0;
-  margin: max(30px, calc((100vh - 560px) / 2)) auto 30px;
+  margin: max(24px, calc((100vh - 620px) / 2)) auto 24px;
 }
 .aegirn-modal.settings-popup .ant-modal-content {
-  width: 780px;
+  width: 860px;
   max-width: 94vw;
-  height: 560px;
-  max-height: calc(100vh - 60px);
+  height: 620px;
+  max-height: calc(100vh - 48px);
   padding: 0;
   display: flex;
   flex-direction: column;
@@ -338,14 +349,15 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 .aegirn-modal.settings-popup .ant-modal-close {
   top: 0;
   right: 0;
-  width: 48px;
-  height: 48px;
+  width: 52px;
+  height: 52px;
+  color: #b8bbc3;
 }
 .aegirn-modal.settings-popup .ant-modal-header {
-  flex: 0 0 48px;
-  height: 48px;
+  flex: 0 0 52px;
+  height: 52px;
   margin: 0;
-  padding: 0 18px;
+  padding: 0 22px;
   display: flex;
   align-items: center;
   background: none;
@@ -368,41 +380,59 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 }
 .aegirn-modal.settings-popup .ant-modal-body::-webkit-scrollbar { display: none; }
 
-/* 双栏骨架：172px 侧栏 + 自适应内容区 */
+/* 双栏骨架：196px 侧栏 + 自适应内容区 */
 .aegirn-modal.settings-popup .settings-layout {
   display: grid;
-  grid-template-columns: 172px 1fr;
+  grid-template-columns: 196px 1fr;
   height: 100%;
   min-height: 0;
 }
 .aegirn-modal.settings-popup .settings-nav {
-  background: linear-gradient(#ffffff05, #ffffff05), var(--sp-nav-bg);
-  border-right: 1px solid var(--line);
-  padding: 12px 8px;
+  padding: 14px 10px;
   display: flex;
   flex-direction: column;
   gap: 4px;
   overflow: hidden;
+  background: linear-gradient(180deg, rgba(193, 250, 113, .05), transparent 120px), linear-gradient(#ffffff05, #ffffff05), var(--sp-nav-bg);
+  border-right: 1px solid var(--line);
+}
+.aegirn-modal.settings-popup .settings-nav-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 10px 12px;
+  color: var(--fg);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: .04em;
+}
+.aegirn-modal.settings-popup .settings-nav-brand::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--hi);
+  box-shadow: 0 0 10px rgba(193, 250, 113, .55);
+  flex-shrink: 0;
 }
 .aegirn-modal.settings-popup .settings-nav-title {
+  padding: 2px 10px 10px;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: .08em;
-  text-transform: uppercase;
   color: var(--mut);
-  padding: 4px 10px 10px;
 }
 .aegirn-modal.settings-popup .settings-nav-item {
   position: relative;
   width: 100%;
-  height: 40px;
-  flex: 0 0 40px;
+  height: 42px;
+  flex: 0 0 42px;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 10px;
+  padding: 0 12px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: var(--sp-nav-fg);
   font-size: 13px;
@@ -421,7 +451,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
   color: var(--mut);
 }
 .aegirn-modal.settings-popup .settings-nav-item.active {
-  background: rgba(193, 250, 113, .12);
+  background: var(--sp-accent-bg);
   color: var(--hi);
   font-weight: 600;
 }
@@ -437,58 +467,350 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 }
 .aegirn-modal.settings-popup .settings-nav-item.active svg { color: var(--hi); }
 
-/* 右侧内容区：标题 + 定高滚动区 + 底部栏 */
+/* 右侧内容区：标题 + 内容 + 底部栏 */
 .aegirn-modal.settings-popup .settings-pane {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  padding: 14px 18px 0;
+  padding: 18px 24px 0;
 }
 .aegirn-modal.settings-popup .settings-pane-head {
   flex: 0 0 auto;
-  padding-bottom: 10px;
+  padding-bottom: 12px;
   border-bottom: 1px solid var(--line);
 }
 .aegirn-modal.settings-popup .settings-pane-head h3 {
   margin: 0;
-  font-size: 15px;
+  font-size: 17px;
   font-weight: 600;
   line-height: 1.35;
 }
 .aegirn-modal.settings-popup .settings-pane-head small {
   display: block;
-  margin-top: 2px;
-  font-size: 11px;
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.4;
   color: var(--mut);
 }
 .aegirn-modal.settings-popup .settings-pane-body {
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  padding-top: 8px;
+  padding-top: 14px;
   scrollbar-width: none;
 }
 .aegirn-modal.settings-popup .settings-pane-body::-webkit-scrollbar { display: none; }
-
-/* 内容区通用紧凑排版 */
-.aegirn-modal.settings-popup .settings-pane-body .kv {
-  padding: 7px 0;
-  font-size: 12px;
-}
+.aegirn-modal.settings-popup .settings-pane-body > :first-child { margin-top: 0; }
 .aegirn-modal.settings-popup .settings-pane-body p {
+  margin: 0;
   font-size: 12px;
-  line-height: 1.55;
-  margin: 6px 0;
+  line-height: 1.5;
+  color: var(--mut);
 }
-.aegirn-modal.settings-popup .settings-pane-body .settings-os-line,
-.aegirn-modal.settings-popup .settings-pane-body .settings-note {
+
+/* 状态提示条 */
+.aegirn-modal.settings-popup .settings-status {
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--sp-warn-border);
+  background: var(--sp-warn-bg);
+  color: var(--sp-warn-fg);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.aegirn-modal.settings-popup .settings-status.tone-error {
+  border-color: var(--sp-error-border);
+  background: var(--sp-error-bg);
+  color: var(--sp-error-fg);
+}
+.aegirn-modal.settings-popup .settings-status.tone-info {
+  border-color: var(--sp-info-border);
+  background: var(--sp-info-bg);
+  color: var(--sp-info-fg);
+}
+
+/* 分区标题 */
+.aegirn-modal.settings-popup .settings-section { margin-top: 6px; }
+.aegirn-modal.settings-popup .settings-section:has(.service-checks) { margin-top: 4px; }
+.aegirn-modal.settings-popup .settings-section > :first-child { margin-top: 0; }
+.aegirn-modal.settings-popup .settings-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+.aegirn-modal.settings-popup .settings-section-head h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--fg);
+}
+.aegirn-modal.settings-popup .settings-section-head small {
+  font-size: 11px;
+  color: var(--mut);
+}
+.aegirn-modal.settings-popup .settings-os-line,
+.aegirn-modal.settings-popup .settings-note {
+  margin: 0;
   font-size: 11px;
   line-height: 1.35;
   color: var(--mut);
 }
-.aegirn-modal.settings-popup .settings-pane-body .settings-os-line { margin: 0 0 2px; }
-.aegirn-modal.settings-popup .settings-pane-body .settings-note { margin: 4px 0 0; }
+.aegirn-modal.settings-popup .settings-os-line { margin-bottom: 4px; }
+.aegirn-modal.settings-popup .settings-note { margin-top: 4px; }
+
+/* 防护策略：图标 + 文案 + 二次确认 + 开关 */
+.aegirn-modal.settings-popup .settings-policy-list {
+  display: grid;
+  gap: 8px;
+}
+.aegirn-modal.settings-popup .settings-policy-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 10px 12px;
+  border: 1px solid var(--sp-card-border);
+  border-radius: 9px;
+  background: var(--sp-card-bg);
+}
+.aegirn-modal.settings-popup .settings-policy-icon {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  color: var(--hi);
+  background: var(--sp-accent-bg);
+  border: 1px solid var(--sp-accent-border);
+}
+.aegirn-modal.settings-popup .settings-policy-info {
+  flex: 1;
+  min-width: 0;
+}
+.aegirn-modal.settings-popup .settings-policy-info h4 {
+  margin: 0 0 2px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--fg);
+}
+.aegirn-modal.settings-popup .settings-policy-info > p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--mut);
+}
+.aegirn-modal.settings-popup .settings-policy-row > .switch {
+  align-self: center;
+  margin: 0;
+}
+.aegirn-modal.settings-popup .settings-policy-confirm {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--sp-warn-bg);
+  border: 1px solid var(--sp-warn-border);
+  color: var(--sp-warn-fg);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.aegirn-modal.settings-popup .settings-policy-confirm p {
+  margin: 0 0 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--sp-warn-fg);
+}
+.aegirn-modal.settings-popup .settings-policy-confirm-actions,
+.aegirn-modal.settings-popup .settings-policy-confirm .actions {
+  display: flex;
+  align-items: center;
+  margin-top: 0;
+  gap: 6px;
+}
+.aegirn-modal.settings-popup .settings-policy-confirm-actions .btn,
+.aegirn-modal.settings-popup .settings-policy-confirm .actions .btn {
+  min-height: 26px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+/* 信息卡片矩阵（三列 / 单列）与健康页双栏布局 */
+.aegirn-modal.settings-popup .settings-health-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 16px;
+  align-items: start;
+}
+.aegirn-modal.settings-popup .settings-health-layout .settings-section { margin-top: 0; }
+.aegirn-modal.settings-popup .settings-info-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.aegirn-modal.settings-popup .settings-info-grid-single {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.aegirn-modal.settings-popup .settings-info-grid-single .settings-info-card {
+  padding: 9px 12px;
+}
+.aegirn-modal.settings-popup .settings-info-card {
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--sp-card-border);
+  border-radius: 8px;
+  background: var(--sp-card-bg);
+}
+.aegirn-modal.settings-popup .settings-info-label {
+  display: block;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--mut);
+}
+.aegirn-modal.settings-popup .settings-info-value {
+  display: block;
+  margin-top: 2px;
+  font-size: 12.5px;
+  line-height: 1.3;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+.aegirn-modal.settings-popup .settings-info-grid-single .settings-info-value {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* 服务健康自检：覆盖组件内联样式，保留两行详情与宽松间距 */
+.aegirn-modal.settings-popup .service-checks h3 {
+  margin: 0 0 2px !important;
+  font-size: 13px !important;
+  line-height: 1.2 !important;
+  color: var(--fg);
+}
+.aegirn-modal.settings-popup .service-checks ul {
+  margin: 0 0 2px !important;
+}
+.aegirn-modal.settings-popup .service-checks li {
+  padding: 4px 0 !important;
+  font-size: 12px;
+  line-height: 1.2;
+}
+.aegirn-modal.settings-popup .service-checks li strong {
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--fg);
+}
+.aegirn-modal.settings-popup .service-checks li p {
+  margin: 0 !important;
+  font-size: 11px !important;
+  line-height: 1.4 !important;
+  color: var(--mut);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.aegirn-modal.settings-popup .service-checks .actions {
+  margin-top: 2px !important;
+  gap: 8px;
+}
+.aegirn-modal.settings-popup .service-checks .actions .btn {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.aegirn-modal.settings-popup .service-checks > p {
+  margin: 4px 0 0 !important;
+  font-size: 11px !important;
+  line-height: 1.4 !important;
+  color: var(--mut);
+}
+
+/* 隐私说明卡片 */
+.aegirn-modal.settings-popup .settings-privacy-card {
+  padding: 12px 14px;
+  border: 1px solid var(--sp-card-border);
+  border-radius: 9px;
+  background: var(--sp-card-bg);
+}
+.aegirn-modal.settings-popup .settings-privacy-card + .settings-privacy-card { margin-top: 10px; }
+.aegirn-modal.settings-popup .settings-privacy-card h4 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.aegirn-modal.settings-popup .settings-privacy-card p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--mut);
+}
+
+/* 扩展功能入口卡片 */
+.aegirn-modal.settings-popup .settings-extra-row {
+  width: 100%;
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--sp-card-border);
+  border-radius: 9px;
+  background: var(--sp-card-bg);
+  color: var(--fg);
+  font-size: 13px;
+  text-align: left;
+  transition: background .16s, border-color .16s;
+}
+.aegirn-modal.settings-popup .settings-extra-row + .settings-extra-row { margin-top: 10px; }
+.aegirn-modal.settings-popup .settings-extra-row:hover {
+  background: var(--sp-nav-hover);
+  border-color: #ffffff25;
+}
+.aegirn-modal.settings-popup .settings-extra-icon {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  color: var(--hi);
+  background: var(--sp-accent-bg);
+  border: 1px solid var(--sp-accent-border);
+}
+.aegirn-modal.settings-popup .settings-extra-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+}
+.aegirn-modal.settings-popup .settings-extra-text small {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--mut);
+}
+.aegirn-modal.settings-popup .settings-extra-row > svg:last-child {
+  margin-left: auto;
+  color: var(--mut);
+}
+
+/* 通用内容兼容项 */
+.aegirn-modal.settings-popup .settings-pane-body .kv {
+  padding: 7px 0;
+  font-size: 12px;
+}
 .aegirn-modal.settings-popup .settings-pane-body .btn {
   min-height: 30px;
   padding: 0 11px;
@@ -500,171 +822,50 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
   flex-wrap: nowrap;
   justify-content: flex-start;
 }
-.aegirn-modal.settings-popup .settings-pane-body .settings-policy-retry { margin-top: 8px; }
-/* 服务诊断标签同时含 6 行 kv 与 5 项自检，进一步压缩 kv 以容纳全部内容 */
-.aegirn-modal.settings-popup .settings-pane-body:has(.service-checks) .kv {
-  padding: 3px 0;
-  font-size: 11px;
-}
-.aegirn-modal.settings-popup .settings-pane-body .settings-extra-row {
-  width: 100%;
-  min-height: 44px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 10px;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 7px;
-  background: transparent;
-  color: var(--fg);
-  font-size: 13px;
-  text-align: left;
-}
-.aegirn-modal.settings-popup .settings-pane-body .settings-extra-row:hover {
-  background: var(--sp-nav-hover);
-}
-.aegirn-modal.settings-popup .settings-pane-body .settings-extra-row span { flex: 1; min-width: 0; }
-.aegirn-modal.settings-popup .settings-pane-body .settings-extra-row small {
-  display: block;
-  margin-top: 2px;
-  font-size: 11px;
-  color: var(--mut);
-}
-.aegirn-modal.settings-popup .settings-pane-body .settings-extra-row > svg:last-child {
-  margin-left: auto;
-  color: var(--mut);
-}
-
-/* 服务健康自检：压缩五项检查以保持所有标签页无滚动条（覆盖组件内联样式） */
-.aegirn-modal.settings-popup .settings-pane-body .service-checks h3 {
-  margin: 0 0 3px !important;
-  font-size: 13px !important;
-  line-height: 1.3 !important;
-}
-.aegirn-modal.settings-popup .settings-pane-body .service-checks ul {
-  margin: 0 0 4px !important;
-}
-.aegirn-modal.settings-popup .settings-pane-body .service-checks li {
-  padding: 1px 0 !important;
-  font-size: 12px;
-  line-height: 1.3;
-}
-.aegirn-modal.settings-popup .settings-pane-body .service-checks li strong { font-size: 12px; }
-.aegirn-modal.settings-popup .settings-pane-body .service-checks li p {
-  margin: 0 !important;
-  font-size: 11px !important;
-  line-height: 1.3 !important;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.aegirn-modal.settings-popup .settings-pane-body .service-checks .actions {
-  margin-top: 4px !important;
-}
-.aegirn-modal.settings-popup .settings-pane-body .service-checks .actions .btn {
-  min-height: 28px;
-}
-.aegirn-modal.settings-popup .settings-pane-body .service-checks > p {
-  margin: 4px 0 0 !important;
-  font-size: 11px !important;
-  line-height: 1.3 !important;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* 防护策略标签：图标 + 文案 + 二次确认 + 开关 */
-.aegirn-modal.settings-popup .settings-pane-body .settings-policy-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 9px 0;
-  border-bottom: 1px solid var(--line);
-}
-.aegirn-modal.settings-popup .settings-pane-body .settings-policy-row > svg {
-  flex-shrink: 0;
-  margin-top: 1px;
-  color: var(--hi);
-}
-.aegirn-modal.settings-popup .settings-policy-info {
-  flex: 1;
-  min-width: 0;
-}
-.aegirn-modal.settings-popup .settings-policy-info h4 {
-  margin: 0 0 2px;
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.4;
-  color: var(--fg);
-}
-.aegirn-modal.settings-popup .settings-policy-info > p {
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--mut);
-}
-.aegirn-modal.settings-popup .settings-policy-confirm {
-  margin-top: 6px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--sp-warn-bg);
-  border: 1px solid var(--sp-warn-border);
-  color: var(--sp-warn-fg);
-  font-size: 11px;
-  line-height: 1.4;
-}
-.aegirn-modal.settings-popup .settings-policy-confirm p {
-  margin: 0 0 6px;
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--sp-warn-fg);
-}
-.aegirn-modal.settings-popup .settings-policy-confirm .actions,
-.aegirn-modal.settings-popup .settings-policy-confirm-actions {
-  display: flex;
-  align-items: center;
-  margin-top: 0;
-  gap: 6px;
-}
-.aegirn-modal.settings-popup .settings-policy-confirm .btn,
-.aegirn-modal.settings-popup .settings-policy-confirm-actions .btn {
-  min-height: 26px;
-  padding: 0 9px;
-  font-size: 11px;
-}
-.aegirn-modal.settings-popup .settings-policy-row .switch {
-  margin-top: 4px;
-}
 
 /* 底部操作栏 */
 .aegirn-modal.settings-popup .settings-pane-foot {
-  height: 50px;
-  flex: 0 0 50px;
+  height: 56px;
+  flex: 0 0 56px;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 12px;
   border-top: 1px solid var(--line);
-  margin: 0 -18px;
-  padding: 0 18px;
+  margin: 0 -24px;
+  padding: 0 24px;
+}
+.aegirn-modal.settings-popup .settings-foot-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--mut);
 }
 .aegirn-modal.settings-popup .settings-pane-foot .btn {
   min-height: 32px;
-  padding: 0 14px;
+  padding: 0 16px;
   font-size: 12px;
 }
 
-/* 亮色主题：沿用现有语义变量，保证侧栏、提示框与按钮可读 */
+/* 亮色主题：沿用现有语义变量，保证侧栏、卡片与文字可读 */
 :root[data-theme='light'] .aegirn-modal.settings-popup {
   --fg: var(--text);
   --mut: var(--muted);
   --sp-nav-bg: var(--surface-soft);
   --sp-nav-fg: var(--muted);
   --sp-nav-hover: rgba(32, 36, 42, .06);
+  --sp-card-bg: var(--surface);
+  --sp-card-border: var(--line-strong);
+  --sp-accent-bg: var(--accent-soft);
+  --sp-accent-border: color-mix(in srgb, var(--accent) 26%, transparent);
   --sp-warn-bg: var(--warn-soft);
   --sp-warn-border: color-mix(in srgb, var(--warning) 35%, transparent);
   --sp-warn-fg: var(--warning);
+  --sp-error-bg: var(--danger-soft);
+  --sp-error-border: color-mix(in srgb, var(--danger) 35%, transparent);
+  --sp-error-fg: var(--danger);
+  --sp-info-bg: var(--surface-soft);
+  --sp-info-border: var(--line-strong);
+  --sp-info-fg: var(--file);
 }
 :root[data-theme='light'] .aegirn-modal.settings-popup .ant-modal-content {
   background: linear-gradient(130deg, var(--surface), var(--surface-soft) 72%);
