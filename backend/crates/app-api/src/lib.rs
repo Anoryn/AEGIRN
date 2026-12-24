@@ -4,7 +4,11 @@
 //! 本模块不实现业务逻辑，只负责协议转换与请求调度。
 
 pub mod audit;
+pub mod defense;
 pub mod firewall;
+pub mod security_files;
+pub mod security_response;
+pub mod security_threats;
 pub mod llm;
 pub mod maintenance;
 pub mod middleware;

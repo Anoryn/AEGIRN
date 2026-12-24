@@ -41,6 +41,9 @@ pub struct AppState {
     pub config_path: Option<PathBuf>,
     /// 串行化策略写操作（读盘 → 改 protection → 原子保存 → 替换运行时策略）。
     pub protection_write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// V2 防御子系统（文件身份/YARA/扫描/行为/反勒索/响应/情报/WFP）。
+    /// `None` 表示未初始化（相关端点返回 503，不伪造状态）。
+    pub defense: Option<Arc<crate::defense::DefenseState>>,
 }
 
 impl AppState {
@@ -68,7 +71,14 @@ impl AppState {
             protection: None,
             config_path: None,
             protection_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            defense: None,
         }
+    }
+
+    /// 绑定 V2 防御子系统（仅服务启动时调用一次）。
+    pub fn with_defense(mut self, defense: Arc<crate::defense::DefenseState>) -> Self {
+        self.defense = Some(defense);
+        self
     }
 
     /// 配置桌面壳受限令牌校验器（仅在服务启动时调用）。

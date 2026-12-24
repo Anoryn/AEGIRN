@@ -17,6 +17,7 @@ members = [
     "crates/audit",
     "crates/diagnostics",
     "crates/llm",
+    "crates/defense",
 ]
 
 [workspace.package]
@@ -44,6 +45,7 @@ aegirn-storage = { path = "crates/storage" }
 aegirn-audit = { path = "crates/audit" }
 aegirn-diagnostics = { path = "crates/diagnostics" }
 aegirn-llm = { path = "crates/llm" }
+aegirn-defense = { path = "crates/defense" }
 
 # 外部依赖
 tokio = { version = "1", features = ["full"] }

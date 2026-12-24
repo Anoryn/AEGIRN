@@ -292,6 +292,31 @@ pub async fn bootstrap(console_mode: bool) -> AEGIRNResult<Runtime> {
     .with_data_root(paths.data_root.clone())
     .with_protection(protection.clone(), config_path.clone());
 
+    // V2 防御子系统：初始化失败降级（相关 API 返回 503），不阻断 V1 采集/API 主链路。
+    match aegirn_app_api::defense::DefenseState::init(paths.data_root.clone(), database.as_ref()).await {
+        Ok(report) => {
+            for warning in &report.warnings {
+                warn!(warning = %warning, "defense subsystem initialization warning");
+            }
+            let defense = Arc::new(report.state);
+            if defense
+                .integrity_manifest
+                .read()
+                .map(|manifest| manifest.is_none())
+                .unwrap_or(true)
+            {
+                if let Err(error) = defense.rebuild_integrity_manifest("v1") {
+                    warn!(%error, "initial integrity manifest build failed");
+                }
+            }
+            state = state.with_defense(defense);
+            info!("AEGIRN V2 defense subsystem initialized");
+        }
+        Err(error) => {
+            warn!(%error, "AEGIRN V2 defense subsystem unavailable; continuing in degraded mode");
+        }
+    }
+
     if config.llm.enabled {
         match aegirn_llm::LlmClient::from_config(&config.llm) {
             Ok(client) => {

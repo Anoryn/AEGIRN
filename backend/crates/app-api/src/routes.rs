@@ -106,6 +106,71 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ("GET", "/api/v1/llm/status") => Some(Permission::ReadAlerts),
         ("GET", "/api/v1/llm/history") => Some(Permission::ReadAlerts),
         ("POST", "/api/v1/llm/analyze") => Some(Permission::ReadAlerts),
+        // ---- AEGIRN V2 防御能力 ----
+        ("POST", "/api/v1/files/identify") => Some(Permission::ReadFiles),
+        ("GET", "/api/v1/reputation/list") => Some(Permission::ReadFiles),
+        ("POST", "/api/v1/reputation/list" | "/api/v1/reputation/list/remove") => {
+            Some(Permission::ManagePolicies)
+        }
+        ("GET", "/api/v1/yara/rules") => Some(Permission::ReadFiles),
+        (
+            "POST",
+            "/api/v1/yara/rules" | "/api/v1/yara/rules/toggle" | "/api/v1/yara/rules/delete",
+        ) => Some(Permission::ManagePolicies),
+        ("POST", "/api/v1/yara/scan") => Some(Permission::ReadFiles),
+        ("POST", "/api/v1/scan/start") => Some(Permission::ManagePolicies),
+        ("POST", "/api/v1/scan/tasks/{task_id}/cancel") => Some(Permission::ManagePolicies),
+        (
+            "GET",
+            "/api/v1/scan/tasks" | "/api/v1/scan/tasks/{task_id}" | "/api/v1/scan/tasks/{task_id}/report",
+        ) => Some(Permission::ReadFiles),
+        ("GET", "/api/v1/threats" | "/api/v1/threats/{id}") => Some(Permission::ReadAlerts),
+        ("POST", "/api/v1/threats/{id}/acknowledge") => Some(Permission::ManageAlerts),
+        ("POST", "/api/v1/threats/{id}/respond") => Some(Permission::ManagePolicies),
+        ("GET", "/api/v1/behavior/rules") => Some(Permission::ReadAlerts),
+        (
+            "POST",
+            "/api/v1/behavior/rules"
+            | "/api/v1/behavior/rules/toggle"
+            | "/api/v1/behavior/rules/delete",
+        ) => Some(Permission::ManagePolicies),
+        ("POST", "/api/v1/behavior/replay") => Some(Permission::ReadAlerts),
+        ("GET", "/api/v1/ransomware/status" | "/api/v1/ransomware/backups") => {
+            Some(Permission::ReadFiles)
+        }
+        (
+            "POST",
+            "/api/v1/ransomware/backups"
+            | "/api/v1/ransomware/canary/check"
+            | "/api/v1/ransomware/restore",
+        ) => Some(Permission::QuarantineFile),
+        ("GET", "/api/v1/response/policy") => Some(Permission::ReadHealth),
+        ("PUT", "/api/v1/response/policy") => Some(Permission::ManagePolicies),
+        ("GET", "/api/v1/response/actions") => Some(Permission::ReadAlerts),
+        ("POST", "/api/v1/response/actions" | "/api/v1/response/actions/{id}/rollback") => {
+            Some(Permission::ManagePolicies)
+        }
+        ("GET", "/api/v1/intel/status" | "/api/v1/intel/iocs") => Some(Permission::ReadAlerts),
+        (
+            "POST",
+            "/api/v1/intel/ioc/import"
+            | "/api/v1/intel/bundle/apply"
+            | "/api/v1/intel/rollback"
+            | "/api/v1/intel/iocs/delete",
+        ) => Some(Permission::ManagePolicies),
+        ("GET", "/api/v1/self-protection/status") => Some(Permission::ReadHealth),
+        (
+            "POST",
+            "/api/v1/self-protection/manifest/rebuild"
+            | "/api/v1/self-protection/verify-package",
+        ) => Some(Permission::ManagePolicies),
+        ("GET", "/api/v1/network/wfp/status" | "/api/v1/network/wfp/filters") => {
+            Some(Permission::ReadNetwork)
+        }
+        ("POST", "/api/v1/network/wfp/block" | "/api/v1/network/wfp/unblock") => {
+            Some(Permission::ModifyNetworkAccess)
+        }
+        ("GET", "/api/v1/protection/status") => Some(Permission::ReadHealth),
         _ => None,
     }
 }
@@ -184,6 +249,77 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/protection/policy",
             get(crate::protection::get_policy).put(crate::protection::update_policy),
         )
+        .route("/api/v1/protection/status", get(crate::security_response::protection_status))
+        // ---- AEGIRN V2 防御能力 ----
+        .route("/api/v1/files/identify", post(crate::security_files::identify_handler))
+        .route(
+            "/api/v1/reputation/list",
+            get(crate::security_files::reputation_list).post(crate::security_files::reputation_add),
+        )
+        .route("/api/v1/reputation/list/remove", post(crate::security_files::reputation_remove))
+        .route(
+            "/api/v1/yara/rules",
+            get(crate::security_files::yara_list).post(crate::security_files::yara_upsert),
+        )
+        .route("/api/v1/yara/rules/toggle", post(crate::security_files::yara_toggle))
+        .route("/api/v1/yara/rules/delete", post(crate::security_files::yara_delete))
+        .route("/api/v1/yara/scan", post(crate::security_files::yara_scan))
+        .route("/api/v1/scan/start", post(crate::security_files::scan_start))
+        .route("/api/v1/scan/tasks", get(crate::security_files::scan_list))
+        .route("/api/v1/scan/tasks/{task_id}", get(crate::security_files::scan_detail))
+        .route("/api/v1/scan/tasks/{task_id}/cancel", post(crate::security_files::scan_cancel))
+        .route("/api/v1/scan/tasks/{task_id}/report", get(crate::security_files::scan_report))
+        .route("/api/v1/threats", get(crate::security_threats::threats_list))
+        .route("/api/v1/threats/{id}", get(crate::security_threats::threat_detail))
+        .route("/api/v1/threats/{id}/acknowledge", post(crate::security_threats::threat_acknowledge))
+        .route("/api/v1/threats/{id}/respond", post(crate::security_response::threat_respond))
+        .route(
+            "/api/v1/behavior/rules",
+            get(crate::security_threats::behavior_rules).post(crate::security_threats::behavior_upsert),
+        )
+        .route("/api/v1/behavior/rules/toggle", post(crate::security_threats::behavior_toggle))
+        .route("/api/v1/behavior/rules/delete", post(crate::security_threats::behavior_delete))
+        .route("/api/v1/behavior/replay", post(crate::security_threats::behavior_replay))
+        .route("/api/v1/ransomware/status", get(crate::security_threats::ransomware_status))
+        .route(
+            "/api/v1/ransomware/backups",
+            get(crate::security_threats::ransomware_backups).post(crate::security_threats::ransomware_backup),
+        )
+        .route("/api/v1/ransomware/restore", post(crate::security_threats::ransomware_restore))
+        .route("/api/v1/ransomware/canary/check", post(crate::security_threats::ransomware_canary_check))
+        .route(
+            "/api/v1/response/policy",
+            get(crate::security_response::response_policy_get)
+                .put(crate::security_response::response_policy_put),
+        )
+        .route(
+            "/api/v1/response/actions",
+            get(crate::security_response::response_actions_list)
+                .post(crate::security_response::response_manual_action),
+        )
+        .route(
+            "/api/v1/response/actions/{id}/rollback",
+            post(crate::security_response::response_action_rollback),
+        )
+        .route("/api/v1/intel/status", get(crate::security_response::intel_status))
+        .route("/api/v1/intel/iocs", get(crate::security_response::intel_iocs))
+        .route("/api/v1/intel/ioc/import", post(crate::security_response::intel_import))
+        .route("/api/v1/intel/bundle/apply", post(crate::security_response::intel_apply_bundle))
+        .route("/api/v1/intel/rollback", post(crate::security_response::intel_rollback))
+        .route("/api/v1/intel/iocs/delete", post(crate::security_response::intel_ioc_delete))
+        .route("/api/v1/self-protection/status", get(crate::security_response::selfprotect_status))
+        .route(
+            "/api/v1/self-protection/manifest/rebuild",
+            post(crate::security_response::selfprotect_rebuild),
+        )
+        .route(
+            "/api/v1/self-protection/verify-package",
+            post(crate::security_response::selfprotect_verify_package),
+        )
+        .route("/api/v1/network/wfp/status", get(crate::security_response::wfp_status))
+        .route("/api/v1/network/wfp/filters", get(crate::security_response::wfp_filters))
+        .route("/api/v1/network/wfp/block", post(crate::security_response::wfp_block))
+        .route("/api/v1/network/wfp/unblock", post(crate::security_response::wfp_unblock))
         .route(
             "/api/v1/response/quarantine",
             get(crate::quarantine::list_handler).post(crate::quarantine::quarantine_handler),
