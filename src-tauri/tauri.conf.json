@@ -14,11 +14,14 @@
       {
         "label": "main",
         "title": "AEGIRN 安全中枢",
-        "width": 1440,
-        "height": 900,
-        "minWidth": 1024,
-        "minHeight": 640,
-        "resizable": true,
+        "width": 1080,
+        "height": 720,
+        "minWidth": 1080,
+        "minHeight": 720,
+        "maxWidth": 1080,
+        "maxHeight": 720,
+        "resizable": false,
+        "center": true,
         "decorations": false
       }
     ],
