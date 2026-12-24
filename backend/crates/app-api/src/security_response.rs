@@ -16,7 +16,7 @@ use uuid::Uuid;
 use aegirn_defense::intel::{
     parse_verifying_key, sign_bundle, verify_bundle, IntelBundle, Ioc, IocKind, SignedIntelBundle,
 };
-use aegirn_defense::model::{Severity, ThreatEvent};
+use aegirn_defense::model::Severity;
 use aegirn_defense::ransomware::BackupRecord;
 use aegirn_defense::response::{
     ActionOutcome, ActionType, ResponseExecutor, ResponsePlan, ResponsePolicy,

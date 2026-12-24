@@ -9,7 +9,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{FromRow, SqlitePool};
-use uuid::Uuid;
 
 use aegirn_defense::behavior::{BehaviorEngine, BehaviorEvent, BehaviorRule};
 use aegirn_defense::model::{Severity, ThreatEvent};

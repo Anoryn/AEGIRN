@@ -153,7 +153,7 @@ impl WfpEngine {
     pub fn block(&self, request: &WfpBlockRequest) -> Result<WfpFilterInfo, WfpError> {
         request.validate()?;
         use windows::core::GUID;
-        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        
         use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
         use std::os::windows::ffi::OsStrExt;
 

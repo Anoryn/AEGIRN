@@ -128,10 +128,16 @@ impl DefenseState {
                 }
                 Some(hex_key)
             });
-        let intel_public_key_hex = signing_key_hex
-            .as_deref()
-            .and_then(|seed| aegirn_defense::selfprotect::signing_key_from_hex(seed).ok())
-            .map(|key| verifying_key_hex(&key));
+        let env_public_key = std::env::var("AEGIRN_INTEL_PUBLIC_KEY")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let intel_public_key_hex = env_public_key.or_else(|| {
+            signing_key_hex
+                .as_deref()
+                .and_then(|seed| aegirn_defense::selfprotect::signing_key_from_hex(seed).ok())
+                .map(|key| verifying_key_hex(&key))
+        });
 
         // YARA 规则集
         let yara_dir = defense_dir.join("yara");
@@ -483,7 +489,7 @@ impl DefenseState {
             .map_err(|e| e.to_string())
     }
 
-    /// 重新生成完整性清单（覆盖防御数据目录下的配置/规则/密钥文件）。
+    /// 重新生成完整性清单（覆盖防御数据目录下的配置/规则/密钥文件以及服务二进制摘要）。
     pub fn rebuild_integrity_manifest(&self, version: &str) -> Result<IntegrityManifest, String> {
         let mut files = std::collections::BTreeMap::new();
         collect_manifest_files(&self.data_root, &self.defense_dir, &mut files)?;
@@ -494,7 +500,13 @@ impl DefenseState {
         };
         let body = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
         write_atomic(&self.defense_dir.join("integrity.json"), &body)?;
-        let report = verify_manifest(&self.data_root, &manifest);
+        // 记录当前服务二进制摘要，供后续校验服务自身是否被替换。
+        if let Ok(exe) = std::env::current_exe() {
+            if let Ok(sha) = aegirn_defense::identity::sha256_file(&exe) {
+                let _ = write_atomic(&self.defense_dir.join("binary.sha256"), &sha);
+            }
+        }
+        let report = self.verify_with_binary(&manifest);
         *self
             .integrity_manifest
             .write()
@@ -503,14 +515,36 @@ impl DefenseState {
         Ok(manifest)
     }
 
-    /// 重新校验当前完整性清单。
+    fn verify_with_binary(&self, manifest: &IntegrityManifest) -> IntegrityReport {
+        let mut report = verify_manifest(&self.data_root, manifest);
+        if let Ok(expected) = std::fs::read_to_string(self.defense_dir.join("binary.sha256")) {
+            let expected = expected.trim().to_string();
+            if !expected.is_empty() {
+                let actual = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| aegirn_defense::identity::sha256_file(&exe).ok());
+                if actual.as_deref() != Some(expected.as_str()) {
+                    report.issues.push(aegirn_defense::selfprotect::IntegrityIssue {
+                        path: "__service_binary__".to_string(),
+                        kind: if actual.is_some() { "modified" } else { "unreadable" }.to_string(),
+                        expected,
+                        actual,
+                    });
+                    report.ok = false;
+                }
+            }
+        }
+        report
+    }
+
+    /// 重新校验当前完整性清单（含服务二进制）。
     pub fn check_integrity(&self) -> Option<IntegrityReport> {
         let manifest = self
             .integrity_manifest
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()?;
-        let report = verify_manifest(&self.data_root, &manifest);
+        let report = self.verify_with_binary(&manifest);
         *self.last_integrity.write().unwrap_or_else(|p| p.into_inner()) = Some(report.clone());
         Some(report)
     }

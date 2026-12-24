@@ -3,8 +3,8 @@
 //! 所有字段均来自真实文件内容或 Windows 受支持的校验 API，不使用占位值。
 
 use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::Path;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
