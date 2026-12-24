@@ -13,6 +13,16 @@ use crate::database::Database;
 /// 安全事件仓储。批量写入与查询的唯一实现。
 pub struct EventRepository;
 
+#[derive(Debug, FromRow, Serialize)]
+pub struct EventCounts {
+    pub total: i64,
+    pub process: i64,
+    pub file: i64,
+    pub network: i64,
+    pub dns: i64,
+    pub persistence: i64,
+}
+
 #[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventOrder {
@@ -309,6 +319,31 @@ const EVENT_SUMMARY_COLUMN: &str = " CAST(SUBSTRING(CASE event_type \
      END, 1, 160) AS CHAR CHARACTER SET utf8mb4) AS summary";
 
 impl EventRepository {
+    /// 首页活动计数。普通事件使用覆盖索引，持久化仅检查告警行的规则 ID。
+    pub async fn counts(
+        db: &Database,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> AEGIRNResult<EventCounts> {
+        super::monitor_repo::check_window(start, end)?;
+        let crate::dialect::DbInner::Sqlite(pool) = db.inner();
+        sqlx::query_as::<_, EventCounts>(
+            "SELECT
+                (SELECT COUNT(*) FROM security_event WHERE event_time >= ?1 AND event_time < ?2) AS total,
+                (SELECT COUNT(*) FROM security_event WHERE event_type = 'process' AND event_time >= ?1 AND event_time < ?2) AS process,
+                (SELECT COUNT(*) FROM security_event WHERE event_type = 'file' AND event_time >= ?1 AND event_time < ?2) AS file,
+                (SELECT COUNT(*) FROM security_event WHERE event_type = 'network' AND event_time >= ?1 AND event_time < ?2) AS network,
+                (SELECT COUNT(*) FROM security_event WHERE event_type = 'dns' AND event_time >= ?1 AND event_time < ?2) AS dns,
+                (SELECT COUNT(*) FROM security_event WHERE event_type = 'alert' AND event_time >= ?1 AND event_time < ?2
+                    AND json_extract(payload, '$.rule_id') GLOB 'detect.persistence*') AS persistence",
+        )
+        .bind(start)
+        .bind(end)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| AEGIRNError::Database(format!("event counts failed: {error}").into()))
+    }
+
     /// Fetch one event by its full primary key, with a capped payload transfer.
     pub async fn detail(
         db: &Database,
@@ -711,6 +746,29 @@ mod tests {
             event.process_instance_id = Some(process);
             events.push(event);
         }
+        for index in 0..105 {
+            events.push(UnifiedEvent::new(
+                device,
+                EventType::Process,
+                time + chrono::Duration::microseconds(20 + index),
+                "test.process",
+                Severity::Info,
+                serde_json::json!({ "pid": index + 1, "action": "start" }),
+            ));
+        }
+        for (index, rule_id) in ["detect.persistence_startup_folder", "manual.review"]
+            .iter()
+            .enumerate()
+        {
+            events.push(UnifiedEvent::new(
+                device,
+                EventType::Alert,
+                time + chrono::Duration::seconds(index as i64 + 1),
+                "test.alert",
+                Severity::High,
+                serde_json::json!({ "rule_id": rule_id }),
+            ));
+        }
         let expected: Vec<String> = events
             .iter()
             .map(|event| event.event_id.to_string())
@@ -720,6 +778,19 @@ mod tests {
             .write_batch(&db, &events)
             .await
             .expect("write fixtures");
+
+        let counts = EventRepository::counts(
+            &db,
+            time - chrono::Duration::minutes(1),
+            time + chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("event counts");
+        assert_eq!(counts.total, 114);
+        assert_eq!(counts.process, 105, "counts must not stop at the 100-row page limit");
+        assert_eq!(counts.network, 3);
+        assert_eq!(counts.dns, 4);
+        assert_eq!(counts.persistence, 1, "count only persistence alert rules");
 
         let window = |event_type: Option<EventType>| EventWindow {
             start: time - chrono::Duration::minutes(1),

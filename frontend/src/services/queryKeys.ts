@@ -38,6 +38,7 @@ export const queryKeys = {
   events: {
     all: (): QueryKey => ['events'],
     list: (path: string): QueryKey => ['events', 'list', path],
+    counts: (path: string): QueryKey => ['events', 'counts', path],
     detail: (eventId: string, eventTime: string): QueryKey =>
       ['events', 'detail', eventId, eventTime],
     linked: (listPath: string, eventId: string): QueryKey =>

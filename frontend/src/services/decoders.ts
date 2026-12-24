@@ -7,6 +7,7 @@ import type {
   DnsEventPage,
   DnsStatsResponse,
   EventDetail,
+  EventCounts,
   EventPage,
   NetworkEventPage,
   NetworkStatsResponse,
@@ -97,6 +98,25 @@ export function decodeEventPage(value: unknown): EventPage {
   const page = requireObject(value, '事件列表');
   requireArrayField(page, 'items', '事件列表');
   return page as unknown as EventPage;
+}
+
+export function decodeEventCounts(value: unknown): EventCounts {
+  const body = requireObject(value, '事件计数');
+  const count = (key: string) => {
+    const result = body[key];
+    if (typeof result !== 'number' || !Number.isSafeInteger(result) || result < 0) {
+      throw new Error('安全服务返回的事件计数不完整。');
+    }
+    return result;
+  };
+  return {
+    total: count('total'),
+    process: count('process'),
+    file: count('file'),
+    network: count('network'),
+    dns: count('dns'),
+    persistence: count('persistence'),
+  };
 }
 
 export function decodeEventDetail(value: unknown): EventDetail {

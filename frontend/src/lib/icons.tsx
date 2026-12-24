@@ -16,6 +16,7 @@ const PATHS: Record<string, string> = {
   right: 'm9 5 7 7-7 7',
   down: 'm6 9 6 6 6-6',
   arrow: 'M4 12h16m-6-6 6 6-6 6',
+  up: 'M12 20V4M6 10l6-6 6 6',
   x: 'M6 6l12 12M6 18 18 6',
   layers: 'm2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
   data: 'M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0',

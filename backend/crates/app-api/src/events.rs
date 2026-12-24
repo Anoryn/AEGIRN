@@ -362,6 +362,32 @@ pub(crate) async fn list(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CountParams {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+}
+
+pub(crate) async fn counts(
+    State(state): State<AppState>,
+    params: Result<Query<CountParams>, QueryRejection>,
+) -> Result<Json<aegirn_storage::repositories::EventCounts>, ApiFailure> {
+    let Query(CountParams { start, end }) =
+        params.map_err(|_| ApiFailure::invalid("invalid event count query parameters"))?;
+    if !valid_time(start)
+        || !valid_time(end)
+        || start >= end
+        || end - start > TimeDelta::days(7)
+    {
+        return Err(ApiFailure::invalid(
+            "event count window must be increasing, at most seven days, and microsecond-aligned",
+        ));
+    }
+    let counts = event_query(&state, |db| EventRepository::counts(db, start, end)).await?;
+    Ok(Json(counts))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Arc;

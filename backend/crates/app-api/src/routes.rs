@@ -80,7 +80,10 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
         ) => Some(Permission::QuarantineFile),
         // 响应处置：进程终止为最高风险写操作，需 KillProcess。
         ("POST", "/api/v1/response/terminate") => Some(Permission::KillProcess),
-        ("GET", "/api/v1/events" | "/api/v1/events/{event_id}") => Some(Permission::ReadEvents),
+        (
+            "GET",
+            "/api/v1/events" | "/api/v1/events/counts" | "/api/v1/events/{event_id}",
+        ) => Some(Permission::ReadEvents),
         (
             "GET",
             "/api/v1/risk-events"
@@ -111,6 +114,7 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
 pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/v1/events", get(crate::events::list))
+        .route("/api/v1/events/counts", get(crate::events::counts))
         .route(
             "/api/v1/events/{event_id}",
             get(crate::event_detail::detail),
@@ -241,7 +245,7 @@ pub fn build_router(state: AppState) -> Router {
     let protected = protected.merge(llm_routes);
 
     // 开发环境保留 Vite 开发服务器 origin；生产环境仅放行 Tauri 专属 origin，
-    // 阻止本机任意网页（含残留的 1420 端口页面）跨域调用本机管理 API。
+    // 阻止本机任意网页跨域调用本机管理 API。
     // 例外：release 后端 + `tauri dev` UI 的开发组合（dev-desktop.cmd）通过
     // `AEGIRN_DEV_CORS=1` 显式放行 dev origin；生产安装器不写该键，默认不放行。
     #[cfg(debug_assertions)]
@@ -269,8 +273,8 @@ fn build_cors_layer(allow_dev_origins: bool) -> CorsLayer {
     ];
     if allow_dev_origins {
         origins.extend([
-            HeaderValue::from_static("http://localhost:1420"),
-            HeaderValue::from_static("http://127.0.0.1:1420"),
+            HeaderValue::from_static("http://localhost:1422"),
+            HeaderValue::from_static("http://127.0.0.1:1422"),
         ]);
     }
     CorsLayer::new()
@@ -929,7 +933,7 @@ mod tests {
         assert!(!methods.contains(&"PATCH"), "PATCH must not be advertised: {allow_methods}");
     }
 
-    /// `AEGIRN_DEV_CORS=1`：release 后端 + `tauri dev` UI（localhost:1420）的
+    /// `AEGIRN_DEV_CORS=1`：release 后端 + `tauri dev` UI（127.0.0.1:1422）的
     /// 开发组合必须放行预检；该键未设置时 dev origin 不得放行。
     #[tokio::test]
     async fn cors_preflight_follows_dev_cors_env_flag() {
@@ -950,7 +954,7 @@ mod tests {
                 .headers()
                 .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
         };
-        assert!(allowed("http://localhost:1420").await);
+        assert!(allowed("http://127.0.0.1:1422").await);
         std::env::remove_var("AEGIRN_DEV_CORS");
         // 未设置时：debug 测试构建仍含 dev origin（编译期允许）；此处只断言
         // tauri origin 恒在，避免与 cfg 分支耦合。

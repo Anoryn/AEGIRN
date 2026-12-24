@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Update } from '@tauri-apps/plugin-updater';
-import { Btn, kv } from '../shell/ui';
+import { Icon } from '../../lib/icons';
+import { AegirnModal, Btn, kv } from '../shell/ui';
 
 interface UpdateInfo {
   currentVersion: string;
@@ -34,6 +35,7 @@ function errorText(error: unknown): string {
  * 浏览器预览或 IPC 异常时仅展示提示，不阻断主流程。
  */
 export default function UpdateChecker({ currentVersion }: { currentVersion?: string | null }) {
+  const [open, setOpen] = useState(false);
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -111,42 +113,43 @@ export default function UpdateChecker({ currentVersion }: { currentVersion?: str
   }
 
   return (
-    <section className="update-checker" aria-label="软件更新">
-      <h3 style={{ margin: '0 0 6px' }}>软件更新</h3>
-      {info ? (
-        <>
-          {kv('当前版本', info.currentVersion)}
-          {kv('最新版本', info.version)}
-          {info.notes && (
-            <p style={{ margin: '8px 0 0', fontSize: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-              发布说明：{info.notes}
+    <>
+      <button
+        type="button"
+        className="icon"
+        title="检查更新"
+        aria-label="检查更新"
+        aria-haspopup="dialog"
+        onClick={() => {
+          setOpen(true);
+          if (!pendingRef.current) void handleCheck();
+        }}
+      >
+        <Icon name="up" size={18} />
+      </button>
+      {open && (
+        <AegirnModal title="软件更新" onClose={() => setOpen(false)}>
+          {(info?.currentVersion || currentVersion) && kv('当前版本', info?.currentVersion || currentVersion)}
+          {info && kv('最新版本', info.version)}
+          {info?.notes && <p className="update-notes">发布说明：{info.notes}</p>}
+          {feedback && (
+            <p role={feedback.tone === 'ok' ? 'status' : 'alert'} style={{ color: TONE_COLOR[feedback.tone] }}>
+              {feedback.text}
             </p>
           )}
-        </>
-      ) : (
-        currentVersion && kv('当前版本', currentVersion)
+          <div className="actions">
+            {info ? (
+              <Btn variant="lime" icon="down" disabled={installing} onClick={() => void handleInstall()}>
+                {installing ? '正在下载并安装更新…' : '立即更新'}
+              </Btn>
+            ) : (
+              <Btn icon="up" disabled={checking} onClick={() => void handleCheck()}>
+                {checking ? '正在检查更新…' : '检查更新'}
+              </Btn>
+            )}
+          </div>
+        </AegirnModal>
       )}
-      <div className="actions" style={{ marginTop: 12, alignItems: 'center' }}>
-        {info ? (
-          <Btn variant="lime" icon="down" disabled={installing || checking} onClick={() => void handleInstall()}>
-            {installing ? '正在下载并安装更新' : '立即更新'}
-          </Btn>
-        ) : (
-          <Btn variant="lime" icon="arrow" disabled={checking || installing} onClick={() => void handleCheck()}>
-            {checking ? '正在检查更新…' : '检查更新'}
-          </Btn>
-        )}
-      </div>
-      {feedback && (
-        <p
-          role={feedback.tone === 'ok' ? 'status' : 'alert'}
-         
-          data-tone={feedback.tone}
-          style={{ margin: '8px 0 0', fontSize: 12, color: TONE_COLOR[feedback.tone], overflowWrap: 'anywhere' }}
-        >
-          {feedback.text}
-        </p>
-      )}
-    </section>
+    </>
   );
 }

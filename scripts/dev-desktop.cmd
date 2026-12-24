@@ -114,7 +114,7 @@ if not defined DESKTOP_TOKEN (
 >> "%SERVICE_ENV_FILE%" echo AEGIRN_DATA_DIR=%DATA_ROOT%
 >> "%SERVICE_ENV_FILE%" echo AEGIRN_API_TOKEN=%TOKEN%
 >> "%SERVICE_ENV_FILE%" echo AEGIRN_DESKTOP_TOKEN=%DESKTOP_TOKEN%
-REM Dev combination: release backend + `tauri dev` UI on http://localhost:1420.
+REM Dev combination: release backend + `tauri dev` UI on http://127.0.0.1:1422.
 REM The backend only honors this when it opts in at startup (service_env allowlist).
 >> "%SERVICE_ENV_FILE%" echo AEGIRN_DEV_CORS=1
 REM Public non-sensitive config (no secrets) for normal users.

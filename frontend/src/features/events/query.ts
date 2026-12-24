@@ -33,6 +33,12 @@ export function buildEventQuery(input: EventQueryInput): string {
   return `/api/v1/events?${params.toString()}`;
 }
 
+/** 构造首页真实事件总数查询。 */
+export function buildEventCountsQuery(input: { start: string; end: string }): string {
+  const params = new URLSearchParams({ start: input.start, end: input.end });
+  return `/api/v1/events/counts?${params.toString()}`;
+}
+
 /** 详情必须携带事件时间：主键为 (event_id, event_time)。 */
 export function eventDetailPath(event: { event_id: string; event_time: string }): string {
   return `/api/v1/events/${encodeURIComponent(event.event_id)}?event_time=${encodeURIComponent(event.event_time)}`;

@@ -1,4 +1,7 @@
-const API_BASE = import.meta.env.VITE_AEGIRN_API_BASE ?? 'http://127.0.0.1:8787';
+const API_BASE = import.meta.env.VITE_AEGIRN_API_BASE
+  ?? (import.meta.env.DEV && typeof window !== 'undefined'
+    ? window.location.origin
+    : 'http://127.0.0.1:8787');
 
 // ---- 全局请求并发闸门 ----
 // Dashboard 等页面挂载多张卡片时会同时发出大量 fetch，造成瞬时惊群。

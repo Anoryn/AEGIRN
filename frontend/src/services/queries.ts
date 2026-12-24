@@ -5,6 +5,7 @@ import {
   decodeDnsEventPage,
   decodeDnsStats,
   decodeEventDetail,
+  decodeEventCounts,
   decodeEventPage,
   decodeHealth,
   decodeNetworkEventPage,
@@ -171,6 +172,10 @@ export function useEventListQuery(
     enabled,
     keepPrevious: true,
   });
+}
+
+export function useEventCountsQuery(path: string) {
+  return useApiQuery(queryKeys.events.counts(path), path, decodeEventCounts);
 }
 
 export function useEventDetailQuery(

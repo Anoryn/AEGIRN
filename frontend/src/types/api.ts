@@ -212,6 +212,15 @@ export interface EventPage {
   next_cursor: string | null;
 }
 
+export interface EventCounts {
+  total: number;
+  process: number;
+  file: number;
+  network: number;
+  dns: number;
+  persistence: number;
+}
+
 export interface EventDetail extends EventSummary {
   processing_status: string;
   payload_status: string;

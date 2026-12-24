@@ -1,14 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import dayjs from 'dayjs';
-import { useApiQuery, useHealthQuery, useNetworkStatsQuery, useDnsStatsQuery, useRiskEventListQuery } from '../../services/queries';
+import { useApiQuery, useHealthQuery, useEventCountsQuery, useRiskEventListQuery } from '../../services/queries';
 import { decodeEventPage } from '../../services/decoders';
-import { buildEventQuery } from '../events/query';
-import { buildNetworkStatsQuery } from '../network/query';
-import { buildDnsStatsQuery } from '../dns/query';
+import { buildEventCountsQuery, buildEventQuery } from '../events/query';
 import { buildRiskEventQuery } from '../detection/query';
 import { reviewId } from '../detection/review';
 import type { Reviews } from '../detection/review';
-import type { EventPage, RiskEventSummary, SystemStatusResponse } from '../../types/api';
+import type { RiskEventSummary, SystemStatusResponse } from '../../types/api';
 import { CHIP_SVG, useFiberScene } from '../dashboard/DeviceScene';
 import { Icon } from '../../lib/icons';
 import { Btn } from './ui';
@@ -16,6 +14,7 @@ import { Btn } from './ui';
 const EVENT_SAMPLE = 100;
 const PERIOD_HOURS = [1, 6, 24];
 const PERIOD_LABEL = ['最近 1 小时', '最近 6 小时', '最近 24 小时'];
+const countFormat = new Intl.NumberFormat('zh-CN');
 /** 通道与原型 ch[] 一致：颜色即视觉编码。 */
 const CHANNELS = [
   { key: 'process', icon: 'cpu', label: '进程', color: '#c1fa71' },
@@ -23,7 +22,7 @@ const CHANNELS = [
   { key: 'network', icon: 'net', label: '网络', color: '#5ee5c9' },
   { key: 'dns', icon: 'dns', label: 'DNS', color: '#b4a1ff' },
   { key: 'persistence', icon: 'layers', label: '持久化', color: '#ffa77f' },
-];
+] as const;
 
 function decodeSystemStatus(value: unknown): SystemStatusResponse {
   return value as SystemStatusResponse;
@@ -59,9 +58,8 @@ function formatUptime(seconds: number | null | undefined): string | null {
   return `${Math.max(1, Math.floor(seconds / 60))} 分钟`;
 }
 
-export default function HomePage({ reviews, pendingCount, onGo, onOpenAlert, onOpenMachine }: {
+export default function HomePage({ reviews, onGo, onOpenAlert, onOpenMachine }: {
   reviews: Reviews;
-  pendingCount: number;
   onGo: (view: number) => void;
   onOpenAlert: (event: RiskEventSummary) => void;
   onOpenMachine: () => void;
@@ -80,27 +78,30 @@ export default function HomePage({ reviews, pendingCount, onGo, onOpenAlert, onO
 
   const healthQuery = useHealthQuery(paused ? false : 60_000);
   const statusQuery = useApiQuery(['system', 'status'], '/api/v1/system/status', decodeSystemStatus, { refetchInterval: paused ? false : 60_000 });
-  const riskQuery = useRiskEventListQuery(buildRiskEventQuery({ limit: EVENT_SAMPLE }), paused ? false : 60_000);
-  const procQuery = useApiQuery(
-    ['home', 'events', 'process', start.toISOString(), anchor.toISOString()],
-    buildEventQuery({ start, end: anchor, eventType: 'process', order: 'desc', pageSize: EVENT_SAMPLE }),
-    decodeEventPage,
-    { refetchInterval: paused ? false : 60_000 },
+  const from = start.toISOString();
+  const to = anchor.toISOString();
+  const riskQuery = useRiskEventListQuery(
+    buildRiskEventQuery({ from, to, limit: EVENT_SAMPLE }),
+    false,
+    false,
   );
-  const fileQuery = useApiQuery(
-    ['home', 'events', 'file', start.toISOString(), anchor.toISOString()],
-    buildEventQuery({ start, end: anchor, eventType: 'file', order: 'desc', pageSize: EVENT_SAMPLE }),
-    decodeEventPage,
-    { refetchInterval: paused ? false : 60_000 },
-  );
-  const netQuery = useNetworkStatsQuery(buildNetworkStatsQuery({ from: start.toISOString(), to: anchor.toISOString() }), paused ? false : 60_000);
-  const dnsQuery = useDnsStatsQuery(buildDnsStatsQuery({ from: start.toISOString(), to: anchor.toISOString() }), paused ? false : 60_000);
+  const countsQuery = useEventCountsQuery(buildEventCountsQuery({ start: from, end: to }));
   const eventsQuery = useApiQuery(
     ['home', 'events', 'all', start.toISOString(), anchor.toISOString()],
     buildEventQuery({ start, end: anchor, order: 'desc', pageSize: EVENT_SAMPLE }),
     decodeEventPage,
-    { refetchInterval: paused ? false : 60_000 },
   );
+
+  useEffect(() => {
+    if (paused) return;
+    const timer = window.setInterval(() => setAnchor(dayjs()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [paused]);
+
+  const displayCount = (count: number | undefined) => {
+    if (count !== undefined) return countFormat.format(count);
+    return countsQuery.error ? '不可用' : '—';
+  };
 
   const osLabel = useWindowsLabel();
   const health = healthQuery.data ?? null;
@@ -108,30 +109,15 @@ export default function HomePage({ reviews, pendingCount, onGo, onOpenAlert, onO
   const uptime = formatUptime(statusQuery.data?.uptime_seconds);
 
   const riskItems = riskQuery.data?.items ?? [];
-  const riskInWindow = riskItems.filter((e) => dayjs(e.detected_at).valueOf() >= start.valueOf());
-  const pendingFlags = riskInWindow
+  const pendingFlags = riskItems
     .filter((e) => !reviews[reviewId(e)])
     .map((e) => {
       const span = anchor.diff(start, 'millisecond') || 1;
-      const fraction = Math.min(1, Math.max(0, dayjs(e.detected_at).diff(start, 'millisecond') / span));
-      return { event: e, fraction, label: `${dayjs(e.detected_at).format('HH:mm:ss')} ${e.reason || ''}` };
+      const time = dayjs(e.event_time ?? e.detected_at);
+      const fraction = Math.min(1, Math.max(0, time.diff(start, 'millisecond') / span));
+      return { event: e, fraction, label: `${time.format('HH:mm:ss')} ${e.reason || ''}` };
     })
     .sort((a, b) => a.fraction - b.fraction);
-
-  // 持久化通道：真实风险事件（detect.persistence*）计数。
-  const persistenceCount = riskInWindow.filter((e) => e.rule_id.startsWith('detect.persistence')).length;
-  const sampled = (page: EventPage | null | undefined, failure: unknown): string => {
-    if (failure) return '不可用';
-    if (!page) return '—';
-    return page.items.length === 0 ? '0' : page.next_cursor ? `${page.items.length}+` : String(page.items.length);
-  };
-  const counts: string[] = [
-    sampled(procQuery.data, procQuery.error),
-    sampled(fileQuery.data, fileQuery.error),
-    netQuery.error ? '不可用' : netQuery.data ? String(netQuery.data.total) : '—',
-    dnsQuery.error ? '不可用' : dnsQuery.data ? String(dnsQuery.data.total) : '—',
-    riskQuery.error ? '不可用' : String(persistenceCount),
-  ];
 
   // 回放密度：真实事件按 48 桶聚合；绘制沿用原型 5px 柱 + 琥珀旗标相邻柱。
   const buckets = useMemo(() => {
@@ -191,7 +177,7 @@ export default function HomePage({ reviews, pendingCount, onGo, onOpenAlert, onO
     const bucket = buckets[index];
     const minutes = PERIOD_HOURS[period] * 60 * (1 - p);
     const at = anchor.subtract(minutes, 'minute').format('HH:mm');
-    setTip({ left: Math.min(box.width - 69, Math.max(70, p * box.width)), text: `${at} · ${bucket.count} 事件` });
+    setTip({ left: Math.min(box.width - 69, Math.max(70, p * box.width)), text: `${at} · ${bucket.count} 条采样` });
   }
 
   function onWaveClick(e: React.MouseEvent) {
@@ -204,8 +190,7 @@ export default function HomePage({ reviews, pendingCount, onGo, onOpenAlert, onO
     setAnchor(dayjs());
   };
 
-  const totalCount = buckets.reduce((sum, b) => sum + b.count, 0);
-  const sampledNote = eventsQuery.data?.next_cursor ? `（接口无总数，显示最近 ${EVENT_SAMPLE} 条采样）` : '（接口无总数，显示窗口采样）';
+  const sampledCount = buckets.reduce((sum, b) => sum + b.count, 0);
 
   return (
     <div className="home">
@@ -225,16 +210,16 @@ export default function HomePage({ reviews, pendingCount, onGo, onOpenAlert, onO
             <button
               type="button"
               onClick={() => onGo(2)}
-              title={`接口未提供事件总数；${sampledNote}`}
+              title={`查看活动追踪 · ${PERIOD_LABEL[period]}`}
             >
-              本窗口已记录 <b>{totalCount}</b> 个事件 <Icon name="right" size={14} />
+              本窗口事件 <b>{displayCount(countsQuery.data?.total)}</b> <Icon name="right" size={14} />
             </button>
           </div>
         </section>
         <div className="row">
           <Btn icon="tune" onClick={onOpenMachine}>防护设置</Btn>
           <Btn icon="bell" variant="lime" onClick={() => onGo(1)}>
-            {pendingCount ? <>待确认提醒 <span className="smCount">{pendingCount}</span></> : '查看安全提醒'}
+            {pendingFlags.length > 0 ? '待确认提醒' : '查看安全提醒'}
           </Btn>
         </div>
       </div>
@@ -265,7 +250,7 @@ export default function HomePage({ reviews, pendingCount, onGo, onOpenAlert, onO
                 <Icon name={channel.icon} size={26} />
               </span>
               <span className="name">{channel.label}</span>
-              <span className="num">{counts[i]}</span>
+              <span className="num">{displayCount(countsQuery.data?.[channel.key])}</span>
               <Icon name="right" size={17} />
             </button>
           ))}
@@ -276,10 +261,6 @@ export default function HomePage({ reviews, pendingCount, onGo, onOpenAlert, onO
           <div className="row">
             <h3>活动回放</h3>
             <span className="realtime flex">{paused ? '已暂停' : <span className="dot" />}{paused ? '' : '实时'}</span>
-            <span className="sep" />
-            <button type="button" className="mut flex" onClick={() => onGo(1)}>
-              <span className="amber">◆</span> {pendingCount} 条待确认
-            </button>
           </div>
           <div className="row">
             <Btn
@@ -302,7 +283,7 @@ export default function HomePage({ reviews, pendingCount, onGo, onOpenAlert, onO
             onMouseLeave={() => setTip(null)}
             onClick={onWaveClick}
             role="img"
-            aria-label={`活动回放：${PERIOD_LABEL[period]}，共 ${totalCount} 条事件采样，${pendingFlags.length} 条待确认告警标记。`}
+            aria-label={`活动回放：${PERIOD_LABEL[period]}，${displayCount(countsQuery.data?.total)} 条真实事件，绘制 ${sampledCount} 条采样，显示 ${pendingFlags.length} 个待确认告警标记。`}
             tabIndex={0}
             onKeyDown={(e) => { if (e.key === 'Enter' && pendingFlags[0]) onOpenAlert(pendingFlags[0].event); }}
           >

@@ -19,8 +19,8 @@ pub use correlation_repo::{
     MAX_REFERENCED_IDS,
 };
 pub use event_repo::{
-    EventDetailRow, EventOrder, EventRepository, EventSummary, EventWindow, FileEventFilter,
-    NetworkEventFilter, NetworkFilterKind,
+    EventCounts, EventDetailRow, EventOrder, EventRepository, EventSummary, EventWindow,
+    FileEventFilter, NetworkEventFilter, NetworkFilterKind,
 };
 pub use ingest_stat_repo::{IngestStat, IngestStatRepository};
 #[allow(clippy::module_inception)]
