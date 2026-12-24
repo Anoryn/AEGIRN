@@ -4,18 +4,17 @@ import type { ReviewPreferences } from '../features/detection/Alerts';
 import HomePage from '../features/shell/HomePage';
 import WorkPage from '../features/shell/WorkPage';
 import LibraryPage from '../features/shell/LibraryPage';
-import { AegirnModal, Btn, NoticeBar, kv, useNotice } from '../features/shell/ui';
+import { NoticeBar, useNotice } from '../features/shell/ui';
 import { BrandMark, Icon } from '../lib/icons';
 import { WindowControls } from './shell/WindowControls';
 import ThreatBoardPage from '../features/threatboard/ThreatBoardPage';
 import SmartSecurity from '../features/smart/SmartSecurity';
-import type { CapacityMetrics, RiskEventSummary } from '../types/api';
+import type { RiskEventSummary } from '../types/api';
 import { decodeTheme, ProductTheme, useLocalPreference } from './presentation';
 import { useHealthQuery, useMonitoringMetricsQuery } from '../services/queries';
 import BackendStatusPopup from '../features/diagnostics/BackendStatusAlert';
-import ServiceHealthChecks from '../features/diagnostics/ServiceHealthChecks';
 import UpdateChecker from '../features/updates/UpdateChecker';
-import ProtectModal from '../features/settings/ProtectModal';
+import SettingsPopup, { type SettingsTab } from '../features/settings/SettingsPopup';
 import { useRuntimeStore } from '../store/runtimeStore';
 import { formatBytes, formatPercent, formatRate } from '../lib/format';
 
@@ -31,33 +30,8 @@ const NAV = [
   { key: 4, label: '信任', icon: 'trust' },
 ] as const;
 
-const CAPACITY_STATE_LABEL: Record<CapacityMetrics['state'], string> = {
-  normal: '正常',
-  warning: '预警',
-  protect: '保护中',
-  recovery: '恢复中',
-};
-
 type View = 0 | 1 | 2 | 3 | 4 | 5 | 6;
-type ModalKind = null | 'settings' | 'protect' | 'health' | 'storage' | 'privacy' | 'diagnostics';
-
-function useWindowsVersion(): string | null {
-  const [label, setLabel] = useState<string | null>(null);
-  useEffect(() => {
-    const uad = (navigator as unknown as {
-      userAgentData?: { getHighEntropyValues: (keys: string[]) => Promise<{ platformVersion?: string }> };
-    }).userAgentData;
-    if (uad?.getHighEntropyValues) {
-      uad.getHighEntropyValues(['platformVersion'])
-        .then((v) => {
-          const major = Number((v.platformVersion ?? '0').split('.')[0]);
-          setLabel(`Windows ${major >= 13 ? 11 : 10}`);
-        })
-        .catch(() => setLabel(null));
-    }
-  }, []);
-  return label;
-}
+type ModalKind = null | 'settings' | 'diagnostics';
 
 export default function App() {
   const [view, setView] = useState<View>(0);
@@ -65,6 +39,7 @@ export default function App() {
   const [focus, setFocus] = useState<string | null>(null);
   const [searchFocusTick, setSearchFocusTick] = useState(0);
   const [modal, setModal] = useState<ModalKind>(null);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('protect');
   const [advanced, setAdvanced] = useState(false);
   const [advancedTarget, setAdvancedTarget] = useState<{ entity: 'alert'; entityId: string } | null>(null);
   const appearance = useLocalPreference('aegirn.appearance', 'dark', decodeTheme);
@@ -80,7 +55,6 @@ export default function App() {
 
   const health = useHealthQuery(60_000);
   const metrics = useMonitoringMetricsQuery(10_000);
-  const osVersion = useWindowsVersion();
 
   useEffect(() => {
     if (health.data) {
@@ -109,9 +83,18 @@ export default function App() {
     lastOnline.current = online;
   }, [online, diagnosticsDismissed]);
 
+  function openSettings(tab: SettingsTab = 'protect') {
+    setSettingsTab(tab);
+    setModal('settings');
+  }
+
   function openServiceModal() {
     setDiagnosticsDismissed(false);
-    setModal(online === false ? 'diagnostics' : 'health');
+    if (online === false) {
+      setModal('diagnostics');
+    } else {
+      openSettings('health');
+    }
   }
 
   function go(next: View, nextKind = -1) {
@@ -231,7 +214,7 @@ export default function App() {
           </nav>
           <div className="controls">
             <UpdateChecker currentVersion={healthData?.version?.version ?? null} />
-            <button type="button" className="icon" title="设置" aria-label="设置" onClick={() => setModal('settings')}>
+            <button type="button" className="icon" title="设置" aria-label="设置" onClick={() => openSettings('protect')}>
               <Icon name="gear" size={18} />
             </button>
             <span className="sep" />
@@ -276,13 +259,13 @@ export default function App() {
               {capacityText ? ` · 容量 ${capacityText}` : ''}
             </span>
             <span className="sep extra" />
-            <button type="button" className="extra" onClick={() => setModal('storage')} title="查看本地存储">
+            <button type="button" className="extra" onClick={() => openSettings('storage')} title="查看本地存储">
               <Icon name="data" size={13} />
               SQLite
             </button>
           </div>
           <div className="footpart">
-            <button type="button" onClick={() => setModal('privacy')} title="查看隐私与数据说明">
+            <button type="button" onClick={() => openSettings('privacy')} title="查看隐私与数据说明">
               <Icon name="lock" size={13} />仅本机存储
             </button>
             <span className="sep" />
@@ -292,59 +275,15 @@ export default function App() {
       </div>
 
       {modal === 'settings' && (
-        <AegirnModal title="设置" onClose={() => setModal(null)}>
-          <div className="settings-menu">
-            <button type="button" className="menuBtn" onClick={() => setModal('protect')}>
-              <Icon name="tune" size={20} color="#c1fa71" />
-              <span className="grow">防护策略<small>检测与采集防护开关</small></span>
-              <Icon name="right" size={16} color="#939aa4" />
-            </button>
-            <button type="button" className="menuBtn" onClick={openServiceModal}>
-              <Icon name="pc" size={20} color="#c1fa71" />
-              <span className="grow">服务与诊断<small>AegirnService · {serviceLabel}</small></span>
-              <Icon name="right" size={16} color="#939aa4" />
-            </button>
-            <button type="button" className="menuBtn" onClick={() => setModal('storage')}>
-              <Icon name="data" size={20} color="#c1fa71" />
-              <span className="grow">本地存储<small>SQLite · 本机数据</small></span>
-              <Icon name="right" size={16} color="#939aa4" />
-            </button>
-            <button type="button" className="menuBtn" onClick={() => setModal('privacy')}>
-              <Icon name="lock" size={20} color="#c1fa71" />
-              <span className="grow">隐私与数据<small>数据留在这台设备上</small></span>
-              <Icon name="right" size={16} color="#939aa4" />
-            </button>
-            <button type="button" className="menuBtn" onClick={() => { setModal(null); go(5); }}>
-              <Icon name="spark" size={20} color="#c1fa71" />
-              <span className="grow">态势大屏<small>行为关联图谱与高危时间线（保留功能）</small></span>
-              <Icon name="right" size={16} color="#939aa4" />
-            </button>
-            <button type="button" className="menuBtn" onClick={() => { setModal(null); go(6); }}>
-              <Icon name="spark" size={20} color="#c1fa71" />
-              <span className="grow">智能安全<small>本机个人画像与分析历史（保留功能）</small></span>
-              <Icon name="right" size={16} color="#939aa4" />
-            </button>
-          </div>
-        </AegirnModal>
-      )}
-
-      {modal === 'protect' && <ProtectModal onClose={() => setModal('settings')} />}
-
-      {modal === 'health' && (
-        <AegirnModal title="服务与诊断" onClose={() => setModal(null)}>
-          <p>{osVersion ?? 'Windows'}　·　主机名：接口未提供</p>
-          {kv('AegirnService', serviceLabel)}
-          {kv('运行身份', '服务 SYSTEM · 界面普通用户')}
-          {kv('ETW 采集', healthData ? `${(healthData.modules ?? []).filter((m) => m.status === 'healthy').length} / ${(healthData.modules ?? []).length} 模块在线` : '不可用')}
-          {kv('事件管道', healthData?.pipeline ? healthData.pipeline.status : '不可用')}
-          {kv('本地 API', '127.0.0.1:8787 · 令牌鉴权')}
-          {kv('资源占用', 'CPU / 内存：接口未提供')}
-          <p>缺少的接口：主机名与进程资源占用查询。</p>
-          <ServiceHealthChecks />
-          <div className="actions">
-            <Btn variant="lime" icon="check" onClick={() => setModal(null)}>完成</Btn>
-          </div>
-        </AegirnModal>
+        <SettingsPopup
+          initialTab={settingsTab}
+          serviceLabel={serviceLabel}
+          onClose={() => setModal(null)}
+          onOpenView={(v) => {
+            setModal(null);
+            go(v);
+          }}
+        />
       )}
 
       {modal === 'diagnostics' && (
@@ -354,35 +293,6 @@ export default function App() {
             setModal(null);
           }}
         />
-      )}
-
-      {modal === 'storage' && (
-        <AegirnModal title="本地存储" onClose={() => setModal(null)}>
-          {kv('SQLite 默认路径', '<data_root>\\var\\aegirn.db')}
-          {kv('容量上限 / 已用', capacityText ?? '容量数据不可用（监控快照未提供）')}
-          {kv('容量状态', capacity
-            ? `${CAPACITY_STATE_LABEL[capacity.state] ?? capacity.state}${capacity.protecting ? ' · 保护中' : ''}`
-            : '不可用')}
-          <div className="actions">
-            <Btn variant="lime" icon="check" onClick={() => setModal(null)}>完成</Btn>
-          </div>
-        </AegirnModal>
-      )}
-
-      {modal === 'privacy' && (
-        <AegirnModal title="隐私与数据" onClose={() => setModal(null)}>
-          <p>
-            采集（ETW）、规则检测、行为关联与证据存储均在本机 AegirnService 与本地数据库中完成；
-            界面通过 127.0.0.1 本机 API（令牌鉴权）读取数据，不连接云端服务。
-          </p>
-          <p>
-            外观、提醒阅览状态等偏好保存在本应用 WebView 的本地存储中。
-            服务与诊断日志仅写入本机日志目录。隔离文件的恢复与删除由服务端执行并校验 SHA-256。
-          </p>
-          <div className="actions">
-            <Btn variant="lime" icon="check" onClick={() => setModal(null)}>完成</Btn>
-          </div>
-        </AegirnModal>
       )}
 
       <NoticeBar />
