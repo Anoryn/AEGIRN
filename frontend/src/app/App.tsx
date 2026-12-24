@@ -9,6 +9,7 @@ import { BrandMark, Icon } from '../lib/icons';
 import { WindowControls } from './shell/WindowControls';
 import ThreatBoardPage from '../features/threatboard/ThreatBoardPage';
 import SmartSecurity from '../features/smart/SmartSecurity';
+import SecurityConsole from '../features/security/SecurityConsole';
 import type { RiskEventSummary } from '../types/api';
 import { decodeTheme, ProductTheme, useLocalPreference } from './presentation';
 import { useHealthQuery, useMonitoringMetricsQuery } from '../services/queries';
@@ -28,9 +29,10 @@ const NAV = [
   { key: 2, label: '活动追踪', icon: 'pulse' },
   { key: 3, label: '隔离区', icon: 'vault' },
   { key: 4, label: '信任', icon: 'trust' },
+  { key: 7, label: '安全控制台', icon: 'shield' },
 ] as const;
 
-type View = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+type View = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
 type ModalKind = null | 'settings' | 'diagnostics';
 
 export default function App() {
@@ -247,6 +249,7 @@ export default function App() {
           {(view === 3 || view === 4) && <LibraryPage view={view as 3 | 4} />}
           {view === 5 && <ThreatBoardPage />}
           {view === 6 && <SmartSecurity openAlerts={() => go(1)} />}
+          {view === 7 && <SecurityConsole />}
         </main>
         <footer>
           <div className="footpart">

@@ -1,0 +1,46 @@
+/* AEGIRN V2 安全控制台样式：沿用全局主题变量，不引入新的设计体系。 */
+
+.sec-console{height:100%;overflow:auto;padding:18px 24px 28px;color:var(--text)}
+.sec-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:12px}
+.sec-head h2{font-size:20px;letter-spacing:.2px}
+.sec-head p{font-size:12px;color:var(--mut);margin-top:4px}
+.sec-tabs{display:flex;flex-wrap:wrap;gap:6px;padding:8px;background:var(--surface);border:1px solid var(--line);border-radius:12px;margin-bottom:14px}
+.sec-tabs button{height:30px;padding:0 11px;border-radius:7px;font-size:12px;color:#b8bcc5;border:1px solid transparent}
+.sec-tabs button:hover{color:#fff;background:#ffffff0b}
+.sec-tabs button.on{background:var(--accent-soft);color:var(--hi);border-color:#c1fa7140}
+.sec-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin-bottom:12px}
+.sec-card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 14px;min-width:0}
+.sec-card h3{font-size:13px;color:#dfe2e8;margin-bottom:8px;display:flex;align-items:center;gap:8px}
+.sec-card .kv{display:flex;justify-content:space-between;gap:8px;font-size:12px;padding:3px 0;border-bottom:1px dashed #ffffff0a}
+.sec-card .kv:last-child{border-bottom:0}
+.sec-card .kv span:first-child{color:var(--mut)}
+.sec-card .kv span:last-child{font-family:var(--mono);font-size:11.5px;text-align:right;word-break:break-all}
+.sec-big{font:600 24px/1.1 var(--mono);color:var(--hi)}
+.sec-ok{color:var(--success)}.sec-warn{color:var(--warning)}.sec-bad{color:var(--danger)}.sec-mut{color:var(--mut)}
+.sec-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:20px;font-size:11px;border:1px solid var(--line-strong);color:var(--mut);white-space:nowrap}
+.sec-badge.ok{color:var(--success);border-color:#9be26b55;background:#9be26b12}
+.sec-badge.warn{color:var(--warning);border-color:#ffc17055;background:#ffc17012}
+.sec-badge.bad{color:var(--danger);border-color:#ff8a8a55;background:#ff8a8a12}
+.sec-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.sec-bar input,.sec-bar select,.sec-bar textarea{background:var(--surface-soft);border:1px solid var(--line-strong);border-radius:7px;padding:6px 9px;font-size:12px;color:var(--text);min-width:0}
+.sec-bar input{min-width:180px}.sec-bar input.wide{min-width:320px;flex:1}
+.sec-bar textarea{width:100%;min-height:90px;font-family:var(--mono);font-size:11.5px}
+.sec-btn{height:30px;padding:0 12px;border-radius:7px;border:1px solid var(--line-strong)!important;background:#ffffff0b!important;font-size:12px;color:#e8eaf0!important;display:inline-flex;align-items:center;gap:6px}
+.sec-btn:hover{background:#ffffff18!important}
+.sec-btn.primary{background:var(--accent-soft)!important;color:var(--hi)!important;border-color:#c1fa7155!important}
+.sec-btn.danger{color:var(--danger)!important;border-color:#ff8a8a55!important}
+.sec-btn:disabled{opacity:.45;cursor:not-allowed}
+.sec-table-wrap{overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+.sec-table{width:100%;border-collapse:collapse;font-size:12px}
+.sec-table th{position:sticky;top:0;background:#1c1f25;color:var(--mut);text-align:left;font-weight:600;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap;z-index:1}
+.sec-table td{padding:7px 10px;border-bottom:1px solid #ffffff0a;vertical-align:top;max-width:420px;word-break:break-word}
+.sec-table tr:last-child td{border-bottom:0}
+.sec-table .mono{font-family:var(--mono);font-size:11px}
+.sec-error{background:#2a1618;border:1px solid #ff8a8a4d;color:#ffb3b3;border-radius:9px;padding:9px 11px;font-size:12px;margin-bottom:10px;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow:auto}
+.sec-note{font-size:11.5px;color:var(--mut);line-height:1.6;margin:6px 0}
+.sec-pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:8px;font-size:12px;color:var(--mut)}
+.sec-split{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media(max-width:900px){.sec-split{grid-template-columns:1fr}}
+.sec-pre{background:var(--surface-soft);border:1px solid var(--line);border-radius:8px;padding:9px;font:11px/1.55 var(--mono);white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto;color:#cfd3db}
+.sec-list{margin:0;padding-left:16px;font-size:12px;line-height:1.7;color:#c8ccd4}
+.sec-tag{display:inline-block;padding:1px 6px;margin:1px 3px 1px 0;border-radius:5px;background:#ffffff0f;font-size:10.5px;color:#c0c5cf}

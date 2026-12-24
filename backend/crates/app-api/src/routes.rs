@@ -171,6 +171,22 @@ pub fn required_permission(method: &Method, path: &str) -> Option<Permission> {
             Some(Permission::ModifyNetworkAccess)
         }
         ("GET", "/api/v1/protection/status") => Some(Permission::ReadHealth),
+        ("GET", "/api/v1/audit/logs") => Some(Permission::ReadHealth),
+        // ---- P2 系统工具 ----
+        (
+            "GET",
+            "/api/v1/tools/startup"
+            | "/api/v1/tools/services"
+            | "/api/v1/tools/scheduled-tasks"
+            | "/api/v1/tools/software"
+            | "/api/v1/tools/disk"
+            | "/api/v1/tools/windows-update"
+            | "/api/v1/tools/firewall-rules"
+            | "/api/v1/tools/privacy-permissions"
+            | "/api/v1/tools/browser-extensions"
+            | "/api/v1/tools/junk-scan",
+        ) => Some(Permission::ReadHealth),
+        ("POST", "/api/v1/tools/junk-clean") => Some(Permission::DeleteData),
         _ => None,
     }
 }
@@ -320,6 +336,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/network/wfp/filters", get(crate::security_response::wfp_filters))
         .route("/api/v1/network/wfp/block", post(crate::security_response::wfp_block))
         .route("/api/v1/network/wfp/unblock", post(crate::security_response::wfp_unblock))
+        // ---- P2 系统工具 ----
+        .route("/api/v1/tools/startup", get(crate::security_tools::tools_startup))
+        .route("/api/v1/tools/services", get(crate::security_tools::tools_services))
+        .route("/api/v1/tools/scheduled-tasks", get(crate::security_tools::tools_scheduled_tasks))
+        .route("/api/v1/tools/software", get(crate::security_tools::tools_software))
+        .route("/api/v1/tools/disk", get(crate::security_tools::tools_disk))
+        .route("/api/v1/tools/windows-update", get(crate::security_tools::tools_windows_update))
+        .route("/api/v1/tools/firewall-rules", get(crate::security_tools::tools_firewall_rules))
+        .route("/api/v1/tools/privacy-permissions", get(crate::security_tools::tools_privacy_permissions))
+        .route("/api/v1/tools/browser-extensions", get(crate::security_tools::tools_browser_extensions))
+        .route("/api/v1/tools/junk-scan", get(crate::security_tools::tools_junk_scan))
+        .route("/api/v1/tools/junk-clean", post(crate::security_tools::tools_junk_clean))
+        .route("/api/v1/audit/logs", get(crate::security_audit::audit_logs))
         .route(
             "/api/v1/response/quarantine",
             get(crate::quarantine::list_handler).post(crate::quarantine::quarantine_handler),

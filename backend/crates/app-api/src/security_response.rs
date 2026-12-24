@@ -1037,8 +1037,7 @@ pub(crate) async fn selfprotect_status(State(state): State<AppState>) -> Result<
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
-    let driver_path = PathBuf::from(r"C:\Windows\System32\drivers\aegirn-minifilter.sys");
-    let driver_present = driver_path.is_file();
+    let minifilter = aegirn_defense::minifilter::probe_minifilter();
     Ok(Json(json!({
         "integrity": {
             "initialized": manifest_meta.is_some(),
@@ -1051,12 +1050,10 @@ pub(crate) async fn selfprotect_status(State(state): State<AppState>) -> Result<
         },
         "driver": {
             "service_name": "AegirnMinifilter",
-            "status": if driver_present { "present_unverified" } else { "not_installed" },
-            "note": if driver_present {
-                "driver file exists; loading state is reported by the service layer"
-            } else {
-                "minifilter driver is not deployed on this machine"
-            },
+            "loaded": minifilter.loaded,
+            "heartbeat_ok": minifilter.heartbeat_ok,
+            "status": if minifilter.loaded { "loaded" } else { "not_loaded" },
+            "detail": minifilter.detail,
         },
     })))
 }
@@ -1338,8 +1335,8 @@ pub(crate) async fn protection_status(State(state): State<AppState>) -> Result<J
     .ok()
     .flatten();
     let protection_flags = state.protection.as_ref().map(|p| p.snapshot());
-    let driver_sys = PathBuf::from(r"C:\Windows\System32\drivers\aegirn-minifilter.sys");
-    let driver_status = if driver_sys.is_file() { "present_unverified" } else { "not_installed" };
+    let minifilter = aegirn_defense::minifilter::probe_minifilter();
+    let driver_status = if minifilter.loaded { "loaded" } else { "not_loaded" };
 
     Ok(Json(json!({
         "protection_flags": protection_flags,

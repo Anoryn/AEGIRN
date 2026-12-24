@@ -6,9 +6,11 @@
 pub mod audit;
 pub mod defense;
 pub mod firewall;
+pub mod security_audit;
 pub mod security_files;
 pub mod security_response;
 pub mod security_threats;
+pub mod security_tools;
 pub mod llm;
 pub mod maintenance;
 pub mod middleware;

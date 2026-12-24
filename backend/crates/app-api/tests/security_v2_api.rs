@@ -484,3 +484,32 @@ async fn self_protection_integrity_and_wfp_status_are_real() {
     let (status, _) = post(&router, "/api/v1/network/wfp/block", json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn system_tools_and_audit_return_real_windows_data() {
+    let (router, _dir, _db) = make_app().await;
+    let (status, services) = get(&router, "/api/v1/tools/services").await;
+    assert_eq!(status, StatusCode::OK, "{services}");
+    assert!(services["total"].as_u64().unwrap() > 0, "real services must be enumerated");
+    let (status, disks) = get(&router, "/api/v1/tools/disk").await;
+    assert_eq!(status, StatusCode::OK, "{disks}");
+    assert!(disks["total"].as_u64().unwrap() > 0, "real disks must be enumerated");
+    let (status, update) = get(&router, "/api/v1/tools/windows-update").await;
+    assert_eq!(status, StatusCode::OK, "{update}");
+    assert!(update["current_build"].is_string() || update["os_name"].is_string());
+    for path in [
+        "/api/v1/tools/startup",
+        "/api/v1/tools/scheduled-tasks",
+        "/api/v1/tools/software",
+        "/api/v1/tools/firewall-rules",
+        "/api/v1/tools/privacy-permissions",
+        "/api/v1/tools/browser-extensions",
+        "/api/v1/tools/junk-scan",
+        "/api/v1/audit/logs",
+    ] {
+        let (status, body) = get(&router, path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    let (status, _) = post(&router, "/api/v1/tools/junk-clean", json!({ "confirm": false })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "cleanup must require explicit confirm");
+}

@@ -14,6 +14,7 @@
 pub mod behavior;
 pub mod identity;
 pub mod intel;
+pub mod minifilter;
 pub mod model;
 pub mod ransomware;
 pub mod reputation;

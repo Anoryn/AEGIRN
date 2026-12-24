@@ -1,0 +1,46 @@
+;
+; AEGIRN Minifilter 安装信息文件（INF）。
+; 安装：pnputil /add-driver aegirn_minifilter.inf /install
+; 启动：fltmc load AegirnMinifilter
+; 卸载：fltmc unload AegirnMinifilter
+;
+
+[Version]
+Signature="$Windows NT$"
+Class=FSFilter Activity Monitor
+ClassGuid={b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider=%ProviderName%
+CatalogFile=aegirn_minifilter.cat
+DriverVer=12/24/2026,2.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 12
+AegirnMinifilter.Service = 12
+
+[DefaultInstall]
+CopyFiles = @aegirn_minifilter.sys
+
+[DefaultInstall.Services]
+AddService = AegirnMinifilter,%ServiceType%,AegirnMinifilter.Service
+
+[AegirnMinifilter.Service]
+DisplayName    = %ServiceName%
+Description    = %ServiceDescription%
+ServiceBinary  = %12%\aegirn_minifilter.sys
+ServiceType    = 2            ; SERVICE_FILE_SYSTEM_DRIVER
+StartType      = 3            ; SERVICE_DEMAND_START（由 fltmc load 按需加载）
+ErrorControl   = 1
+LoadOrderGroup = "FSFilter Activity Monitor"
+AddReg         = AegirnMinifilter.AddRegistry
+
+[AegirnMinifilter.AddRegistry]
+HKR,,"SupportedFeatures",0x00010001,0x00000001
+HKR,"Instances","DefaultInstance",0x00000000,"AegirnDefaultInstance"
+HKR,"Instances\AegirnDefaultInstance","Altitude",0x00000000,"385210"
+HKR,"Instances\AegirnDefaultInstance","Flags",0x00010001,0x00000000
+
+[Strings]
+ProviderName       = "AEGIRN"
+ServiceName        = "AEGIRN Minifilter"
+ServiceDescription = "AEGIRN 实时文件系统过滤驱动（执行前审查与写入/重命名监控）"
