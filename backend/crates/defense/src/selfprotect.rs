@@ -170,6 +170,10 @@ pub fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
     if text.len() % 2 != 0 {
         return Err("hex string has odd length".to_string());
     }
+    // 仅接受 ASCII：避免按字节切片时在多字节 UTF-8 字符中间切断导致 panic。
+    if !text.is_ascii() {
+        return Err("hex string must be ascii".to_string());
+    }
     (0..text.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| "invalid hex".to_string()))
@@ -236,12 +240,12 @@ pub fn verify_update_package(
         .map_err(|e| format!("manifest.sig unreadable: {e}"))?;
     verify_manifest_signature(&manifest, signature.trim(), public_key)?;
 
-    // 防止路径穿越与绝对路径注入。
+    // 防止路径穿越与绝对路径注入（同时覆盖 `/` 与 Windows 的 `\` 分隔符）。
     for relative in manifest.files.keys() {
         if relative.starts_with('/')
             || relative.starts_with('\\')
             || relative.contains(':')
-            || relative.split('/').any(|part| part == "..")
+            || relative.split(['/', '\\']).any(|part| part == "..")
         {
             return Err(format!("unsafe path in manifest: {relative}"));
         }
@@ -398,6 +402,37 @@ mod tests {
         // 篡改包内容必须被拒绝。
         std::fs::write(pkg.path().join("rules.yar"), b"tampered").unwrap();
         assert!(verify_update_package(pkg.path(), &public).is_err());
+    }
+
+    #[test]
+    fn update_package_rejects_backslash_path_traversal() {
+        let key = generate_signing_key();
+        let public = verifying_key_from_hex(&verifying_key_hex(&key)).unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let pkg = base.path().join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(base.path().join("evil.dll"), b"outside package").unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(
+            r"..\evil.dll".to_string(),
+            crate::identity::sha256_bytes(b"outside package"),
+        );
+        let manifest = UpdateManifest {
+            version: "1".into(),
+            kind: "software".into(),
+            created_at: Utc::now(),
+            files,
+        };
+        std::fs::write(pkg.join("manifest.json"), manifest_bytes(&manifest).unwrap()).unwrap();
+        std::fs::write(pkg.join("manifest.sig"), sign_manifest(&manifest, &key).unwrap()).unwrap();
+        assert!(verify_update_package(&pkg, &public).is_err());
+    }
+
+    #[test]
+    fn decode_hex_rejects_non_ascii_without_panicking() {
+        assert!(decode_hex("€a").is_err());
+        assert!(decode_hex("zz").is_err());
+        assert_eq!(decode_hex("0aFF").unwrap(), vec![0x0a, 0xff]);
     }
 
     #[test]

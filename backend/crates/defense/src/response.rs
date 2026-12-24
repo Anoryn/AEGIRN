@@ -252,8 +252,13 @@ impl ResponseOrchestrator {
                 return;
             }
             let high_risk = action_type.is_high_risk();
+            // 低于自动响应门槛的高风险动作绝不允许自动执行：
+            // 即使策略关闭了“高风险必须确认”，也只能以需确认的人工动作出现，
+            // 否则 `execute` 会因 `requires_confirmation == false` 直接执行它。
             let automatic = auto_eligible && !(high_risk && policy.require_confirmation_for_high_risk);
-            let requires_confirmation = high_risk && !authorized && policy.require_confirmation_for_high_risk;
+            let requires_confirmation = high_risk
+                && !authorized
+                && (policy.require_confirmation_for_high_risk || !auto_eligible);
             actions.push(PlannedAction {
                 action_type,
                 target,
@@ -614,6 +619,32 @@ mod tests {
         let disabled = ResponsePolicy { enabled: false, ..ResponsePolicy::default() };
         let plan = orchestrator.plan(&disabled, &threat(99), true);
         assert_eq!(plan.actions.len(), 2, "disabled policy only records and alerts");
+    }
+
+    #[tokio::test]
+    async fn below_threshold_high_risk_actions_never_auto_execute_without_confirmation_requirement() {
+        // 策略关闭“高风险必须确认”时，低于 min_score_for_auto 的高风险动作仍不得自动执行。
+        let policy = ResponsePolicy {
+            require_confirmation_for_high_risk: false,
+            min_score_for_auto: 70,
+            ..ResponsePolicy::default()
+        };
+        let mut orchestrator = ResponseOrchestrator::new();
+        let plan = orchestrator.plan(&policy, &threat(30), false);
+        assert_eq!(plan.auto_executable().len(), 2, "only record+alert auto execute");
+        assert!(plan
+            .actions
+            .iter()
+            .filter(|a| a.action_type.is_high_risk())
+            .all(|a| a.policy_level == "manual" && a.requires_confirmation));
+        let executor = MockExecutor::new(0);
+        let outcomes = orchestrator.execute(&plan, &executor, &policy).await;
+        assert_eq!(outcomes.iter().filter(|o| o.status == "succeeded").count(), 2);
+        assert_eq!(
+            outcomes.iter().filter(|o| o.status == "pending_confirmation").count(),
+            3
+        );
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 2, "high-risk actions must not run");
     }
 
     #[tokio::test]

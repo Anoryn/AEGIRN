@@ -310,12 +310,16 @@ impl BehaviorEngine {
     /// 新增或按 id 升级规则版本（同 id 替换，保留启停由新定义决定）。
     pub fn upsert_rule(&mut self, rule: BehaviorRule) -> Result<(), String> {
         rule.validate()?;
-        if let Some(slot) = self.rules.iter_mut().find(|r| r.id == rule.id) {
+        let id = rule.id.clone();
+        if let Some(slot) = self.rules.iter_mut().find(|r| r.id == id) {
             *slot = rule;
         } else {
             self.rules.push(rule);
         }
-        // 规则变更后清理其旧窗口，避免跨版本状态污染。
+        // 规则变更后清理其旧窗口与冷却状态，避免跨版本状态污染。
+        let prefix = format!("{id}|");
+        self.windows.retain(|key, _| !key.starts_with(&prefix));
+        self.last_fired.retain(|key, _| !key.starts_with(&prefix));
         Ok(())
     }
 
@@ -834,6 +838,45 @@ mod tests {
         assert!(engine.evaluate(&second).is_empty(), "excluded process must stay silent");
         assert!(engine.set_enabled("beh.mass_file_modification", false));
         assert!(!engine.set_enabled("nonexistent", false));
+    }
+
+    #[test]
+    fn upsert_rule_clears_previous_window_and_cooldown_state() {
+        let mut rule = BehaviorRule {
+            id: "test.agg".into(),
+            name: "agg".into(),
+            version: "1.0.0".into(),
+            enabled: true,
+            severity: Severity::Medium,
+            score: 55,
+            mitre_attack: vec!["T1486".into()],
+            description: String::new(),
+            conditions: vec![
+                Condition::required("event_kind", MatchOp::Equals, &["file_rename"]),
+                Condition::optional("target", MatchOp::Suffix, &[".locked"]),
+            ],
+            min_optional_matches: 1,
+            aggregation: Some(Aggregation { count: 3, window_secs: 30, group_by: GroupBy::ProcessPid }),
+            cooldown_secs: 0,
+            exclude_processes: vec![],
+        };
+        let mut engine = BehaviorEngine::new(vec![rule.clone()]).unwrap();
+        let base = Utc::now();
+        for i in 0..2 {
+            let mut ev = event(&format!("old{i}"), "file_rename", "evil.exe", 42);
+            ev.timestamp = base + Duration::seconds(i);
+            ev.target = Some(format!(r"C:\docs\old{i}.docx.locked"));
+            assert!(engine.evaluate(&ev).is_empty());
+        }
+        rule.version = "1.1.0".into();
+        engine.upsert_rule(rule).unwrap();
+        let mut fresh = event("new0", "file_rename", "evil.exe", 42);
+        fresh.timestamp = base + Duration::seconds(2);
+        fresh.target = Some(r"C:\docs\new0.docx.locked".into());
+        assert!(
+            engine.evaluate(&fresh).is_empty(),
+            "stale window from previous rule version must be cleared"
+        );
     }
 
     #[test]
