@@ -34,6 +34,16 @@ use serde::Serialize;
 const SCENARIO_SECONDS: u64 = 10;
 const SRC_DEFAULT: &str = r"E:\Anoryn\AEGIRN\data\round6\prod_before.db";
 const OUT_DEFAULT: &str = r"E:\Anoryn\AEGIRN\data\round6\probe_results.json";
+const TMP_DEFAULT: &str = r"E:\Anoryn\AEGIRN\data\round6\tmp";
+
+/// 项目临时文件一律落在 E 盘项目目录内，禁止写到系统 TEMP / 其他盘。
+fn round6_tmp_dir() -> AEGIRNResult<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(
+        std::env::var("AEGIRN_ROUND6_TMP").unwrap_or_else(|_| TMP_DEFAULT.to_string()),
+    );
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
 
 struct PassThrough;
 
@@ -287,7 +297,7 @@ struct Harness {
 
 impl Harness {
     async fn open(db_path: &std::path::Path) -> AEGIRNResult<Self> {
-        let dir = tempfile::tempdir()?;
+        let dir = tempfile::tempdir_in(round6_tmp_dir()?)?;
         let wal_config = WalConfig {
             dir: dir.path().to_path_buf(),
             max_segment_size: 4 * 1024 * 1024,
@@ -361,7 +371,7 @@ fn retention_params(max_rows: u64) -> RetentionParams {
 }
 
 fn temp_work_db(name: &str, src_db: &std::path::Path) -> AEGIRNResult<std::path::PathBuf> {
-    let work = std::env::temp_dir().join(format!(
+    let work = round6_tmp_dir()?.join(format!(
         "aegirn-round6-{}-{}.db",
         name,
         std::process::id()
