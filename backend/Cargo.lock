@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-app"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-api",
  "aegirn-app-common",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-app-api"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "aegirn-app-core",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-app-common"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-app-core"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "async-trait",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-audit"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "chrono",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-auth"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "base64 0.22.1",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-collector-core"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "aegirn-event-model",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-collector-windows"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "aegirn-app-core",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-config"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "aegirn-collector-core",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-correlation"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "chrono",
  "serde",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-defense"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "async-trait",
  "chrono",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-detection"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "aegirn-event-model",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-diagnostics"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "aegirn-app-core",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-event-model"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "async-trait",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-event-pipeline"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "aegirn-correlation",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-llm"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "aegirn-config",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "aegirn-storage"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "aegirn-app-common",
  "aegirn-event-model",
