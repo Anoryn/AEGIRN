@@ -1059,7 +1059,13 @@ pub(crate) async fn selfprotect_status(State(state): State<AppState>) -> Result<
             "generated_at": m.generated_at,
             "file_count": m.files.len(),
         }));
-    let report = defense.check_integrity();
+    // 完整性校验会全量哈希服务二进制，放到阻塞线程池执行，避免阻塞 Tokio worker。
+    let report = {
+        let defense = defense.clone();
+        tokio::task::spawn_blocking(move || defense.check_integrity())
+            .await
+            .map_err(|_| ApiFailure::new(ErrorCode::Internal, "integrity check task failed"))?
+    };
     let public_key_hex = defense
         .intel_public_key_hex
         .read()
@@ -1098,9 +1104,14 @@ pub(crate) async fn selfprotect_rebuild(
     let target = "integrity-manifest";
     audit_begin(&state, &request_id.0, action, target).await?;
     let version = format!("v{}", Utc::now().format("%Y%m%d%H%M%S"));
-    match defense.rebuild_integrity_manifest(&version) {
-        Ok(manifest) => {
-            let report = defense.check_integrity();
+    // 重建与校验需要对服务二进制做完整 SHA-256，放阻塞线程池执行，避免占用异步运行时线程。
+    let rebuilt = tokio::task::spawn_blocking(move || {
+        defense.rebuild_integrity_manifest_with_report(&version)
+    })
+    .await
+    .map_err(|_| ApiFailure::new(ErrorCode::Internal, "integrity manifest rebuild task failed"))?;
+    match rebuilt {
+        Ok((manifest, report)) => {
             audit_finish(&state, &request_id.0, action, target, "success").await?;
             Ok(Json(json!({
                 "manifest": { "version": manifest.version, "generated_at": manifest.generated_at, "file_count": manifest.files.len() },

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::extract::State;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -333,11 +335,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/intel/bundle/apply", post(crate::security_response::intel_apply_bundle))
         .route("/api/v1/intel/rollback", post(crate::security_response::intel_rollback))
         .route("/api/v1/intel/iocs/delete", post(crate::security_response::intel_ioc_delete))
-        .route("/api/v1/self-protection/status", get(crate::security_response::selfprotect_status))
-        .route(
-            "/api/v1/self-protection/manifest/rebuild",
-            post(crate::security_response::selfprotect_rebuild),
-        )
         .route(
             "/api/v1/self-protection/verify-package",
             post(crate::security_response::selfprotect_verify_package),
@@ -425,7 +422,25 @@ pub fn build_router(state: AppState) -> Router {
             authenticate,
         ));
 
-    let protected = protected.merge(llm_routes);
+    // 自保护状态/清单重建需要对服务二进制做完整 SHA-256（可达数十 MB，
+    // debug 构建下耗时显著），单独绑定 >=30s 的有界超时，避免被全局请求预算误判为 408。
+    // 认证与 required_permission 权限映射保持不变。
+    let selfprotect_routes = Router::new()
+        .route("/api/v1/self-protection/status", get(crate::security_response::selfprotect_status))
+        .route(
+            "/api/v1/self-protection/manifest/rebuild",
+            post(crate::security_response::selfprotect_rebuild),
+        )
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout.max(Duration::from_secs(30)),
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            authenticate,
+        ));
+
+    let protected = protected.merge(llm_routes).merge(selfprotect_routes);
 
     // 开发环境保留 Vite 开发服务器 origin；生产环境仅放行 Tauri 专属 origin，
     // 阻止本机任意网页跨域调用本机管理 API。
